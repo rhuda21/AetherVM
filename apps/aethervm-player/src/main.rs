@@ -7,12 +7,14 @@ mod disk_image;
 mod erofs;
 mod gpu;
 mod gpu_view;
+mod inflate;
 mod installer;
 mod ramdisk;
 mod rotation;
 mod sensors;
 mod translator;
 mod window;
+mod zip;
 
 use aethervm_core::VirtualMachine;
 use aethervm_core::boot::{load_linux_bzimage, with_shell_init};

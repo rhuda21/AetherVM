@@ -1,11 +1,13 @@
-//! Installs APK files in Android.
+//! Installs APK files, and bundles of them, in Android.
 
 use crate::adb::{self, Adb};
-use crate::apk;
+use crate::apk::{self, Package};
 use crate::window::Notices;
+use crate::zip::{self, Entry};
 use aethervm_core::GuestNetwork;
 use std::fs::File;
-use std::io;
+use std::io::{self, Read, Seek};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::thread;
@@ -62,33 +64,148 @@ fn install(
     let unreadable = |e: io::Error| format!("The file cannot be read: {e}");
     let mut file = File::open(path).map_err(unreadable)?;
     let size = file.metadata().map_err(unreadable)?.len();
-    if let Some(obstacle) = apk::find_obstacle(&mut file, runs_arm).map_err(unreadable)? {
-        return Err(obstacle.into());
-    }
-    io::Seek::rewind(&mut file).map_err(unreadable)?;
-
-    let mut adb = connect(network, notices)?;
-    let mut shown = None;
-    let show = |sent: u64| {
-        let percent = sent * 100 / size;
-        if shown != Some(percent) {
-            shown = Some(percent);
-            notices.set_status(&if sent < size {
-                format!("Installing {name}: {percent}%")
-            } else {
-                format!("Installing {name}: finishing")
-            });
+    let package = apk::examine(&file, runs_arm).map_err(unreadable)??;
+    let total = match &package {
+        Package::Single => size,
+        Package::Bundle { apks, data } => {
+            apks.iter().chain(data.iter().map(|file| &file.entry)).map(|entry| entry.size).sum()
         }
     };
-    // Test versions of apps are welcome too (-t).
-    let output = adb
-        .run(&format!("cmd package install -t -S {size}"), file, size, show)
-        .map_err(|e| format!("The connection to Android broke off: {e}"))?;
-    if output.trim_start().starts_with("Success") { Ok(()) } else { Err(explain(&output)) }
+
+    let mut android = Android {
+        adb: connect(network, notices)?,
+        name,
+        notices,
+        total,
+        done: 0,
+        shown: None,
+    };
+    match package {
+        Package::Single => {
+            file.rewind().map_err(unreadable)?;
+            // Test versions of apps are welcome too (-t).
+            android.send(&format!("cmd package install -t -S {size}"), &file, size)?;
+        }
+        Package::Bundle { apks, data } => {
+            android.install_together(&file, &apks)?;
+            for part in data {
+                let folder = format!("/sdcard/Android/obb/{}", part.app);
+                let size = part.entry.size;
+                let path = format!("{folder}/{}", part.name);
+                // The file would belong to the debugging service, and be closed to the app.
+                let command = format!(
+                    "mkdir -p {folder} && head -c {size} > {path} && echo Success; \
+                     chmod 777 {folder}; chmod 666 {path}"
+                );
+                android.send_entry(&command, &file, &part.entry).map_err(|reason| {
+                    format!("The app is installed, but its data file {} is not. {reason}", part.name)
+                })?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Sends the parts of one app to Android, and shows how far that is.
+struct Android<'a> {
+    adb: Adb<TcpStream>,
+    name: &'a str,
+    notices: &'a Notices,
+    /// The size of all parts together.
+    total: u64,
+    done: u64,
+    shown: Option<u64>,
+}
+
+impl Android<'_> {
+    /// Installs all APKs of a bundle in one go, since none of them works alone.
+    fn install_together(&mut self, bundle: &File, apks: &[Entry]) -> Result<(), String> {
+        let size: u64 = apks.iter().map(|apk| apk.size).sum();
+        let created = self.ask(&format!("cmd package install-create -t -S {size}"))?;
+        let session: u32 = created
+            .split_once('[')
+            .and_then(|(_, rest)| rest.split_once(']')?.0.parse().ok())
+            .ok_or_else(|| explain(&created))?;
+        let result = apks.iter().enumerate().try_for_each(|(i, apk)| {
+            let size = apk.size;
+            let command = format!("cmd package install-write -S {size} {session} part{i}.apk -");
+            self.send_entry(&command, bundle, apk)
+        });
+        let result = result.and_then(|()| self.ask_to(&format!("install-commit {session}")));
+        if result.is_err() {
+            // Otherwise Android would keep the parts for days.
+            let _ = self.ask(&format!("cmd package install-abandon {session}"));
+        }
+        result
+    }
+
+    fn ask(&mut self, command: &str) -> Result<String, String> {
+        self.adb.run(command, io::empty(), 0, |_| ()).map_err(broken_off)
+    }
+
+    fn ask_to(&mut self, command: &str) -> Result<(), String> {
+        check(&self.ask(&format!("cmd package {command}"))?)
+    }
+
+    fn send_entry(&mut self, command: &str, bundle: &File, entry: &Entry) -> Result<(), String> {
+        let input = zip::open(bundle, entry)
+            .map_err(|e| format!("{} cannot be unpacked: {e}.", entry.name))?;
+        self.send(command, input, entry.size)
+    }
+
+    /// Runs a command that takes `size` bytes of `input` and reports success.
+    fn send(&mut self, command: &str, input: impl Read, size: u64) -> Result<(), String> {
+        let mut input = Input { inner: input, error: None };
+        let Self { adb, name, notices, total, done, shown } = self;
+        let output = adb.run(command, &mut input, size, |sent| {
+            let sent = *done + sent;
+            let percent = sent * 100 / *total;
+            if *shown != Some(percent) {
+                *shown = Some(percent);
+                notices.set_status(&if sent < *total {
+                    format!("Installing {name}: {percent}%")
+                } else {
+                    format!("Installing {name}: finishing")
+                });
+            }
+        });
+        *done += size;
+        if let Some(e) = input.error {
+            return Err(format!("The file cannot be read: {e}"));
+        }
+        check(&output.map_err(broken_off)?)
+    }
+}
+
+/// Remembers whether reading failed, to tell that apart from a lost connection.
+struct Input<R> {
+    inner: R,
+    error: Option<String>,
+}
+
+impl<R: Read> Read for Input<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let result = self.inner.read(buffer);
+        match &result {
+            Err(e) => self.error = Some(e.to_string()),
+            // Only as much is read as there should be.
+            Ok(0) if !buffer.is_empty() => self.error = Some("it ends too early".into()),
+            Ok(_) => {}
+        }
+        result
+    }
+}
+
+fn broken_off(e: io::Error) -> String {
+    format!("The connection to Android broke off: {e}")
+}
+
+fn check(output: &str) -> Result<(), String> {
+    if output.trim_start().starts_with("Success") { Ok(()) } else { Err(explain(output)) }
 }
 
 /// Connects to Android, once it is ready to install apps.
-fn connect(network: &GuestNetwork, notices: &Notices) -> Result<Adb<std::net::TcpStream>, String> {
+fn connect(network: &GuestNetwork, notices: &Notices) -> Result<Adb<TcpStream>, String> {
     let start = Instant::now();
     loop {
         let ready = network.connect(adb::PORT).and_then(Adb::connect).and_then(|mut adb| {
@@ -111,7 +228,7 @@ fn connect(network: &GuestNetwork, notices: &Notices) -> Result<Adb<std::net::Tc
 
 /// Puts Android's reason into plain words.
 fn explain(output: &str) -> String {
-    const REASONS: [(&str, &str); 9] = [
+    const REASONS: [(&str, &str); 11] = [
         (
             "INSTALL_FAILED_UPDATE_INCOMPATIBLE",
             "A version from a different developer is already installed. Uninstall it first.",
@@ -129,6 +246,8 @@ fn explain(output: &str) -> String {
             "INSTALL_FAILED_MISSING_SPLIT",
             "The app consists of several APK files, and this is only one of them.",
         ),
+        ("INSTALL_FAILED_INVALID_APK", "The parts of this app do not fit together."),
+        ("No space left", "Android has too little free storage."),
         ("INSTALL_PARSE_FAILED_NO_CERTIFICATES", "The app is not signed, or its file is damaged."),
     ];
     let output = output.trim();
