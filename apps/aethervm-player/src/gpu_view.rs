@@ -1,0 +1,127 @@
+//! Shows the GPU's pictures in a window, turned the way Android holds its screen.
+//!
+//! The renderer can only draw upright into a window. So it draws into a hidden one, and Windows
+//! composes that one's contents, turned, into the visible window. All of that stays on the GPU.
+
+use crate::rotation::Rotation;
+use aethervm_core::devices::virtio_gpu::GpuScreen;
+use windows::Foundation::Numerics::Matrix3x2;
+use windows::Win32::Foundation::{BOOL, COLORREF, E_FAIL, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Graphics::DirectComposition::*;
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{IUnknown, Interface, Result, w};
+
+/// A part of the visible window, in pixels.
+#[derive(Clone, Copy)]
+pub struct Area {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+pub struct GpuView {
+    screen: GpuScreen,
+    /// The window the renderer draws into
+    hidden: HWND,
+    device: IDCompositionDesktopDevice,
+    visual: IDCompositionVisual2,
+    /// Dropping it would end the display.
+    _target: IDCompositionTarget,
+}
+
+impl GpuView {
+    /// Shows `screen` in `window`, which must belong to the calling thread.
+    pub fn new(window: HWND, screen: GpuScreen, area: Area, rotation: Rotation) -> Result<Self> {
+        unsafe {
+            let hidden = create_hidden_window()?;
+            let device: IDCompositionDesktopDevice =
+                DCompositionCreateDevice2(None::<&IUnknown>)?;
+            let target = device.CreateTargetForHwnd(window, true)?;
+            let visual = device.CreateVisual()?;
+            visual.SetContent(&device.CreateSurfaceFromHwnd(hidden)?)?;
+            // Turning by right angles needs no smoothing.
+            visual.SetBitmapInterpolationMode(
+                DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+            )?;
+            target.SetRoot(&visual)?;
+            let view = Self { screen, hidden, device, visual, _target: target };
+            view.place(area, rotation)?;
+            if GetWindow(hidden, GW_CHILD).is_err() {
+                return Err(E_FAIL.into()); // The renderer refused.
+            }
+            Ok(view)
+        }
+    }
+
+    /// Moves the picture to `area`.
+    pub fn place(&self, area: Area, rotation: Rotation) -> Result<()> {
+        let (width, height) = rotation.turn_size((area.width, area.height));
+        // Where the hidden window's corner and axes end up
+        let (right, bottom) = (area.width as f32, area.height as f32);
+        let [m11, m12, m21, m22, x, y] = match rotation {
+            Rotation::None => [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            Rotation::Quarter => [0.0, -1.0, 1.0, 0.0, 0.0, bottom],
+            Rotation::Half => [-1.0, 0.0, 0.0, -1.0, right, bottom],
+            Rotation::ThreeQuarters => [0.0, 1.0, -1.0, 0.0, right, 0.0],
+        };
+        let transform = Matrix3x2 {
+            M11: m11,
+            M12: m12,
+            M21: m21,
+            M22: m22,
+            M31: x + area.x as f32,
+            M32: y + area.y as f32,
+        };
+        unsafe {
+            let flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE;
+            SetWindowPos(self.hidden, None, 0, 0, width, height, flags)?;
+            self.screen.place(self.hidden.0, 0, 0, width, height);
+            self.visual.SetTransform2(&transform)?;
+            self.device.cast::<IDCompositionDevice2>()?.Commit()
+        }
+    }
+}
+
+unsafe fn create_hidden_window() -> Result<HWND> {
+    extern "system" fn proc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        unsafe { DefWindowProcW(hwnd, message, w, l) }
+    }
+    unsafe {
+        let instance = GetModuleHandleW(None)?;
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(proc),
+            hInstance: instance.into(),
+            lpszClassName: w!("AetherVM screen"),
+            ..Default::default()
+        };
+        RegisterClassW(&class);
+        let hwnd = CreateWindowExW(
+            // Windows only composes the contents of layered windows elsewhere.
+            WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT,
+            w!("AetherVM screen"),
+            w!(""),
+            WS_POPUP | WS_CLIPCHILDREN,
+            0,
+            0,
+            1,
+            1,
+            None,
+            None,
+            instance,
+            None,
+        )?;
+        SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA)?;
+        let cloak = BOOL::from(true);
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAK,
+            &cloak as *const _ as *const _,
+            size_of::<BOOL>() as u32,
+        )?;
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        Ok(hwnd)
+    }
+}

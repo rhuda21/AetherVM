@@ -26,6 +26,7 @@ use devices::virtio_snd::{Playback, VirtioSnd};
 use devices::vmware::HostClocks;
 use machine::Machine;
 use memory::GuestMemory;
+pub use network::GuestNetwork;
 use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
@@ -201,18 +202,23 @@ impl VirtualMachine {
     }
 
     /// Attaches an Ethernet card. If it is `connected`, the guest can use the host's internet
-    /// connection through it; otherwise its cable is unplugged.
-    pub fn attach_network_card(&mut self, connected: bool) -> std::io::Result<()> {
+    /// connection through it, and the host can reach the guest through the returned network;
+    /// otherwise its cable is unplugged.
+    pub fn attach_network_card(
+        &mut self,
+        connected: bool,
+    ) -> std::io::Result<Option<GuestNetwork>> {
         let index = self.pci.device_count();
         let queue = Arc::new(WakeQueue::default());
         let cable = Cable::new(Waker::new(&queue, index));
         let network =
             if connected { Some(network::start_router(Arc::clone(&cable))?) } else { None };
         let mac = [0x02, 0x41, 0x56, 0x4D, 0x00, index as u8]; // Locally administered
-        let device = VirtioPci::new(Box::new(VirtioNet::new(mac, cable, network)));
+        let router = network.as_ref().map(GuestNetwork::network);
+        let device = VirtioPci::new(Box::new(VirtioNet::new(mac, cable, router)));
         self.pci.attach(device, Some(Waker::new(&queue, index)));
         self.device_queues.push(queue);
-        Ok(())
+        Ok(network)
     }
 
     /// Attaches a sound card that plays on the host's default output device.

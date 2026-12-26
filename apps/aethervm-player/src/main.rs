@@ -1,8 +1,13 @@
+mod adb;
 mod android;
+mod apk;
 mod avb;
 mod cuttlefish;
 mod disk_image;
 mod gpu;
+mod gpu_view;
+mod installer;
+mod rotation;
 mod sensors;
 mod window;
 
@@ -27,7 +32,9 @@ const USAGE: &str = "Usage:
 
   --android boots a Cuttlefish x86_64 image or an Android SDK x86_64 system image.
   Its files are never modified; user data lives in data-dir. That defaults to 'data' beside
-  a Cuttlefish image and to images/android for an SDK image.";
+  a Cuttlefish image and to images/android for an SDK image.
+
+  Drop APK files on a Cuttlefish image's window to install them.";
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = env::args().skip(1).collect();

@@ -1,4 +1,4 @@
-//! One TCP connection of the guest, continued by a socket on the host.
+//! One TCP connection between the guest and a socket on the host. Either side can open it.
 
 use super::packet::{be16, be32, Route, IP_HEADER, MTU, TCP_HEADER};
 use super::sys;
@@ -31,6 +31,8 @@ const LONG_SEGMENT: usize = (65535 - IP_HEADER - TCP_HEADER) / MSS * MSS;
 const FIRST_TIMEOUT: Duration = Duration::from_millis(300);
 const MAX_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_RETRIES: u32 = 10;
+/// How often to ask the guest for a connection.
+const MAX_CALLS: u32 = 4;
 /// Connections without any traffic are forgotten after this time.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
 
@@ -127,6 +129,8 @@ fn header(
 
 #[derive(PartialEq)]
 enum State {
+    /// The guest was asked for a connection.
+    Calling,
     /// The host's socket is still connecting.
     Connecting,
     /// The guest has yet to confirm the connection.
@@ -181,33 +185,58 @@ impl Connection {
         route: Route,
         sequence: u32,
     ) -> io::Result<Self> {
-        Ok(Self::new(request, sys::start_connecting(to)?, route, sequence))
+        let ports = (request.destination_port, request.source_port);
+        let stream = sys::start_connecting(to)?;
+        let mut connection = Self::new(stream, ports, route, sequence, State::Connecting);
+        connection.meet(request);
+        Ok(connection)
     }
 
-    fn new(request: &Segment, stream: TcpStream, route: Route, sequence: u32) -> Self {
-        let (mss, scale) = request.limits();
+    /// Takes over what the guest's first segment says.
+    fn meet(&mut self, first: &Segment) {
+        let (mss, scale) = first.limits();
+        self.expected = first.sequence.wrapping_add(1);
+        self.mss = (mss.unwrap_or(536) as usize).clamp(64, MSS);
+        self.scaled = scale.is_some();
+        self.guest_scale = scale.unwrap_or(0);
+        self.guest_window = first.window as usize;
+    }
+
+    /// Starts connecting `stream` to the guest. `ports` are the router's and the guest's, and
+    /// `sequence` should be unpredictable.
+    pub fn call(stream: TcpStream, ports: (u16, u16), route: Route, sequence: u32) -> Self {
+        Self { scaled: true, ..Self::new(stream, ports, route, sequence, State::Calling) }
+    }
+
+    fn new(
+        stream: TcpStream,
+        ports: (u16, u16),
+        route: Route,
+        sequence: u32,
+        state: State,
+    ) -> Self {
         Self {
             stream,
             route,
-            ports: (request.destination_port, request.source_port),
-            state: State::Connecting,
+            ports,
+            state,
             last_used: Instant::now(),
             upload: VecDeque::new(),
-            expected: request.sequence.wrapping_add(1),
+            expected: 0,
             guest_closed: false,
             upload_closed: false,
             offered_window: 0,
             must_acknowledge: false,
-            scaled: scale.is_some(),
+            scaled: false,
             download: VecDeque::new(),
             sequence,
             sent: 0,
             host_closed: false,
             end_sent: false,
             end_acknowledged: false,
-            mss: (mss.unwrap_or(536) as usize).clamp(64, MSS),
-            guest_scale: scale.unwrap_or(0),
-            guest_window: request.window as usize,
+            mss: MSS,
+            guest_scale: 0,
+            guest_window: 0,
             repeated_acknowledgements: 0,
             deadline: None,
             retries: 0,
@@ -231,7 +260,7 @@ impl Connection {
     pub fn interest(&self) -> (bool, bool) {
         match self.state {
             State::Connecting => (false, true),
-            State::Finished => (false, false),
+            State::Calling | State::Finished => (false, false),
             _ => (self.wants_data(), !self.upload.is_empty()),
         }
     }
@@ -257,12 +286,24 @@ impl Connection {
             return;
         }
         if segment.flags & SYN != 0 {
-            if self.state == State::Accepting {
-                self.accept(cable);
+            match self.state {
+                State::Accepting => self.accept(cable),
+                State::Calling
+                    if segment.flags & ACK != 0 && segment.acknowledged == self.sequence =>
+                {
+                    self.meet(segment);
+                    self.state = State::Open;
+                    self.must_acknowledge = true;
+                    self.deadline = None;
+                    self.retries = 0;
+                }
+                // Our answer got lost.
+                State::Open => self.must_acknowledge = true,
+                _ => {}
             }
             return;
         }
-        if self.state == State::Connecting || segment.flags & ACK == 0 {
+        if matches!(self.state, State::Calling | State::Connecting) || segment.flags & ACK == 0 {
             return;
         }
         self.state = State::Open;
@@ -333,6 +374,15 @@ impl Connection {
     /// Moves data in both directions as far as possible. `ready` tells whether the host's socket
     /// may have become readable or writable.
     pub fn pump(&mut self, ready: bool, now: Instant, cable: &Cable, scratch: &mut [u8]) {
+        if self.state == State::Calling && self.deadline.is_none_or(|deadline| deadline <= now) {
+            if self.retries == MAX_CALLS {
+                self.state = State::Finished;
+            } else {
+                self.introduce(cable, SYN);
+                self.deadline = Some(now + FIRST_TIMEOUT * (1 << self.retries));
+                self.retries += 1;
+            }
+        }
         if self.state == State::Connecting {
             if !ready {
                 return;
@@ -342,7 +392,7 @@ impl Connection {
             }
             self.accept(cable);
         }
-        if self.state == State::Finished {
+        if matches!(self.state, State::Calling | State::Finished) {
             return;
         }
         if ready {
@@ -453,6 +503,11 @@ impl Connection {
     /// Tells the guest that it is connected.
     fn accept(&mut self, cable: &Cable) {
         self.state = State::Accepting;
+        self.introduce(cable, SYN | ACK);
+    }
+
+    /// Sends the first segment, which announces our limits.
+    fn introduce(&mut self, cable: &Cable, flags: u8) {
         let mss = (MSS as u16).to_be_bytes();
         let options =
             [OPTION_MSS, 4, mss[0], mss[1], OPTION_NOP, OPTION_WINDOW_SCALE, 3, WINDOW_SCALE];
@@ -460,7 +515,7 @@ impl Connection {
         self.sequence = self.sequence.wrapping_sub(1);
         // The window in this segment is never scaled.
         let scaled = std::mem::replace(&mut self.scaled, false);
-        self.send(cable, SYN | ACK, 0..0, self.window(), options);
+        self.send(cable, flags, 0..0, self.window(), options);
         self.scaled = scaled;
         self.sequence = self.sequence.wrapping_add(1);
     }
@@ -544,6 +599,30 @@ mod tests {
             }
             panic!("nothing arrived");
         }
+    }
+
+    #[test]
+    fn calls_the_guest() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut host = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        let cable = Cable::new(Waker::new(&Arc::default(), 0));
+        let connection = Connection::call(stream, (80, 4000), ROUTE, 5000);
+        let mut guest = Guest { cable, connection, sequence: 999, acknowledged: 5000 };
+        let now = Instant::now();
+
+        // The first call gets lost.
+        for time in [now, now + FIRST_TIMEOUT] {
+            let (flags, sequence, _) = guest.next(time);
+            assert_eq!((flags, sequence), (SYN, 4999));
+        }
+        guest.send(SYN | ACK, b"");
+        guest.sequence += 1;
+        assert_eq!(guest.next(now).0, ACK);
+        host.write_all(b"hello").unwrap();
+        let (_, sequence, payload) = guest.next(now);
+        assert_eq!((sequence, &payload[..]), (5000, &b"hello"[..]));
     }
 
     #[test]

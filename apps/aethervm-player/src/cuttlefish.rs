@@ -6,6 +6,8 @@
 use crate::avb::{self, VbmetaDigest};
 use crate::disk_image::{self, Partition};
 use crate::gpu;
+use crate::installer;
+use crate::rotation::RotationLog;
 use crate::sensors;
 use crate::window::Window;
 use aethervm_core::VirtualMachine;
@@ -14,6 +16,7 @@ use std::error::Error;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::Path;
+use std::sync::mpsc;
 
 const MB: u64 = crate::MB as u64;
 const RAM_SIZE: usize = 3072 * crate::MB;
@@ -69,21 +72,31 @@ pub fn boot(
     let window = Window::open(SCREEN_SIZE.0, SCREEN_SIZE.1)?;
     let touchscreen = vm.attach_touchscreen(SCREEN_SIZE.0, SCREEN_SIZE.1);
     window.connect_input(touchscreen, vm.attach_keyboard());
+    let notices = window.notices();
+    let (dropped, files) = mpsc::channel();
+    window.connect_files(dropped);
+    let turner = window.turner();
     let accelerated = attach_display(&mut vm, window, use_gpu);
     vm.attach_rng();
     let (sensor_output, sensor_requests) = sensors::requests();
     let mut sensor_output = Some(sensor_output);
+    let log = RotationLog::new(File::create(&logcat)?, move |rotation| turner.turn(rotation));
+    let mut log = Some(log);
     let mut inputs = Vec::new();
     for console in 0..CONSOLE_COUNT {
         let output: Box<dyn Write + Send> = match console {
-            LOGCAT_CONSOLE => Box::new(File::create(&logcat)?),
+            LOGCAT_CONSOLE => Box::new(log.take().unwrap()),
             SENSORS_CONTROL_CONSOLE => Box::new(sensor_output.take().unwrap()),
             _ => Box::new(io::sink()),
         };
         inputs.push(vm.attach_console(output));
     }
+    let mut network = None;
     for connected in NETWORK_CARDS {
-        vm.attach_network_card(connected)?;
+        network = vm.attach_network_card(connected)?.or(network);
+    }
+    if let Some(network) = network {
+        installer::start(files, network, notices);
     }
     vm.attach_sound_card()?;
     let sensor_data = inputs.swap_remove(SENSORS_DATA_CONSOLE);

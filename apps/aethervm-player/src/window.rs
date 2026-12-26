@@ -1,21 +1,29 @@
 //! A Win32 window that shows the guest's screen and passes on mouse and keyboard input.
 //!
 //! The left button touches the screen, the right button goes back and the middle one goes home.
+//! Files can be dropped on the window. It turns along with Android's screen.
 
+use crate::gpu_view::{Area, GpuView};
+use crate::rotation::Rotation;
 use aethervm_core::devices::virtio_gpu::{Display, GpuScreen};
 use aethervm_core::devices::virtio_input::{Keyboard, Touchscreen};
 use std::cell::{Cell, RefCell};
+use std::ffi::OsString;
+use std::os::windows::ffi::OsStringExt;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+    AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
+    SetThreadDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture};
+use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{Result, w};
+use windows::core::{HSTRING, Result, w};
 
 // Linux key codes that Android treats as its navigation buttons.
 const KEY_BACK: u16 = 158;
@@ -25,6 +33,8 @@ const KEY_VOLUMEUP: u16 = 115;
 
 /// Sent when the GPU screen becomes available.
 const WM_GPU_SCREEN: u32 = WM_APP;
+/// Sent when Android has turned its screen, with the rotation's number.
+const WM_TURN: u32 = WM_APP + 1;
 
 struct Frame {
     width: u32,
@@ -36,8 +46,10 @@ struct Frame {
 struct Shared {
     frame: Mutex<Frame>,
     input: OnceLock<Input>,
-    /// Covers the frame's area of the window if the GPU shows frames itself.
-    gpu_screen: OnceLock<GpuScreen>,
+    /// Takes the files that are dropped on the window.
+    files: OnceLock<mpsc::Sender<PathBuf>>,
+    /// Handed over to the window's thread.
+    gpu_screen: Mutex<Option<GpuScreen>>,
 }
 
 struct Input {
@@ -47,6 +59,11 @@ struct Input {
 
 thread_local! {
     // Used by the window's thread only.
+    /// Where the window was before it last turned, and where it went.
+    static LAST_TURN: Cell<Option<(RECT, RECT)>> = const { Cell::new(None) };
+    static ROTATION: Cell<Rotation> = const { Cell::new(Rotation::None) };
+    /// Covers the picture's area of the window if the GPU shows frames itself.
+    static GPU_VIEW: RefCell<Option<GpuView>> = const { RefCell::new(None) };
     static TOUCHING: Cell<bool> = const { Cell::new(false) };
     static KEYS_DOWN: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
 }
@@ -65,7 +82,8 @@ impl Window {
         let shared = Arc::new(Shared {
             frame,
             input: OnceLock::new(),
-            gpu_screen: OnceLock::new(),
+            files: OnceLock::new(),
+            gpu_screen: Mutex::default(),
         });
         let (sender, receiver) = mpsc::channel();
         let for_window = Arc::clone(&shared);
@@ -86,6 +104,62 @@ impl Window {
     /// Sends the window's input to the guest from now on.
     pub fn connect_input(&self, touchscreen: Touchscreen, keyboard: Keyboard) {
         let _ = self.shared.input.set(Input { touchscreen, keyboard });
+    }
+
+    /// Accepts files that the user drops on the window from now on.
+    pub fn connect_files(&self, files: mpsc::Sender<PathBuf>) {
+        let _ = self.shared.files.set(files);
+        unsafe { DragAcceptFiles(HWND(self.hwnd as *mut _), true) };
+    }
+
+    pub fn turner(&self) -> Turner {
+        Turner { hwnd: self.hwnd }
+    }
+
+    pub fn notices(&self) -> Notices {
+        Notices { hwnd: self.hwnd }
+    }
+}
+
+/// Turns the window's picture.
+pub struct Turner {
+    hwnd: isize,
+}
+
+impl Turner {
+    /// Undoes this rotation from now on.
+    pub fn turn(&self, rotation: Rotation) {
+        let number = WPARAM(rotation.number() as usize);
+        unsafe {
+            let _ = PostMessageW(HWND(self.hwnd as *mut _), WM_TURN, number, LPARAM(0));
+        }
+    }
+}
+
+/// Tells the user what is going on.
+pub struct Notices {
+    hwnd: isize,
+}
+
+impl Notices {
+    /// Shows a short text in the window's title, or nothing if it is empty.
+    pub fn set_status(&self, status: &str) {
+        let title = match status {
+            "" => "AetherVM".into(),
+            _ => format!("AetherVM - {status}"),
+        };
+        unsafe {
+            let _ = SetWindowTextW(HWND(self.hwnd as *mut _), &HSTRING::from(title));
+        }
+    }
+
+    /// Shows a message and waits until the user closes it.
+    pub fn show_error(&self, message: &str) {
+        let hwnd = HWND(self.hwnd as *mut _);
+        unsafe {
+            SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            MessageBoxW(hwnd, &HSTRING::from(message), w!("AetherVM"), MB_OK | MB_ICONWARNING);
+        }
     }
 }
 
@@ -108,12 +182,9 @@ impl Display for Window {
 
     fn use_gpu_screen(&mut self, screen: GpuScreen) -> bool {
         let hwnd = HWND(self.hwnd as *mut _);
-        let _ = self.shared.gpu_screen.set(screen);
-        unsafe {
-            // Handled by the window's thread, which must create the screen, before this returns.
-            SendMessageW(hwnd, WM_GPU_SCREEN, WPARAM(0), LPARAM(0));
-            GetWindow(hwnd, GW_CHILD).is_ok()
-        }
+        *self.shared.gpu_screen.lock().unwrap() = Some(screen);
+        // The window's thread must create the view, and does so before this returns.
+        unsafe { SendMessageW(hwnd, WM_GPU_SCREEN, WPARAM(0), LPARAM(0)).0 != 0 }
     }
 }
 
@@ -149,7 +220,7 @@ fn create(width: u32, height: u32, shared: Arc<Shared>) -> Result<HWND> {
             WINDOW_EX_STYLE(0),
             w!("AetherVM"),
             w!("AetherVM"),
-            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, // Do not draw over the GPU screen
+            WS_OVERLAPPEDWINDOW,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             outer.right - outer.left,
@@ -195,14 +266,28 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam:
                 let _ = EndPaint(hwnd, &paint);
                 LRESULT(0)
             }
-            WM_SIZE | WM_GPU_SCREEN => {
+            WM_GPU_SCREEN => {
+                let created = shared.is_some_and(|shared| create_gpu_view(hwnd, shared));
+                LRESULT(created as isize)
+            }
+            WM_SIZE => {
+                if let Some(shared) = shared {
+                    place_gpu_view(hwnd, shared);
+                }
+                LRESULT(0)
+            }
+            WM_TURN => {
                 if let Some(shared) = shared
-                    && let Some(screen) = shared.gpu_screen.get()
-                    && let Some((_, area)) = placement(hwnd, &shared.frame.lock().unwrap())
+                    && let Some(rotation) = Rotation::from_number(wparam.0 as u32)
                 {
-                    let [x, y, width, height] =
-                        [area.x, area.y, area.width, area.height].map(|v| v as i32);
-                    screen.place(hwnd.0, x, y, width, height);
+                    turn(hwnd, shared, rotation);
+                }
+                LRESULT(0)
+            }
+            WM_DROPFILES => {
+                let files = dropped_files(HDROP(wparam.0 as *mut _));
+                if let Some(sender) = shared.and_then(|shared| shared.files.get()) {
+                    files.into_iter().for_each(|file| drop(sender.send(file)));
                 }
                 LRESULT(0)
             }
@@ -213,6 +298,123 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam:
             }
             _ => DefWindowProcW(hwnd, message, wparam, lparam),
         }
+    }
+}
+
+/// Lets the GPU show frames itself. Returns whether that works.
+fn create_gpu_view(hwnd: HWND, shared: &Shared) -> bool {
+    let screen = shared.gpu_screen.lock().unwrap().take();
+    let area = placement(hwnd, &shared.frame.lock().unwrap()).map(|(_, area)| area);
+    let (Some(screen), Some(area)) = (screen, area) else { return false };
+    match GpuView::new(hwnd, screen, area, ROTATION.get()) {
+        Ok(view) => {
+            GPU_VIEW.set(Some(view));
+            true
+        }
+        Err(e) => {
+            eprintln!("[AetherVM] Cannot show frames straight from the GPU: {e}");
+            false
+        }
+    }
+}
+
+fn place_gpu_view(hwnd: HWND, shared: &Shared) {
+    let area = placement(hwnd, &shared.frame.lock().unwrap()).map(|(_, area)| area);
+    GPU_VIEW.with_borrow(|view| {
+        if let (Some(view), Some(area)) = (view, area)
+            && let Err(e) = view.place(area, ROTATION.get())
+        {
+            eprintln!("[AetherVM] Cannot move the GPU's picture: {e}");
+        }
+    });
+}
+
+/// Turns the picture, and the window's shape with it.
+unsafe fn turn(hwnd: HWND, shared: &Shared, rotation: Rotation) {
+    let old = ROTATION.replace(rotation);
+    let sideways = |rotation: Rotation| rotation.turn_size((0, 1)) != (0, 1);
+    unsafe {
+        if sideways(old) != sideways(rotation) {
+            let picture = {
+                let frame = shared.frame.lock().unwrap();
+                rotation.turn_size((frame.width as i64, frame.height as i64))
+            };
+            let _ = turn_window(hwnd, picture);
+        }
+        // The size may be the same as before.
+        place_gpu_view(hwnd, shared);
+        let _ = InvalidateRect(hwnd, None, false);
+    }
+}
+
+/// Gives the window the shape of a picture that has just been turned to this size, and which keeps
+/// its scale. The window keeps its centre, but stays on the desktop and shrinks if it would not fit
+/// there. Turning back undoes all of that. A maximized or minimized window changes once restored.
+unsafe fn turn_window(hwnd: HWND, picture: (i64, i64)) -> Result<()> {
+    unsafe {
+        let mut placement =
+            WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+        GetWindowPlacement(hwnd, &mut placement)?;
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut info =
+            MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        GetMonitorInfoW(monitor, &mut info).ok()?;
+        let desktop = info.rcWork;
+
+        let mut border = RECT::default();
+        AdjustWindowRectExForDpi(
+            &mut border,
+            WS_OVERLAPPEDWINDOW,
+            false,
+            WINDOW_EX_STYLE(0),
+            GetDpiForWindow(hwnd),
+        )?;
+        let (border_width, border_height) = (border.right - border.left, border.bottom - border.top);
+        let inside = |outer: RECT| {
+            let width = outer.right - outer.left - border_width;
+            let height = outer.bottom - outer.top - border_height;
+            (width.max(1) as i64, height.max(1) as i64)
+        };
+        let outer = placement.rcNormalPosition;
+        let (old_height, old_width) = fit((picture.1, picture.0), inside(outer));
+        let (max_width, max_height) = inside(desktop);
+        let (width, height) =
+            fit(picture, (old_width.min(max_width), old_height.min(max_height)));
+        let (width, height) = (width as i32 + border_width, height as i32 + border_height);
+
+        // The placement's coordinates start at the desktop's corner, not the monitor's.
+        let offset = (desktop.left - info.rcMonitor.left, desktop.top - info.rcMonitor.top);
+        let (left, top) = (desktop.left - offset.0, desktop.top - offset.1);
+        let (right, bottom) = (desktop.right - offset.0, desktop.bottom - offset.1);
+        let x = ((outer.left + outer.right - width) / 2).min(right - width).max(left);
+        let y = ((outer.top + outer.bottom - height) / 2).min(bottom - height).max(top);
+        let turned = RECT { left: x, top: y, right: x + width, bottom: y + height };
+        placement.rcNormalPosition = match LAST_TURN.get() {
+            // The user has not moved it since.
+            Some((before, after)) if after == outer => before,
+            _ => turned,
+        };
+        LAST_TURN.set(Some((outer, placement.rcNormalPosition)));
+        let normal = placement.showCmd == SW_SHOWNORMAL.0 as u32;
+        // Neither takes the focus from another window.
+        placement.showCmd = if normal { SW_SHOWNOACTIVATE } else { SW_SHOWNA }.0 as u32;
+        SetWindowPlacement(hwnd, &placement)
+    }
+}
+
+/// Takes the list out of a WM_DROPFILES message.
+unsafe fn dropped_files(drop: HDROP) -> Vec<PathBuf> {
+    unsafe {
+        let count = DragQueryFileW(drop, u32::MAX, None);
+        let files = (0..count).map(|i| {
+            let length = DragQueryFileW(drop, i, None) as usize;
+            let mut name = vec![0; length + 1]; // Ends with a zero
+            DragQueryFileW(drop, i, Some(&mut name));
+            OsString::from_wide(&name[..length]).into()
+        });
+        let files = files.collect();
+        DragFinish(drop);
+        files
     }
 }
 
@@ -317,34 +519,52 @@ fn guest_position(hwnd: HWND, shared: &Shared, lparam: LPARAM) -> Option<(u32, u
     let (mouse_x, mouse_y) = (lparam.0 as i16 as i64, (lparam.0 >> 16) as i16 as i64);
     let frame = shared.frame.lock().unwrap();
     let (_, area) = placement(hwnd, &frame)?;
-    let (x, y) = (mouse_x - area.x, mouse_y - area.y);
-    let inside = (0..area.width).contains(&x) && (0..area.height).contains(&y);
+    let (width, height) = (area.width as i64, area.height as i64);
+    let (x, y) = (mouse_x - area.x as i64, mouse_y - area.y as i64);
+    let inside = (0..width).contains(&x) && (0..height).contains(&y);
     let scale = |at: i64, size: i64, guest: u32| {
         (at.clamp(0, size - 1) * guest as i64 / size) as u32
     };
-    Some((scale(x, area.width, frame.width), scale(y, area.height, frame.height), inside))
+    let screen = (frame.width, frame.height);
+    let upright = ROTATION.get().turn_size(screen);
+    let position = (scale(x, width, upright.0), scale(y, height, upright.1));
+    let (x, y) = ROTATION.get().to_screen(position, screen);
+    Some((x, y, inside))
 }
 
-struct Area {
-    x: i64,
-    y: i64,
-    width: i64,
-    height: i64,
+/// The largest size with the picture's proportions that fits into `space`.
+fn fit(picture: (i64, i64), space: (i64, i64)) -> (i64, i64) {
+    if space.0 * picture.1 <= space.1 * picture.0 {
+        (space.0, space.0 * picture.1 / picture.0)
+    } else {
+        (space.1 * picture.0 / picture.1, space.1)
+    }
 }
 
-/// The window's client area, and the largest centred part of it with the frame's proportions.
+/// The window's client area, and the largest centred part of it with the picture's proportions.
 fn placement(hwnd: HWND, frame: &Frame) -> Option<(RECT, Area)> {
     let mut client = RECT::default();
     unsafe { GetClientRect(hwnd, &mut client).ok()? };
-    let (frame_width, frame_height) = (frame.width as i64, frame.height as i64);
+    let picture = ROTATION.get().turn_size((frame.width as i64, frame.height as i64));
     let (max_width, max_height) = (client.right as i64, client.bottom as i64);
-    let (width, height) = if max_width * frame_height <= max_height * frame_width {
-        (max_width, max_width * frame_height / frame_width)
-    } else {
-        (max_height * frame_width / frame_height, max_height)
-    };
-    let area = Area { x: (max_width - width) / 2, y: (max_height - height) / 2, width, height };
+    let (width, height) = fit(picture, (max_width, max_height));
+    let [x, y] = [(max_width - width) / 2, (max_height - height) / 2].map(|v| v as i32);
+    let area = Area { x, y, width: width as i32, height: height as i32 };
     (width > 0 && height > 0).then_some((client, area))
+}
+
+/// Turns a frame upright.
+fn turn_pixels(frame: &Frame, rotation: Rotation) -> Vec<[u8; 4]> {
+    let screen = (frame.width, frame.height);
+    let (width, height) = rotation.turn_size(screen);
+    let (pixels, _) = frame.pixels.as_chunks::<4>();
+    let positions = (0..height).flat_map(|y| (0..width).map(move |x| (x, y)));
+    positions
+        .map(|position| {
+            let (x, y) = rotation.to_screen(position, screen);
+            pixels[y as usize * frame.width as usize + x as usize]
+        })
+        .collect()
 }
 
 /// Draws the frame with black bars around it.
@@ -352,11 +572,15 @@ unsafe fn draw(hwnd: HWND, dc: HDC, frame: &Frame) {
     let Some((client, Area { x, y, width, height })) = placement(hwnd, frame) else {
         return;
     };
+    let rotation = ROTATION.get();
+    let (frame_width, frame_height) = rotation.turn_size((frame.width, frame.height));
+    let turned = (rotation != Rotation::None).then(|| turn_pixels(frame, rotation));
+    let pixels = turned.as_ref().map_or(frame.pixels.as_ptr().cast(), |turned| turned.as_ptr());
     let info = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: frame.width as i32,
-            biHeight: -(frame.height as i32), // Top-down
+            biWidth: frame_width as i32,
+            biHeight: -(frame_height as i32), // Top-down
             biPlanes: 1,
             biBitCount: 32,
             biCompression: BI_RGB.0,
@@ -367,25 +591,25 @@ unsafe fn draw(hwnd: HWND, dc: HDC, frame: &Frame) {
     unsafe {
         let black = HBRUSH(GetStockObject(BLACK_BRUSH).0);
         for bar in [
-            RECT { right: x as i32, ..client },
-            RECT { left: (x + width) as i32, ..client },
-            RECT { bottom: y as i32, ..client },
-            RECT { top: (y + height) as i32, ..client },
+            RECT { right: x, ..client },
+            RECT { left: x + width, ..client },
+            RECT { bottom: y, ..client },
+            RECT { top: y + height, ..client },
         ] {
             FillRect(dc, &bar, black);
         }
         SetStretchBltMode(dc, HALFTONE);
         StretchDIBits(
             dc,
-            x as i32,
-            y as i32,
-            width as i32,
-            height as i32,
+            x,
+            y,
+            width,
+            height,
             0,
             0,
-            frame.width as i32,
-            frame.height as i32,
-            Some(frame.pixels.as_ptr() as *const _),
+            frame_width as i32,
+            frame_height as i32,
+            Some(pixels.cast()),
             &info,
             DIB_RGB_COLORS,
             SRCCOPY,

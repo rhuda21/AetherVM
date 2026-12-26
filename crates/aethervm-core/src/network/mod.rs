@@ -14,7 +14,7 @@ use std::collections::hash_map::{Entry, RandomState};
 use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, ErrorKind};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -49,6 +49,8 @@ const UDP_BATCH: usize = 32;
 /// Hands the guest's frames to the router's thread.
 struct Mailbox {
     frames: Mutex<VecDeque<Vec<u8>>>,
+    /// Streams to connect to these ports of the guest.
+    calls: Mutex<Vec<(TcpStream, u16)>>,
     disconnected: AtomicBool,
     /// Whether the router waits for its sockets, and has to be woken through `bell`.
     sleeping: AtomicBool,
@@ -80,13 +82,48 @@ impl Network for Mailbox {
     }
 }
 
+/// Reaches services that run inside the guest.
+pub struct GuestNetwork(Arc<Mailbox>);
+
+impl GuestNetwork {
+    /// Connects to a TCP port of the guest. Returns at once; the stream ends if the guest refuses
+    /// or does not answer. Other programs on the host cannot use the connection.
+    pub fn connect(&self, port: u16) -> io::Result<TcpStream> {
+        let (ours, routers) = stream_pair()?;
+        routers.set_nonblocking(true)?;
+        self.0.calls.lock().unwrap().push((routers, port));
+        self.0.ring();
+        Ok(ours)
+    }
+
+    pub(crate) fn network(&self) -> Arc<dyn Network> {
+        Arc::clone(&self.0) as _
+    }
+}
+
+/// Two streams that are connected to each other.
+fn stream_pair() -> io::Result<(TcpStream, TcpStream)> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let one = TcpStream::connect(listener.local_addr()?)?;
+    loop {
+        let (other, from) = listener.accept()?;
+        // Another program could have connected first.
+        if from == one.local_addr()? {
+            one.set_nodelay(true)?;
+            other.set_nodelay(true)?;
+            return Ok((one, other));
+        }
+    }
+}
+
 /// Starts a router at the other end of `cable`.
-pub fn start_router(cable: Arc<Cable>) -> io::Result<Arc<dyn Network>> {
+pub fn start_router(cable: Arc<Cable>) -> io::Result<GuestNetwork> {
     let bell = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
     bell.connect(bell.local_addr()?)?;
     bell.set_nonblocking(true)?;
     let mailbox = Arc::new(Mailbox {
         frames: Mutex::default(),
+        calls: Mutex::default(),
         disconnected: AtomicBool::new(false),
         sleeping: AtomicBool::new(false),
         bell,
@@ -98,7 +135,7 @@ pub fn start_router(cable: Arc<Cable>) -> io::Result<Arc<dyn Network>> {
             eprintln!("[AetherVM] Network stopped: {e}");
         }
     })?;
-    Ok(mailbox)
+    Ok(GuestNetwork(mailbox))
 }
 
 /// Not in the list of sockets that were waited for.
@@ -155,6 +192,9 @@ impl Router {
             for frame in &frames {
                 self.receive(frame);
             }
+            for (stream, port) in std::mem::take(&mut *mailbox.calls.lock().unwrap()) {
+                self.call_guest(stream, port);
+            }
             self.serve_sockets(&poll);
             self.cable.flush();
         }
@@ -181,6 +221,7 @@ impl Router {
 
         mailbox.sleeping.store(true, Ordering::SeqCst);
         let idle = mailbox.frames.lock().unwrap().is_empty()
+            && mailbox.calls.lock().unwrap().is_empty()
             && !mailbox.disconnected.load(Ordering::SeqCst);
         let timeout = if idle {
             // Rounded up, or the last millisecond would be spent asking again and again.
@@ -447,6 +488,21 @@ impl Router {
             }
             None => segment.refuse(&route, &self.cable),
         }
+    }
+
+    /// Connects `stream` to a port of the guest, as if the router itself did.
+    fn call_guest(&mut self, stream: TcpStream, port: u16) {
+        const FIRST_DYNAMIC_PORT: u16 = 49152;
+        let key = loop {
+            let own_port = self.random_number() as u16 | FIRST_DYNAMIC_PORT;
+            let key = (port, ROUTER, own_port);
+            if !self.tcp.contains_key(&key) {
+                break key;
+            }
+        };
+        let route = self.route_from(ROUTER);
+        let connection = Connection::call(stream, (key.2, port), route, self.random_number());
+        self.tcp.insert(key, TcpFlow { connection, poll_index: NOT_POLLED });
     }
 
     fn random_number(&mut self) -> u32 {
