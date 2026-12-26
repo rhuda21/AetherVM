@@ -2,6 +2,7 @@ mod adb;
 mod android;
 mod apk;
 mod avb;
+mod clipboard;
 mod controls;
 mod cuttlefish;
 mod disk_image;

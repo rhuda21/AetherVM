@@ -4,6 +4,7 @@
 //! merged ramdisk, the partitioned disk and the `androidboot.*` settings below.
 
 use crate::avb::{self, VbmetaDigest};
+use crate::clipboard;
 use crate::controls;
 use crate::disk_image::{self, Partition};
 use crate::gpu;
@@ -103,6 +104,9 @@ pub fn boot(image_dir: &Path, data_dir: &Path, options: Options) -> Result<(), B
     window.connect_files(dropped);
     let (asked, actions) = mpsc::channel();
     window.connect_actions(asked);
+    let (visited, visits) = mpsc::channel();
+    window.connect_visits(visited);
+    let handle = window.handle();
     let turner = window.turner();
     let accelerated = attach_display(&mut vm, window, settings.use_gpu);
     vm.attach_rng();
@@ -133,6 +137,7 @@ pub fn boot(image_dir: &Path, data_dir: &Path, options: Options) -> Result<(), B
             sent.clone(),
             runs_arm,
         );
+        clipboard::start(visits, Arc::clone(&network), handle, settings_file.clone());
         controls::start(actions, network, control_notices, settings_file, sent);
     }
     vm.attach_sound_card()?;

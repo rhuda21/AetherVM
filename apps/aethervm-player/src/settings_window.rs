@@ -75,11 +75,12 @@ enum Control {
     Density,
     Files,
     Screenshots,
+    Clipboard,
     Later,
     Restart,
 }
 
-const CONTROLS: [Control; 12] = [
+const CONTROLS: [Control; 13] = [
     Control::Tab(Tab::Performance),
     Control::Tab(Tab::Display),
     Control::Tab(Tab::Integration),
@@ -90,13 +91,14 @@ const CONTROLS: [Control; 12] = [
     Control::Density,
     Control::Files,
     Control::Screenshots,
+    Control::Clipboard,
     Control::Later,
     Control::Restart,
 ];
 
 /// The cards with their tab, position, icon, title and explanation.
 /// The icons exist in the icon fonts of both Windows 10 and 11.
-const CARDS: [(Tab, Control, f32, char, &str, &str); 7] = [
+const CARDS: [(Tab, Control, f32, char, &str, &str); 8] = [
     (Tab::Performance, Control::Cores, 64.0, '\u{E950}', "Processor cores", "More cores help with heavy games"),
     (Tab::Performance, Control::Memory, 132.0, '\u{E964}', "Memory", "Taken from Windows while Android runs"),
     (Tab::Performance, Control::Graphics, 200.0, '\u{F211}', "Graphics card", "Turn off only if the picture is wrong"),
@@ -105,6 +107,7 @@ const CARDS: [(Tab, Control, f32, char, &str, &str); 7] = [
     // These show the folder instead of an explanation.
     (Tab::Integration, Control::Files, 64.0, '\u{E8B7}', "Files from Android", ""),
     (Tab::Integration, Control::Screenshots, 132.0, '\u{E722}', "Screenshots", ""),
+    (Tab::Integration, Control::Clipboard, 200.0, '\u{E8C8}', "Clipboard", "Copy here, paste there"),
 ];
 
 /// Something under the mouse.
@@ -186,6 +189,15 @@ impl Page {
         self.now.needs_restart(&self.saved)
     }
 
+    /// The state of a switch.
+    fn is_on(&self, control: Control) -> Option<bool> {
+        match control {
+            Control::Graphics => Some(self.now.use_gpu),
+            Control::Clipboard => Some(self.now.share_clipboard),
+            _ => None,
+        }
+    }
+
     /// The folder a control is about.
     fn folder(&self, control: Control) -> Option<PathBuf> {
         match control {
@@ -253,7 +265,7 @@ impl Page {
                 Rect::new(8.0, y, TABS_WIDTH - 16.0, TAB_HEIGHT)
             }
             Control::Cores => on_card(SLIDER_WIDTH, BOX.1),
-            Control::Graphics => on_card(SWITCH.0, SWITCH.1),
+            Control::Graphics | Control::Clipboard => on_card(SWITCH.0, SWITCH.1),
             Control::Memory | Control::Screen | Control::Density => on_card(BOX.0, BOX.1),
             Control::Files | Control::Screenshots => on_card(96.0, BOX.1),
             Control::Later => Rect::new(WIDTH - MARGIN - 296.0, FOOTER, 144.0, 32.0),
@@ -287,7 +299,7 @@ impl Page {
             .into_iter()
             .find(|&control| {
                 // Easier to hit than they look
-                let more = if control == Control::Graphics { 8.0 } else { 0.0 };
+                let more = if self.is_on(control).is_some() { 8.0 } else { 0.0 };
                 self.is_enabled(control) && Self::area(control).grow(more).contains(point)
             })
             .map(Target::Control)
@@ -352,6 +364,7 @@ impl Page {
             Control::Tab(tab) => self.tab = tab,
             Control::Cores => {}
             Control::Graphics => self.now.use_gpu ^= true,
+            Control::Clipboard => self.now.share_clipboard ^= true,
             Control::Memory | Control::Screen | Control::Density => {
                 self.open = self.list(control).map(|(_, selected)| (control, selected));
             }
@@ -456,7 +469,7 @@ impl Page {
             canvas.text(explanation, text, Font::Caption, left, theme.text_secondary);
             match control {
                 Control::Cores => self.draw_slider(canvas, theme),
-                Control::Graphics => self.draw_switch(canvas, theme),
+                Control::Graphics | Control::Clipboard => self.draw_switch(control, canvas, theme),
                 Control::Files | Control::Screenshots => {
                     self.draw_button(control, "Change", false, canvas, theme)
                 }
@@ -540,12 +553,12 @@ impl Page {
         canvas.text(&cores, value, Font::Body, Align::Right, theme.text);
     }
 
-    fn draw_switch(&self, canvas: &Canvas, theme: &Theme) {
-        let area = Self::area(Control::Graphics);
-        let target = Some(Target::Control(Control::Graphics));
+    fn draw_switch(&self, control: Control, canvas: &Canvas, theme: &Theme) {
+        let area = Self::area(control);
+        let target = Some(Target::Control(control));
         let knob = if self.hovered == target { 7.0 } else { 6.0 };
         let middle = area.y + area.height / 2.0;
-        let (text, x, colour) = if self.now.use_gpu {
+        let (text, x, colour) = if self.is_on(control) == Some(true) {
             canvas.fill(area, area.height / 2.0, theme.accent);
             ("On", area.right() - 10.0, theme.on_accent)
         } else {

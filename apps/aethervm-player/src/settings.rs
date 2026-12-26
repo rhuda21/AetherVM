@@ -23,6 +23,8 @@ pub struct Settings {
     /// Pixels per inch, which decides how large everything looks. `None` follows the screen.
     pub density: Option<u32>,
     pub use_gpu: bool,
+    /// Whether text copied on one side can be pasted on the other.
+    pub share_clipboard: bool,
     /// Where files from Android go, if not to the usual folder.
     pub files_folder: Option<PathBuf>,
     /// The same for screenshots
@@ -38,6 +40,7 @@ impl Default for Settings {
             screen: (720, 1280),
             density: None,
             use_gpu: true,
+            share_clipboard: true,
             files_folder: None,
             screenshots_folder: None,
         }
@@ -76,9 +79,13 @@ impl Settings {
 
     /// Whether Android has to start again for a change from `other` to these settings.
     pub fn needs_restart(&self, other: &Self) -> bool {
-        let without_folders =
-            |settings: &Self| Self { files_folder: None, screenshots_folder: None, ..settings.clone() };
-        without_folders(self) != without_folders(other)
+        let essential = |settings: &Self| Self {
+            share_clipboard: true,
+            files_folder: None,
+            screenshots_folder: None,
+            ..settings.clone()
+        };
+        essential(self) != essential(other)
     }
 
     fn parse(text: &str) -> Self {
@@ -113,6 +120,7 @@ impl Settings {
                         settings.screenshots_folder = folder;
                     }
                 }
+                "clipboard" => settings.share_clipboard = value != "off",
                 "graphics" => settings.use_gpu = value != "cpu",
                 _ => {}
             }
@@ -124,9 +132,10 @@ impl Settings {
         let (width, height) = self.screen;
         let density = self.density.map_or("auto".into(), |density| density.to_string());
         let graphics = if self.use_gpu { "gpu" } else { "cpu" };
+        let clipboard = if self.share_clipboard { "on" } else { "off" };
         let mut text = format!(
             "cores = {}\nmemory_gb = {}\nscreen = {width}x{height}\ndensity = {density}\n\
-             graphics = {graphics}\n",
+             graphics = {graphics}\nclipboard = {clipboard}\n",
             self.cores, self.memory_gb
         );
         let folders =
@@ -168,6 +177,7 @@ mod tests {
             screen: (1920, 1080),
             density: Some(240),
             use_gpu: false,
+            share_clipboard: false,
             files_folder: Some("D:\\a = b".into()),
             screenshots_folder: Some("D:\\c".into()),
         };

@@ -64,6 +64,8 @@ struct Shared {
     files: OnceLock<mpsc::Sender<PathBuf>>,
     /// Takes what the user wants to happen in Android.
     actions: OnceLock<mpsc::Sender<Action>>,
+    /// Learns when the user comes to the window and leaves it.
+    visits: OnceLock<mpsc::Sender<bool>>,
     settings_file: PathBuf,
     /// Handed over to the window's thread.
     gpu_screen: Mutex<Option<GpuScreen>>,
@@ -109,6 +111,7 @@ impl Window {
             input: OnceLock::new(),
             files: OnceLock::new(),
             actions: OnceLock::new(),
+            visits: OnceLock::new(),
             settings_file,
             gpu_screen: Mutex::default(),
         });
@@ -142,6 +145,19 @@ impl Window {
     /// Reports what the user asks of Android from now on.
     pub fn connect_actions(&self, actions: mpsc::Sender<Action>) {
         let _ = self.shared.actions.set(actions);
+    }
+
+    /// Reports from now on when the user comes to the window (true) and leaves it.
+    pub fn connect_visits(&self, visits: mpsc::Sender<bool>) {
+        if unsafe { GetForegroundWindow() } == HWND(self.hwnd as *mut _) {
+            let _ = visits.send(true);
+        }
+        let _ = self.shared.visits.set(visits);
+    }
+
+    /// The window's handle, as a number that can go to other threads.
+    pub fn handle(&self) -> isize {
+        self.hwnd
     }
 
     pub fn turner(&self) -> Turner {
@@ -294,6 +310,11 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam:
             && message == WM_MOUSEMOVE
         {
             show_toolbar_at_edge(hwnd, shared, lparam);
+        }
+        if message == WM_ACTIVATE
+            && let Some(visits) = shared.and_then(|shared| shared.visits.get())
+        {
+            let _ = visits.send(wparam.0 as u32 & 0xFFFF != WA_INACTIVE);
         }
         if let Some(shared) = shared
             && let Some(input) = shared.input.get()
