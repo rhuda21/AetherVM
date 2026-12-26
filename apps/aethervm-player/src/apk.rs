@@ -42,8 +42,12 @@ fn file_names(mut archive: impl Read + Seek) -> io::Result<Option<Vec<String>>> 
     Ok(Some(names))
 }
 
-/// Explains why this emulator cannot run the app, if that is so.
-pub fn find_obstacle(apk: impl Read + Seek) -> io::Result<Option<&'static str>> {
+/// Explains why this emulator cannot run the app, if that is so. `runs_arm` tells whether Android
+/// has a translator for 64-bit ARM code.
+pub fn find_obstacle(
+    apk: impl Read + Seek,
+    runs_arm: bool,
+) -> io::Result<Option<&'static str>> {
     let Some(names) = file_names(apk)? else {
         return Ok(Some("This is not an Android app, or the file is damaged."));
     };
@@ -55,19 +59,20 @@ pub fn find_obstacle(apk: impl Read + Seek) -> io::Result<Option<&'static str>> 
             "This is not an Android app."
         }));
     }
-    // The image claims to run ARM code, so it would install such an app, which would then crash.
+    // Android itself would install these apps too, but they would crash.
     let architectures: BTreeSet<&str> = names
         .iter()
         .filter_map(|name| name.strip_prefix("lib/")?.split_once('/'))
         .filter(|(_, file)| file.ends_with(".so"))
         .map(|(architecture, _)| architecture)
         .collect();
-    Ok(if architectures.is_empty() || architectures.contains("x86_64") {
+    let arm = architectures.contains("arm64-v8a");
+    Ok(if architectures.is_empty() || architectures.contains("x86_64") || arm && runs_arm {
         None
-    } else if architectures.contains("x86") {
-        Some("This app is made for 32-bit devices only, which AetherVM does not support.")
+    } else if arm {
+        Some("This app is made for ARM phones only, and the ARM translator is not installed.")
     } else {
-        Some("This app is made for ARM phones only, which AetherVM does not support yet.")
+        Some("This app is made for 32-bit devices only, which AetherVM does not support.")
     })
 }
 
@@ -84,7 +89,7 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
-    fn obstacle(names: &[&str]) -> Option<&'static str> {
+    fn obstacle(names: &[&str], runs_arm: bool) -> Option<&'static str> {
         let mut archive = b"contents".to_vec();
         let start = archive.len() as u32;
         for name in names {
@@ -101,18 +106,22 @@ mod tests {
         archive.extend(length.to_le_bytes());
         archive.extend(start.to_le_bytes());
         archive.extend(b"\x02\0hi"); // Comment
-        find_obstacle(Cursor::new(archive)).unwrap()
+        find_obstacle(Cursor::new(archive), runs_arm).unwrap()
     }
 
     #[test]
     fn only_apps_with_foreign_code_are_refused() {
         const MANIFEST: &str = "AndroidManifest.xml";
         let arm = "lib/arm64-v8a/libgame.so";
-        assert_eq!(obstacle(&[MANIFEST, "classes.dex"]), None);
-        assert_eq!(obstacle(&[MANIFEST, arm, "lib/x86_64/libgame.so"]), None);
-        assert!(obstacle(&[MANIFEST, arm]).unwrap().contains("ARM"));
-        assert!(obstacle(&[MANIFEST, arm, "lib/x86/libgame.so"]).unwrap().contains("32-bit"));
-        assert!(obstacle(&["base.apk"]).unwrap().contains("bundle"));
-        assert!(find_obstacle(Cursor::new(b"hello")).unwrap().is_some());
+        let old_arm = "lib/armeabi-v7a/libgame.so";
+        for runs_arm in [false, true] {
+            assert_eq!(obstacle(&[MANIFEST, "classes.dex"], runs_arm), None);
+            assert_eq!(obstacle(&[MANIFEST, arm, "lib/x86_64/libgame.so"], runs_arm), None);
+            assert!(obstacle(&[MANIFEST, old_arm], runs_arm).unwrap().contains("32-bit"));
+            assert!(obstacle(&["base.apk"], runs_arm).unwrap().contains("bundle"));
+            assert!(find_obstacle(Cursor::new(b"hello"), runs_arm).unwrap().is_some());
+        }
+        assert_eq!(obstacle(&[MANIFEST, arm, old_arm], true), None);
+        assert!(obstacle(&[MANIFEST, arm, "lib/x86/libgame.so"], false).unwrap().contains("ARM"));
     }
 }

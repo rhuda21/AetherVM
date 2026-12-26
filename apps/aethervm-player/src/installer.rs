@@ -17,8 +17,9 @@ const RETRY_INTERVAL: Duration = Duration::from_secs(1);
 /// How long to tell that an app was installed.
 const NOTICE_TIME: Duration = Duration::from_secs(6);
 
-/// Installs all `files` one after the other on a new thread.
-pub fn start(files: Receiver<PathBuf>, network: GuestNetwork, notices: Notices) {
+/// Installs all `files` one after the other on a new thread. `runs_arm` tells whether Android can
+/// run apps made for ARM processors.
+pub fn start(files: Receiver<PathBuf>, network: GuestNetwork, notices: Notices, runs_arm: bool) {
     thread::spawn(move || {
         loop {
             let file = match files.recv_timeout(NOTICE_TIME) {
@@ -33,7 +34,7 @@ pub fn start(files: Receiver<PathBuf>, network: GuestNetwork, notices: Notices) 
                 Err(RecvTimeoutError::Disconnected) => return,
             };
             let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
-            match install(&file, &name, &network, &notices) {
+            match install(&file, &name, &network, &notices, runs_arm) {
                 Ok(()) => {
                     println!("[AetherVM] Installed {name}");
                     notices.set_status(&format!("Installed {name}"));
@@ -53,6 +54,7 @@ fn install(
     name: &str,
     network: &GuestNetwork,
     notices: &Notices,
+    runs_arm: bool,
 ) -> Result<(), String> {
     if path.is_dir() {
         return Err("This is a folder, not an APK file.".into());
@@ -60,7 +62,7 @@ fn install(
     let unreadable = |e: io::Error| format!("The file cannot be read: {e}");
     let mut file = File::open(path).map_err(unreadable)?;
     let size = file.metadata().map_err(unreadable)?.len();
-    if let Some(obstacle) = apk::find_obstacle(&mut file).map_err(unreadable)? {
+    if let Some(obstacle) = apk::find_obstacle(&mut file, runs_arm).map_err(unreadable)? {
         return Err(obstacle.into());
     }
     io::Seek::rewind(&mut file).map_err(unreadable)?;

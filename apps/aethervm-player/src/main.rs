@@ -4,11 +4,14 @@ mod apk;
 mod avb;
 mod cuttlefish;
 mod disk_image;
+mod erofs;
 mod gpu;
 mod gpu_view;
 mod installer;
+mod ramdisk;
 mod rotation;
 mod sensors;
+mod translator;
 mod window;
 
 use aethervm_core::VirtualMachine;

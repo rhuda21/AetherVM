@@ -84,6 +84,25 @@ pub fn build_gpt_disk(path: &Path, partitions: &[Partition]) -> io::Result<()> {
     fs::rename(&partial, path)
 }
 
+/// Overwrites the start of the partition called `name` on an existing GPT disk.
+pub fn write_partition(disk: &Path, name: &str, data: &[u8]) -> io::Result<()> {
+    let mut disk = File::options().read(true).write(true).open(disk)?;
+    let mut entries = vec![0; GPT_ENTRIES_BYTES];
+    disk.seek(SeekFrom::Start(2 * SECTOR))?;
+    disk.read_exact(&mut entries)?;
+    let mut encoded: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    encoded.resize(72, 0);
+    let entry = entries
+        .chunks(GPT_ENTRY_SIZE)
+        .find(|entry| entry[56..] == encoded)
+        .ok_or_else(|| invalid(&format!("the disk has no partition {name}")))?;
+    let lba = |at: usize| u64::from_le_bytes(entry[at..at + 8].try_into().unwrap());
+    if data.len() as u64 > (lba(40) + 1 - lba(32)) * SECTOR {
+        return Err(invalid(&format!("the partition {name} is too small")));
+    }
+    write_at(&mut disk, lba(32) * SECTOR, data)
+}
+
 fn gpt_header(lba: u64, other_lba: u64, entries_lba: u64, last_lba: u64, entries: &[u8]) -> Vec<u8> {
     let mut header = vec![0u8; SECTOR as usize];
     header[0..8].copy_from_slice(b"EFI PART");
@@ -252,6 +271,9 @@ mod tests {
         let path = dir.join("disk.img");
         let parts = [part("a", Some("raw"), 0), part("b", Some("sparse"), 0), part("c", None, 4096)];
         build_gpt_disk(&path, &parts).unwrap();
+        write_partition(&path, "c", &[5; 4096]).unwrap();
+        assert!(write_partition(&path, "c", &[5; 4097]).is_err());
+        assert!(write_partition(&path, "d", &[5]).is_err());
         let disk = fs::read(&path).unwrap();
         fs::remove_dir_all(&dir).unwrap();
 
@@ -263,6 +285,7 @@ mod tests {
         assert_eq!(disk[2 * mb..2 * mb + 4096], [9u8; 4096]);
         assert_eq!(disk[2 * mb + 4096..2 * mb + 8192], [0u8; 4096]);
         assert_eq!(disk[2 * mb + 8192..2 * mb + 8196], [4, 3, 2, 1]);
+        assert_eq!(disk[3 * mb..3 * mb + 4097], [&[5; 4096][..], &[0]].concat());
         assert_eq!(disk[1024 + 56], b'a');
         assert_eq!(disk[1024 + 128 + 40..][..8], ((2 * mb as u64 + 12288) / 512 - 1).to_le_bytes());
     }

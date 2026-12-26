@@ -9,6 +9,7 @@ use crate::gpu;
 use crate::installer;
 use crate::rotation::RotationLog;
 use crate::sensors;
+use crate::translator;
 use crate::window::Window;
 use aethervm_core::VirtualMachine;
 use aethervm_core::boot::with_bootconfig;
@@ -20,6 +21,8 @@ use std::sync::mpsc;
 
 const MB: u64 = crate::MB as u64;
 const RAM_SIZE: usize = 3072 * crate::MB;
+/// Which of the image's disk layouts to use.
+const FSTAB_SUFFIX: &str = "cf.ext4.cts";
 const SCREEN_SIZE: (u32, u32) = (720, 1280);
 const VBMETA_SIZE: u64 = 64 * 1024;
 const METADATA_SIZE: u64 = 64 * MB;
@@ -64,6 +67,16 @@ pub fn boot(
         println!("[AetherVM] Creating {} (first boot only)", disk.display());
         disk_image::build_gpt_disk(&disk, &partitions(image_dir))?;
     }
+    let mut ramdisks = vec![vendor.ramdisk, ramdisk];
+    let translator = image_dir.with_file_name("translator");
+    let runs_arm = translator::is_installed(&translator);
+    let extra;
+    if runs_arm {
+        extra = translator::install(&translator, &disk, vendor.ramdisk, FSTAB_SUFFIX)?;
+        ramdisks.push(&extra);
+    } else {
+        println!("[AetherVM] No ARM translator in {}", translator.display());
+    }
     let logcat = data_dir.join("logcat.txt");
     println!("[AetherVM] Android log: {}", logcat.display());
 
@@ -96,16 +109,16 @@ pub fn boot(
         network = vm.attach_network_card(connected)?.or(network);
     }
     if let Some(network) = network {
-        installer::start(files, network, notices);
+        installer::start(files, network, notices, runs_arm);
     }
     vm.attach_sound_card()?;
     let sensor_data = inputs.swap_remove(SENSORS_DATA_CONSOLE);
     let sensor_control = inputs.swap_remove(SENSORS_CONTROL_CONSOLE);
     sensors::serve(sensor_requests, sensor_control, sensor_data);
 
-    // The generic ramdisk unpacks over the vendor one.
+    // Each ramdisk unpacks over the ones before.
     let config = bootconfig(vendor.bootconfig, &avb::vbmeta_digest(image_dir)?, accelerated);
-    let initrd = with_bootconfig(&[vendor.ramdisk, ramdisk].concat(), &config);
+    let initrd = with_bootconfig(&ramdisks.concat(), &config);
     crate::run(vm, kernel, Some(&initrd), vendor.cmdline)
 }
 
@@ -184,7 +197,7 @@ fn bootconfig(vendor: &str, vbmeta: &VbmetaDigest, accelerated: bool) -> String 
         ("serialconsole", "0"),
         ("ddr_size", "3072MB"),
         ("lcd_density", "320"),
-        ("fstab_suffix", "cf.ext4.cts"),
+        ("fstab_suffix", FSTAB_SUFFIX),
         ("setupwizard_mode", "DISABLED"),
         ("enable_bootanimation", "1"),
         ("enable_confirmationui", "0"),
