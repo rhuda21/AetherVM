@@ -2,12 +2,15 @@
 //! is always there, in `data` beside the image, and the others are in `androids`.
 
 use crate::disk_image;
+use crate::machines;
 use crate::settings;
 use std::fs::{self, File};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::Duration;
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Storage::FileSystem::GetCompressedFileSizeW;
 use windows::core::PCWSTR;
@@ -18,7 +21,7 @@ const OTHERS_FOLDER: &str = "androids";
 const NAME_FILE: &str = "name.txt";
 const LOCK_FILE: &str = "lock";
 /// What a copy takes along besides the disk
-const COPIED: [&str; 2] = [settings::FILE_NAME, "sent files.txt"];
+const COPIED: [&str; 3] = [settings::FILE_NAME, "sent files.txt", machines::CONFIG_FILE];
 const KEYS_FOLDER: &str = "keys";
 /// The most characters a name can have
 pub const LONGEST_NAME: usize = 40;
@@ -39,7 +42,14 @@ pub fn list(image_dir: &Path) -> Vec<Android> {
     let main = main_folder(image_dir);
     let name = read_name(&main).unwrap_or_else(|| "Android".into());
     let mut androids = vec![Android { folder: main, name, is_main: true }];
-    let mut others: Vec<_> = fs::read_dir(image_dir.with_file_name(OTHERS_FOLDER))
+    let others = list_folders(&image_dir.with_file_name(OTHERS_FOLDER)).into_iter();
+    androids.extend(others.map(|(folder, name)| Android { folder, name, is_main: false }));
+    androids
+}
+
+/// The folders with a number in `parent` and their names, the newest last.
+pub fn list_folders(parent: &Path) -> Vec<(PathBuf, String)> {
+    let mut folders: Vec<_> = fs::read_dir(parent)
         .into_iter()
         .flatten()
         .filter_map(|entry| {
@@ -47,12 +57,11 @@ pub fn list(image_dir: &Path) -> Vec<Android> {
             let number: u32 = folder.file_name()?.to_str()?.parse().ok()?;
             // Unfinished copies have no name yet.
             let name = read_name(&folder)?;
-            Some((number, Android { folder, name, is_main: false }))
+            Some((number, folder, name))
         })
         .collect();
-    others.sort_by_key(|(number, _)| *number);
-    androids.extend(others.into_iter().map(|(_, android)| android));
-    androids
+    folders.sort_by_key(|(number, ..)| *number);
+    folders.into_iter().map(|(_, folder, name)| (folder, name)).collect()
 }
 
 fn read_name(folder: &Path) -> Option<String> {
@@ -84,10 +93,9 @@ pub fn free_name(wish: &str, androids: &[Android]) -> String {
     (2..).map(|number| format!("{wish} {number}")).find(is_free).unwrap()
 }
 
-/// Makes the folder for another Android. It is not in the list before it gets a name.
-fn create_folder(image_dir: &Path) -> io::Result<PathBuf> {
-    let parent = image_dir.with_file_name(OTHERS_FOLDER);
-    fs::create_dir_all(&parent)?;
+/// Makes a folder with a new number. It is not in the list before it gets a name.
+pub fn create_folder(parent: &Path) -> io::Result<PathBuf> {
+    fs::create_dir_all(parent)?;
     let mut number = 2;
     loop {
         let folder = parent.join(number.to_string());
@@ -100,7 +108,7 @@ fn create_folder(image_dir: &Path) -> io::Result<PathBuf> {
 
 /// Adds a new Android. Its disk is made when it starts for the first time.
 pub fn create(image_dir: &Path, name: &str) -> io::Result<PathBuf> {
-    let folder = create_folder(image_dir)?;
+    let folder = create_folder(&image_dir.with_file_name(OTHERS_FOLDER))?;
     rename(&folder, name)?;
     Ok(folder)
 }
@@ -110,6 +118,18 @@ pub fn lock(folder: &Path) -> io::Result<File> {
     let mut options = File::options();
     options.write(true).create(true).truncate(false).share_mode(0);
     options.open(folder.join(LOCK_FILE))
+}
+
+/// Does the same as `lock`, but gives the program that has it a moment to end.
+pub fn lock_soon(folder: &Path) -> io::Result<File> {
+    const ATTEMPTS: u32 = 30;
+    for _ in 0..ATTEMPTS {
+        if let Ok(file) = lock(folder) {
+            return Ok(file);
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    lock(folder)
 }
 
 /// Whether an Android runs, or is in use otherwise.
@@ -127,8 +147,18 @@ pub fn copy(
     name: &str,
     progress: impl FnMut(f32) -> bool,
 ) -> io::Result<()> {
+    copy_into(&image_dir.with_file_name(OTHERS_FOLDER), source, name, progress)
+}
+
+/// Does the same for a virtual machine, whose copy gets a folder in `parent`.
+pub fn copy_into(
+    parent: &Path,
+    source: &Path,
+    name: &str,
+    progress: impl FnMut(f32) -> bool,
+) -> io::Result<()> {
     let _source_lock = lock(source)?;
-    let folder = create_folder(image_dir)?;
+    let folder = create_folder(parent)?;
     let result = lock(&folder).and_then(|_lock| {
         copy_files(source, &folder, progress)?;
         rename(&folder, name)
@@ -168,6 +198,11 @@ pub fn delete(image_dir: &Path, folder: &Path) -> io::Result<()> {
     if !list(image_dir).iter().any(can_go) {
         return Err(io::Error::other("this Android cannot be deleted"));
     }
+    erase(folder)
+}
+
+/// Deletes the folder of something that does not run.
+pub fn erase(folder: &Path) -> io::Result<()> {
     drop(lock(folder)?);
     // It leaves the list at once, even if something is in the way later.
     fs::remove_file(folder.join(NAME_FILE))?;
@@ -176,7 +211,11 @@ pub fn delete(image_dir: &Path, folder: &Path) -> io::Result<()> {
 
 /// Removes copies that were not finished because the program ended.
 pub fn remove_unfinished(image_dir: &Path) {
-    for entry in fs::read_dir(image_dir.with_file_name(OTHERS_FOLDER)).into_iter().flatten() {
+    remove_unfinished_in(&image_dir.with_file_name(OTHERS_FOLDER));
+}
+
+pub fn remove_unfinished_in(parent: &Path) {
+    for entry in fs::read_dir(parent).into_iter().flatten() {
         let Ok(folder) = entry.map(|entry| entry.path()) else { continue };
         let number = folder.file_name().and_then(|name| name.to_str()?.parse::<u32>().ok());
         let has = |file| folder.join(file).exists();
@@ -285,7 +324,7 @@ mod tests {
         assert!(copy(&image, &main, "Busy", |_| true).is_err());
         drop(running);
 
-        let left_over = create_folder(&image).unwrap();
+        let left_over = create_folder(&image.with_file_name(OTHERS_FOLDER)).unwrap();
         drop(lock(&left_over).unwrap());
         remove_unfinished(&image);
         assert!(!left_over.exists() && twin.folder.exists());

@@ -12,22 +12,38 @@ use windows::Win32::UI::Shell::{
     FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog,
     IShellItem, SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
 };
-use windows::core::{HSTRING, PWSTR, w};
+use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
 /// Room for the names of many files.
 const BUFFER_SIZE: usize = 32 << 10;
 
 /// Waits until the user has picked files, or none.
 pub fn pick_files(owner: HWND) -> Vec<PathBuf> {
+    let filter = w!("Android apps\0*.apk;*.xapk;*.apks;*.apkm\0All files\0*.*\0");
+    pick(owner, w!("Install apps or send files"), filter, OFN_ALLOWMULTISELECT)
+}
+
+/// Waits until the user has picked the image of a CD or DVD, or none.
+pub fn pick_disc(owner: HWND) -> Option<PathBuf> {
+    let filter = w!("Disc images\0*.iso\0All files\0*.*\0");
+    pick(owner, w!("Choose a disc image"), filter, Default::default()).pop()
+}
+
+fn pick(
+    owner: HWND,
+    title: PCWSTR,
+    filter: PCWSTR,
+    flags: OPEN_FILENAME_FLAGS,
+) -> Vec<PathBuf> {
     let mut buffer = vec![0u16; BUFFER_SIZE];
     let mut dialog = OPENFILENAMEW {
         lStructSize: size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: owner,
-        lpstrFilter: w!("Android apps\0*.apk;*.xapk;*.apks;*.apkm\0All files\0*.*\0"),
+        lpstrFilter: filter,
         lpstrFile: PWSTR(buffer.as_mut_ptr()),
         nMaxFile: BUFFER_SIZE as u32,
-        lpstrTitle: w!("Install apps or send files"),
-        Flags: OFN_ALLOWMULTISELECT
+        lpstrTitle: title,
+        Flags: flags
             | OFN_EXPLORER
             | OFN_FILEMUSTEXIST
             | OFN_HIDEREADONLY

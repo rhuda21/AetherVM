@@ -18,13 +18,14 @@ use devices::virtio_console::{ConsoleInput, VirtioConsole};
 use devices::gfxstream::Gfxstream;
 use devices::virtio_gpu::{Display, VirtioGpu};
 use devices::virtio_gpu_3d::VirtioGpu3d;
-use devices::virtio_input::{Keyboard, Touchscreen, VirtioInput};
+use devices::virtio_input::{Keyboard, Mouse, Touchscreen, VirtioInput};
 use devices::virtio_net::{Cable, VirtioNet};
 use devices::virtio_pci::{VirtioDevice, VirtioPci};
 use devices::virtio_rng::VirtioRng;
 use devices::virtio_snd::{Playback, VirtioSnd};
 use devices::vmware::HostClocks;
 use machine::Machine;
+pub use machine::Exit;
 use memory::GuestMemory;
 pub use network::GuestNetwork;
 use std::io::Write;
@@ -195,6 +196,13 @@ impl VirtualMachine {
         touchscreen
     }
 
+    /// Attaches a mouse that points at places on the screen, given in units of `Mouse::RANGE`.
+    pub fn attach_mouse(&mut self) -> Mouse {
+        let (device, mouse) = VirtioInput::mouse(self.next_waker());
+        self.attach(device);
+        mouse
+    }
+
     /// Attaches a hardware random number generator.
     pub fn attach_rng(&mut self) {
         self.attach(VirtioRng);
@@ -281,16 +289,18 @@ impl VirtualMachine {
             .setup_long_mode(PML4_ADDR as u64, entry_rip, stack_rsp, rsi)
     }
 
-    pub fn boot(&mut self) -> Result<()> {
-        Machine::new(
+    /// Runs the guest until it stops, and tells why it did.
+    pub fn boot(&mut self) -> Result<Exit> {
+        let machine = Machine::new(
             self.partition,
             &self.memory,
             &self.pci,
             &self.clocks,
             &self.wake_queue,
             &self.device_queues,
-        )
-        .run(&self.vcpus)
+        );
+        machine.run(&self.vcpus)?;
+        Ok(machine.exit())
     }
 }
 

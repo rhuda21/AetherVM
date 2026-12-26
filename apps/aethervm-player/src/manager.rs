@@ -3,10 +3,12 @@
 
 use crate::androids::{self, Android};
 use crate::fluent::{self, Align, Canvas, Font, Look, RADIUS, Rect, Theme};
+use crate::name_box;
 use crate::settings::{self, Settings};
 use crate::settings_window;
 use crate::toolbar::{self, Tool};
 use std::cell::RefCell;
+use std::ffi::OsStr;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -17,7 +19,7 @@ use std::{env, io, thread};
 use windows::Win32::Foundation::{BOOL, HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::{EM_SETSEL, WM_MOUSELEAVE};
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -31,7 +33,6 @@ const TIMER: usize = 1;
 const REFRESH_TIME: u32 = 500;
 /// How long an Android may take from the click until it is in use.
 const START_TIME: Duration = Duration::from_secs(5);
-const EM_SETLIMITTEXT: u32 = 0xC5;
 
 // In units of 1/96 inch
 const WIDTH: f32 = 640.0;
@@ -117,6 +118,8 @@ impl Item {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Target {
     New,
+    /// Opens the list of other virtual machines.
+    Machines,
     Main(usize),
     More(usize),
     /// A line of the open menu
@@ -127,6 +130,7 @@ enum Target {
 enum Outcome {
     Nothing,
     New,
+    Machines,
     Do(usize, Action),
 }
 
@@ -201,6 +205,7 @@ impl Page {
         };
         match target {
             Target::New => Rect::new(WIDTH - MARGIN - 136.0, 20.0, 136.0, BUTTON.1),
+            Target::Machines => Rect::new(WIDTH - MARGIN - 152.0, FOOTER + 4.0, 152.0, BUTTON.1),
             Target::Main(i) => on_card(i, 56.0, BUTTON.0),
             Target::More(i) => on_card(i, 16.0, BUTTON.1),
             Target::Line(line) => {
@@ -230,7 +235,7 @@ impl Page {
 
     fn is_enabled(&self, target: Target) -> bool {
         match target {
-            Target::New => true,
+            Target::New | Target::Machines => true,
             Target::Main(i) => self.items.get(i).is_some_and(|item| item.main_action().is_some()),
             Target::More(i) => self.items.get(i).is_some_and(|item| !item.menu().is_empty()),
             Target::Line(_) => self.menu.is_some(),
@@ -240,7 +245,7 @@ impl Page {
     /// Everything that can be operated while no menu is open.
     fn targets(&self) -> Vec<Target> {
         let on_cards = (0..self.items.len()).flat_map(|i| [Target::Main(i), Target::More(i)]);
-        on_cards.chain([Target::New]).filter(|&target| self.is_enabled(target)).collect()
+        on_cards.chain([Target::New, Target::Machines]).filter(|&target| self.is_enabled(target)).collect()
     }
 
     fn target_at(&self, point: (f32, f32)) -> Option<Target> {
@@ -251,7 +256,7 @@ impl Page {
         let in_list = (TOP..FOOTER).contains(&point.1);
         self.targets()
             .into_iter()
-            .find(|&t| (t == Target::New || in_list) && self.area(t).contains(point))
+            .find(|&t| (matches!(t, Target::New | Target::Machines) || in_list) && self.area(t).contains(point))
     }
 
     fn press(&mut self, point: (f32, f32)) {
@@ -279,6 +284,7 @@ impl Page {
         }
         match target {
             Target::New => return Outcome::New,
+            Target::Machines => return Outcome::Machines,
             Target::Main(i) => {
                 if let Some(action) = self.items[i].main_action() {
                     return Outcome::Do(i, action);
@@ -369,6 +375,9 @@ impl Page {
         let title = Rect::new(MARGIN, 16.0, 360.0, 40.0);
         canvas.text("Your Androids", title, Font::Title, Align::Left, theme.text);
         canvas.button(self.area(Target::New), "New Android", false, self.look(Target::New), theme);
+        let machines = self.area(Target::Machines);
+        canvas.subtle(machines, self.look(Target::Machines), theme);
+        canvas.text("Virtual machines", machines, Font::Body, Align::Centre, theme.text);
         let note = Rect::new(MARGIN, FOOTER, WIDTH - 2.0 * MARGIN, HEIGHT - FOOTER);
         canvas.text(&self.note, note, Font::Caption, Align::Left, theme.text_secondary);
         if self.show_focus && self.menu.is_none() {
@@ -412,7 +421,6 @@ struct Manager {
 thread_local! {
     // Used by the window's thread only.
     static MANAGER: RefCell<Option<Manager>> = const { RefCell::new(None) };
-    static BOX_BRUSH: HBRUSH = unsafe { CreateSolidBrush(box_colours().0) };
 }
 
 /// Tells copies to stop.
@@ -423,13 +431,18 @@ pub fn open() -> io::Result<()> {
     start_program(&["--manager".as_ref()])
 }
 
-fn start_program(args: &[&std::ffi::OsStr]) -> io::Result<()> {
+pub fn start_program(args: &[&OsStr]) -> io::Result<()> {
+    start_with_output(args, Stdio::null(), Stdio::null())
+}
+
+/// Does the same, but with places for what it prints.
+pub fn start_with_output(args: &[&OsStr], output: Stdio, errors: Stdio) -> io::Result<()> {
     Command::new(env::current_exe()?)
         .args(args)
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(output)
+        .stderr(errors)
         .spawn()
         .map(drop)
 }
@@ -511,11 +524,11 @@ pub fn run(image_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn to_pixels(length: f32, dpi: u32) -> i32 {
+pub fn to_pixels(length: f32, dpi: u32) -> i32 {
     (length * dpi as f32 / 96.0).round() as i32
 }
 
-fn bring_to_front(window: HWND) {
+pub fn bring_to_front(window: HWND) {
     unsafe {
         if IsIconic(window).as_bool() {
             let _ = ShowWindow(window, SW_RESTORE);
@@ -524,8 +537,8 @@ fn bring_to_front(window: HWND) {
     }
 }
 
-/// The window of an Android that runs.
-fn window_of(folder: &Path) -> Option<HWND> {
+/// The window of an Android or virtual machine that runs.
+pub fn window_of(folder: &Path) -> Option<HWND> {
     struct Search {
         mark: HANDLE,
         found: Option<HWND>,
@@ -619,6 +632,10 @@ fn show_error(text: &str) {
 fn carry_out(outcome: Outcome) {
     let result = match outcome {
         Outcome::Nothing => return,
+        Outcome::Machines => {
+            start_program(&["--machines".as_ref()])
+                .map_err(|e| format!("Cannot show the virtual machines: {e}"))
+        }
         Outcome::New => {
             let image_dir = MANAGER.with_borrow(|m| m.as_ref().map(|m| m.image_dir.clone()));
             let Some(image_dir) = image_dir else { return };
@@ -732,61 +749,15 @@ fn start_job(
     });
 }
 
-/// Background and text of the box for a name
-fn box_colours() -> (windows::Win32::Foundation::COLORREF, windows::Win32::Foundation::COLORREF) {
-    let dark = Theme::current().dark;
-    let [back, text] = if dark { [0x1E1E1E, 0xFFFFFF] } else { [0xFFFFFF, 0x1A1A1A] };
-    (windows::Win32::Foundation::COLORREF(back), windows::Win32::Foundation::COLORREF(text))
-}
-
 /// Puts a box over an Android's name, for a new one.
 fn start_rename(window: HWND, i: usize, folder: PathBuf, name: &str) {
     end_rename(true);
     let area = MANAGER.with_borrow(|manager| Some(manager.as_ref()?.page.name_area(i)));
-    let Some(area) = area else { return };
-    unsafe {
-        let dpi = GetDpiForWindow(window);
-        let place = |length| to_pixels(length, dpi);
-        let instance = GetModuleHandleW(None).unwrap_or_default();
-        let created = CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            w!("EDIT"),
-            &HSTRING::from(name),
-            WS_CHILD | WS_VISIBLE | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-            place(area.x - 6.0),
-            place(area.y - 4.0),
-            place(area.width.min(280.0)),
-            place(27.0),
-            window,
-            None,
-            instance,
-            None,
-        );
-        let Ok(name_box) = created else { return };
-        let font = CreateFontW(
-            -place(14.0),
-            0,
-            0,
-            0,
-            FW_NORMAL.0 as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET.0 as u32,
-            0,
-            0,
-            CLEARTYPE_QUALITY.0 as u32,
-            0,
-            w!("Segoe UI"),
-        );
-        SendMessageW(name_box, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
-        SendMessageW(name_box, EM_SETLIMITTEXT, WPARAM(androids::LONGEST_NAME), LPARAM(0));
-        SendMessageW(name_box, EM_SETSEL, WPARAM(0), LPARAM(-1));
-        MANAGER.with_borrow_mut(|manager| {
-            manager.iter_mut().for_each(|m| m.name_box = Some((name_box, folder.clone())));
-        });
-        let _ = SetFocus(name_box);
-    }
+    let Some(name_box) = area.and_then(|area| name_box::show(window, area, name)) else { return };
+    MANAGER.with_borrow_mut(|manager| {
+        manager.iter_mut().for_each(|m| m.name_box = Some((name_box, folder.clone())));
+    });
+    name_box::focus(name_box);
 }
 
 /// Removes the box for a new name, and uses what is in it if `keep` is set.
@@ -794,15 +765,8 @@ fn end_rename(keep: bool) {
     // Taken first, as removing the box takes its focus, which ends up here again.
     let name_box = MANAGER.with_borrow_mut(|manager| manager.as_mut()?.name_box.take());
     let Some((name_box, folder)) = name_box else { return };
-    let mut text = [0; 2 * androids::LONGEST_NAME + 1];
-    let length = unsafe { GetWindowTextW(name_box, &mut text) };
-    unsafe {
-        let font = SendMessageW(name_box, WM_GETFONT, WPARAM(0), LPARAM(0));
-        let _ = DestroyWindow(name_box);
-        let _ = DeleteObject(HFONT(font.0 as *mut _));
-    }
+    let name = name_box::take(name_box);
     if keep {
-        let name = String::from_utf16_lossy(&text[..length as usize]);
         // A name that did not change would give the main Android's window another title.
         let current = MANAGER.with_borrow(|manager| {
             let items = &manager.as_ref()?.page.items;
@@ -874,12 +838,7 @@ extern "system" fn manager_proc(window: HWND, message: u32, w: WPARAM, l: LPARAM
                 fluent::colour_title_bar(window);
                 let _ = InvalidateRect(window, None, false);
             }
-            WM_CTLCOLOREDIT => {
-                let (back, text) = box_colours();
-                SetBkColor(HDC(w.0 as *mut _), back);
-                SetTextColor(HDC(w.0 as *mut _), text);
-                return LRESULT(BOX_BRUSH.with(|brush| brush.0 as isize));
-            }
+            WM_CTLCOLOREDIT => return name_box::colour(w),
             WM_COMMAND if (w.0 >> 16) as u32 == EN_KILLFOCUS => end_rename(true),
             WM_MOUSEMOVE => {
                 with_page(|page| {
@@ -1041,6 +1000,8 @@ mod tests {
         assert_eq!(page.press_key(VK_RETURN, false), Outcome::Do(1, Action::Rename));
         page.press_key(VK_TAB, false);
         assert_eq!(page.press_key(VK_SPACE, false), Outcome::New);
+        page.press_key(VK_TAB, false);
+        assert_eq!(page.press_key(VK_SPACE, false), Outcome::Machines);
         page.press_key(VK_TAB, false);
         assert_eq!(page.press_key(VK_RETURN, false), Outcome::Do(0, Action::Start));
     }

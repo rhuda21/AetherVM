@@ -27,8 +27,6 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::Path;
 use std::sync::{Arc, mpsc};
-use std::thread;
-use std::time::Duration;
 
 const MB: u64 = crate::MB as u64;
 /// Which of the image's disk layouts to use.
@@ -179,15 +177,9 @@ pub fn boot(image_dir: &Path, data_dir: &Path, options: Options) -> Result<(), B
 /// Makes sure that no other instance uses the same data for as long as the file stays open. Two of
 /// them would destroy Android's disk.
 fn lock(data_dir: &Path) -> Result<File, String> {
-    const ATTEMPTS: u32 = 30;
-    for _ in 0..ATTEMPTS {
-        if let Ok(file) = androids::lock(data_dir) {
-            return Ok(file);
-        }
-        // The previous instance may be about to end.
-        thread::sleep(Duration::from_millis(100));
-    }
-    Err(format!("Android is already running, or {} cannot be written.", data_dir.display()))
+    androids::lock_soon(data_dir).map_err(|_| {
+        format!("Android is already running, or {} cannot be written.", data_dir.display())
+    })
 }
 
 /// Attaches the window as the screen. Returns whether the host's GPU draws its contents.

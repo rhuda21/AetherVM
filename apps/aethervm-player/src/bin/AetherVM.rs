@@ -1,4 +1,5 @@
-//! Starts Android without a console window. This is the program to double-click.
+//! Starts Android without a console window. This is the program to double-click. A shortcut may add
+//! --machines to show the virtual machines instead.
 
 #![windows_subsystem = "windows"]
 #![allow(non_snake_case)] // The file carries the product's name.
@@ -12,6 +13,7 @@ fn main() {
     // It shows its own errors, but cannot do so if it is missing.
     let player = std::env::current_exe().unwrap().with_file_name("aethervm-player.exe");
     Command::new(&player)
+        .args(std::env::args_os().skip(1))
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

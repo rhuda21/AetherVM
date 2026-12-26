@@ -241,7 +241,7 @@ pub struct Notices {
 }
 
 /// Shows an Android's name in the title, and a short text unless it is empty.
-fn set_title(hwnd: HWND, folder: &Path, status: &str) {
+pub fn set_title(hwnd: HWND, folder: &Path, status: &str) {
     let mut title = androids::title(folder);
     if !status.is_empty() {
         title += &format!(" - {status}");
@@ -1099,7 +1099,7 @@ fn guest_position(hwnd: HWND, shared: &Shared, lparam: LPARAM) -> Option<(u32, u
 }
 
 /// The largest size with the picture's proportions that fits into `space`.
-fn fit(picture: (i64, i64), space: (i64, i64)) -> (i64, i64) {
+pub fn fit(picture: (i64, i64), space: (i64, i64)) -> (i64, i64) {
     if space.0 * picture.1 <= space.1 * picture.0 {
         (space.0, space.0 * picture.1 / picture.0)
     } else {

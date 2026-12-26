@@ -77,8 +77,7 @@ pub fn start(
                         thread::sleep(CLOSE_TIMEOUT);
                         leave();
                     });
-                    // This ends the VM, and `leave` is called for that. Android's own power-off
-                    // would leave the VM running, as there is no power button to press.
+                    // This ends the VM, and `leave` is called for that.
                     match connect() {
                         // The connection may well break before the command has ended.
                         Ok(mut adb) => drop(run(&mut adb, "reboot")),
@@ -123,13 +122,18 @@ fn fetch(mut adb: Adb<TcpStream>, folder: &Path, sent: &Path, notices: &Notices)
 /// Ends the program, and starts it again if that was asked for.
 pub fn leave() -> ! {
     if RESTART.load(Ordering::Relaxed) {
-        let started = env::current_exe()
-            .and_then(|program| Command::new(program).args(env::args_os().skip(1)).spawn());
-        if let Err(e) = started {
-            eprintln!("[AetherVM] Cannot start again: {e}");
-        }
+        start_again();
     }
     std::process::exit(0)
+}
+
+/// Starts another program like this one.
+pub fn start_again() {
+    let started = env::current_exe()
+        .and_then(|program| Command::new(program).args(env::args_os().skip(1)).spawn());
+    if let Err(e) = started {
+        eprintln!("[AetherVM] Cannot start again: {e}");
+    }
 }
 
 fn run(adb: &mut Adb<TcpStream>, command: &str) -> io::Result<Vec<u8>> {

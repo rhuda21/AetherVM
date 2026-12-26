@@ -10,16 +10,23 @@ mod controls;
 mod cuttlefish;
 mod disk_image;
 mod erofs;
+mod ext4;
 mod file_dialog;
 mod fluent;
 mod gamepad;
 mod gpu;
 mod gpu_view;
 mod inflate;
+mod iso9660;
 mod installer;
 mod key_editor;
 mod key_map;
+mod linux_boot;
+mod machine_manager;
+mod machine_screen;
+mod machines;
 mod manager;
+mod name_box;
 mod phone;
 mod ramdisk;
 mod rotation;
@@ -30,6 +37,7 @@ mod sharing;
 mod toolbar;
 mod system_files;
 mod translator;
+mod volume;
 mod window;
 mod zip;
 
@@ -52,12 +60,15 @@ const IMAGE_DIR: &str = "images/cuttlefish/image";
 const USAGE: &str = "Usage:
   aethervm-player
   aethervm-player --manager
+  aethervm-player --machines
   aethervm-player [--cpus <n>] <vmlinuz> [initramfs] [disk.img ...]
   aethervm-player [--cpus <n>] [--no-gpu] --android <system-image-dir> [data-dir]
 
   Without anything else it starts the Cuttlefish image in images/cuttlefish/image, as the
   toolbar's settings say. If there are several Androids, it shows the list of them, as
   --manager always does. The options below win over the settings.
+
+  --machines shows the virtual machines that run Linux.
 
   --cpus sets how many CPU cores the guest gets. The default is half of the host's threads,
   but no more than 4.
@@ -83,6 +94,18 @@ fn main() -> Result<(), Box<dyn Error>> {
             boot_android(&image_dir, None, Options::default())
         })),
         ["--manager"] => Some(find_image().and_then(|dir| Ok(manager::run(&dir)?))),
+        ["--machines"] => {
+            return Ok(machine_manager::run().inspect_err(|e| {
+                show_error(&format!("The virtual machines cannot be shown.\n\n{e}"));
+            })?);
+        }
+        // Its window starts them like this.
+        ["--machine", folder] => {
+            let result = machines::run(Path::new(folder));
+            return result.inspect_err(|e| {
+                show_error(&format!("The virtual machine cannot run.\n\n{e}"));
+            });
+        }
         // The manager starts Androids like this.
         ["--open", data_dir] => Some(find_image().and_then(|image_dir| {
             boot_android(&image_dir, Some(data_dir.into()), Options::default())
@@ -90,7 +113,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         _ => None,
     };
     if let Some(result) = started {
-        return result.inspect_err(|e| show_error(&e.to_string()));
+        return result.inspect_err(|e| show_error(&format!("Android cannot start.\n\n{e}")));
     }
     let (cores, args) = match args[..] {
         ["--cpus", count, ref rest @ ..] => {
@@ -136,8 +159,7 @@ fn find_image() -> Result<PathBuf, Box<dyn Error>> {
 
 /// There may be no console to print errors to.
 fn show_error(message: &str) {
-    let text = HSTRING::from(format!("Android cannot start.\n\n{message}"));
-    unsafe { MessageBoxW(None, &text, w!("AetherVM"), MB_OK | MB_ICONERROR) };
+    unsafe { MessageBoxW(None, &HSTRING::from(message), w!("AetherVM"), MB_OK | MB_ICONERROR) };
 }
 
 fn boot_android(

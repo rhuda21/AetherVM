@@ -1,5 +1,6 @@
+use crate::acpi;
 use crate::devices::vmware;
-use crate::machine::Machine;
+use crate::machine::{Exit, Machine};
 use crate::mmio::{self, Instruction, Operation, Register};
 use std::time::Duration;
 use windows::Win32::System::Hypervisor::*;
@@ -253,7 +254,7 @@ impl Vcpu {
         Ok(true)
     }
 
-    /// Returns false if the guest asked for a reboot.
+    /// Returns false if the guest asked for a reboot or to be switched off.
     fn handle_io(
         &self,
         machine: &Machine,
@@ -268,6 +269,12 @@ impl Vcpu {
             if io.PortNumber == 0x64 && io.Rax as u8 == 0xFE {
                 // Keyboard-controller reset line, selected by `reboot=k`.
                 println!("\n[AetherVM] Guest requested a reboot.");
+                machine.set_exit(Exit::Reboot);
+                return Ok(false);
+            }
+            if io.PortNumber == acpi::PM1_CONTROL && io.Rax as u32 & acpi::SLEEP_ENABLE != 0 {
+                println!("\n[AetherVM] Guest switched itself off.");
+                machine.set_exit(Exit::PowerOff);
                 return Ok(false);
             }
             machine.io_write(io.PortNumber, size, io.Rax as u32);

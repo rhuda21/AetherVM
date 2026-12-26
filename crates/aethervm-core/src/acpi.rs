@@ -70,6 +70,14 @@ fn pci_root_aml() -> Vec<u8> {
     aml
 }
 
+/// The port of the power management control register, with its bit that starts a sleep state.
+pub const PM1_CONTROL: u16 = 0x604;
+pub const SLEEP_ENABLE: u32 = 1 << 13;
+
+/// AML for `Name (_S5, Package () { 0, 0, 0, 0 })`: writing 0 as the sleep type switches the
+/// machine off. It is the only sleep state.
+const POWER_OFF_AML: &[u8] = b"\x08_S5_\x12\x06\x04\0\0\0\0";
+
 /// CPUs that fit between the MADT and the FADT.
 pub const MAX_CPUS: u32 = 16;
 
@@ -126,6 +134,7 @@ pub fn write_acpi_tables(mem: &GuestMemory, cpu_count: u32) {
     // 2. DSDT at 0xE0400: 36-byte header, then AML describing the PCI root bus
     let mut dsdt = vec![0u8; 36];
     dsdt.extend(pci_root_aml());
+    dsdt.extend(POWER_OFF_AML);
     let dsdt_len = dsdt.len() as u32;
     dsdt[0..4].copy_from_slice(b"DSDT");
     dsdt[4..8].copy_from_slice(&dsdt_len.to_le_bytes());
@@ -150,7 +159,7 @@ pub fn write_acpi_tables(mem: &GuestMemory, cpu_count: u32) {
     fadt[46..48].copy_from_slice(&9u16.to_le_bytes());
     fadt[48..52].copy_from_slice(&0u32.to_le_bytes());
     fadt[56..60].copy_from_slice(&0x600u32.to_le_bytes());
-    fadt[64..68].copy_from_slice(&0x604u32.to_le_bytes());
+    fadt[64..68].copy_from_slice(&(PM1_CONTROL as u32).to_le_bytes());
     fadt[76..80].copy_from_slice(&0x608u32.to_le_bytes());
     fadt[88] = 4;
     fadt[89] = 2;

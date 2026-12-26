@@ -13,7 +13,12 @@ const MAX_PENDING_EVENTS: usize = 4096;
 // Linux input event types and codes.
 const EV_SYN: u16 = 0;
 const EV_KEY: u16 = 1;
+const EV_REL: u16 = 2;
 const EV_ABS: u16 = 3;
+const BTN_LEFT: u16 = 0x110;
+const ABS_X: u16 = 0;
+const ABS_Y: u16 = 1;
+const REL_WHEEL: u16 = 8;
 const BTN_TOUCH: u16 = 0x14A;
 const ABS_MT_SLOT: u16 = 0x2F;
 const ABS_MT_POSITION_X: u16 = 0x35;
@@ -71,6 +76,35 @@ impl Keyboard {
     }
 }
 
+/// Moves the guest's mouse and presses its buttons.
+pub struct Mouse(Sender);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
+}
+
+impl Mouse {
+    /// Positions go from 0 to one less than this, from the left or top edge of the screen to the
+    /// other one.
+    pub const RANGE: u32 = 0x8000;
+
+    pub fn move_to(&self, x: u32, y: u32) {
+        self.0.send(&[(EV_ABS, ABS_X, x), (EV_ABS, ABS_Y, y)]);
+    }
+
+    pub fn button(&self, button: MouseButton, down: bool) {
+        self.0.send(&[(EV_KEY, BTN_LEFT + button as u16, down as u32)]);
+    }
+
+    /// Turns the wheel by this many steps, away from the user if positive.
+    pub fn wheel(&self, steps: i32) {
+        self.0.send(&[(EV_REL, REL_WHEEL, steps as u32)]);
+    }
+}
+
 /// Touches the guest's screen.
 pub struct Touchscreen {
     sender: Sender,
@@ -114,10 +148,12 @@ impl Touchscreen {
     }
 }
 
-/// virtio-input device: a keyboard or a touchscreen.
+/// virtio-input device: a keyboard, a mouse or a touchscreen.
 pub struct VirtioInput {
     name: &'static str,
+    /// Whether the user touches the screen itself.
     direct: bool,
+    has_wheel: bool,
     keys: Vec<u16>,
     /// Absolute axes with their highest value.
     axes: Vec<(u16, u32)>,
@@ -141,7 +177,14 @@ impl VirtioInput {
             (ABS_MT_POSITION_Y, height - 1),
         ];
         let (device, sender) = Self::new("Touchscreen", vec![BTN_TOUCH], axes, waker);
-        (device, Touchscreen { sender, down: Mutex::default() })
+        (Self { direct: true, ..device }, Touchscreen { sender, down: Mutex::default() })
+    }
+
+    pub fn mouse(waker: Waker) -> (Self, Mouse) {
+        let keys = (BTN_LEFT..=BTN_LEFT + MouseButton::Middle as u16).collect();
+        let axes = vec![(ABS_X, Mouse::RANGE - 1), (ABS_Y, Mouse::RANGE - 1)];
+        let (device, sender) = Self::new("Mouse", keys, axes, waker);
+        (Self { has_wheel: true, ..device }, Mouse(sender))
     }
 
     fn new(
@@ -152,8 +195,16 @@ impl VirtioInput {
     ) -> (Self, Sender) {
         let pending = Pending::default();
         let sender = Sender { pending: Arc::clone(&pending), waker };
-        let direct = !axes.is_empty();
-        (Self { name, direct, keys, axes, pending, config: [0; CONFIG_SIZE] }, sender)
+        let device = Self {
+            name,
+            direct: false,
+            has_wheel: false,
+            keys,
+            axes,
+            pending,
+            config: [0; CONFIG_SIZE],
+        };
+        (device, sender)
     }
 
     fn describe(&self, select: u8, subsel: u8) -> Vec<u8> {
@@ -161,6 +212,7 @@ impl VirtioInput {
             (SELECT_NAME, 0) => self.name.as_bytes().to_vec(),
             (SELECT_PROPERTIES, 0) if self.direct => bitmap([INPUT_PROP_DIRECT]),
             (SELECT_EVENT_BITS, EV_KEY) => bitmap(self.keys.iter().copied()),
+            (SELECT_EVENT_BITS, EV_REL) if self.has_wheel => bitmap([REL_WHEEL]),
             (SELECT_EVENT_BITS, EV_ABS) => bitmap(self.axes.iter().map(|axis| axis.0)),
             (SELECT_AXIS_INFO, code) => match self.axes.iter().find(|axis| axis.0 == code) {
                 // Minimum, maximum, fuzz, flat, resolution
@@ -260,6 +312,22 @@ mod tests {
         };
         assert_eq!(values(BTN_TOUCH), [1, 1, 1, 0]);
         assert_eq!(values(ABS_MT_SLOT), [0, 3, 0, 3]);
+    }
+
+    #[test]
+    fn mouse_describes_itself() {
+        let (mut device, mouse) = VirtioInput::mouse(Waker::new(&Arc::default(), 0));
+        let mut query = |select, subsel| {
+            device.write_config(0, &[select, subsel]);
+            let size = device.config()[2] as usize;
+            device.config()[CONFIG_PAYLOAD..][..size].to_vec()
+        };
+        // With this property, Linux would take it for a touchscreen.
+        assert_eq!(query(SELECT_PROPERTIES, 0), []);
+        assert_eq!(query(SELECT_EVENT_BITS, EV_REL as u8), [0, 1]);
+        assert_eq!(query(SELECT_EVENT_BITS, EV_KEY as u8)[BTN_LEFT as usize / 8], 0b111);
+        mouse.wheel(-1);
+        assert_eq!(device.pending.lock().unwrap()[0], [2, 0, 8, 0, 255, 255, 255, 255]);
     }
 
     #[test]

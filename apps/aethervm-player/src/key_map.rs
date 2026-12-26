@@ -48,6 +48,25 @@ pub fn linux_key(lparam: LPARAM) -> Option<u16> {
     }
 }
 
+/// Translates a key message's parameter to a Linux key code for a PC, on which all keys mean what
+/// is written on them.
+pub fn pc_key(lparam: LPARAM) -> Option<u16> {
+    let scancode = (lparam.0 >> 16) as u16 & 0xFF;
+    if lparam.0 & (1 << 24) == 0 {
+        // Linux numbers these like the original PC keyboard.
+        return (0x01..=0x58).contains(&scancode).then_some(scancode);
+    }
+    match scancode {
+        0x37 => Some(99),  // Print Screen
+        0x38 => Some(100), // Right Alt
+        0x45 => Some(69),  // Num Lock
+        0x5B => Some(125), // Left Windows key
+        0x5C => Some(126), // Right Windows key
+        0x5D => Some(127), // Menu
+        _ => EXTENDED_KEYS.iter().find(|key| key.0 == scancode).map(|key| key.1),
+    }
+}
+
 /// The scan code of a key, with bit 8 set for the extended ones.
 pub fn scan_code(key: u16) -> u16 {
     EXTENDED_KEYS.iter().find(|known| known.1 == key).map_or(key, |known| known.0 | 0x100)

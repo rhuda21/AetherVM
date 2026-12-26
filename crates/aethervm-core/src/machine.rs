@@ -1,5 +1,6 @@
 //! The parts of a running VM that its CPUs share.
 
+use crate::acpi;
 use crate::cpu::Vcpu;
 use crate::devices::ioapic::{self, IoApic};
 use crate::devices::pci::{Msi, MsiSink, PciBus};
@@ -9,7 +10,7 @@ use crate::devices::vmware::HostClocks;
 use crate::memory::GuestMemory;
 use crate::wake::{WakeQueue, Waker};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Instant;
 use windows::Win32::System::Hypervisor::*;
@@ -20,6 +21,15 @@ const SERIAL_PORTS: std::ops::RangeInclusive<u16> = 0x3F8..=0x3FF;
 const SERIAL_IRQ: usize = 4;
 const PM_TIMER_HZ: u128 = 3_579_545;
 
+/// Why a VM stopped.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Exit {
+    Reboot,
+    PowerOff,
+    /// It did something that is not supported.
+    Failed,
+}
+
 pub struct Machine<'a> {
     pub memory: &'a GuestMemory,
     pub clocks: &'a HostClocks,
@@ -29,6 +39,7 @@ pub struct Machine<'a> {
     device_queues: &'a [Arc<WakeQueue>],
     started: Instant,
     stopping: AtomicBool,
+    exit: OnceLock<Exit>,
 }
 
 /// Rarely used devices, all behind one lock.
@@ -104,6 +115,7 @@ impl<'a> Machine<'a> {
             device_queues,
             started: Instant::now(),
             stopping: AtomicBool::new(false),
+            exit: OnceLock::new(),
         }
     }
 
@@ -126,6 +138,15 @@ impl<'a> Machine<'a> {
                 .collect();
             threads.into_iter().map(|t| t.join().expect("CPU thread panicked")).collect()
         })
+    }
+
+    /// Notes why the guest stops. The first reason counts.
+    pub fn set_exit(&self, exit: Exit) {
+        let _ = self.exit.set(exit);
+    }
+
+    pub fn exit(&self) -> Exit {
+        self.exit.get().copied().unwrap_or(Exit::Failed)
     }
 
     pub fn stopping(&self) -> bool {
@@ -176,7 +197,7 @@ impl<'a> Machine<'a> {
         }
         match port {
             0x600 => 0, // ACPI PM1 event
-            0x604 => 1, // ACPI PM1 control: SCI enabled
+            acpi::PM1_CONTROL => 1, // ACPI PM1 control: SCI enabled
             0x608 => {
                 let nanos = self.started.elapsed().as_nanos();
                 (nanos * PM_TIMER_HZ / 1_000_000_000) as u32
