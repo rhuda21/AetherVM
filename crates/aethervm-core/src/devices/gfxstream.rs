@@ -7,9 +7,13 @@ use crate::wake::Waker;
 use std::ffi::{c_char, c_void, CStr};
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
-use std::sync::Mutex;
-use windows::core::{Error, Result, HRESULT, PCSTR, PCWSTR};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Condvar, Mutex};
+use std::thread;
+use std::time::Duration;
+use windows::core::{s, Error, Result, HRESULT, PCSTR, PCWSTR};
 use windows::Win32::Foundation::{E_FAIL, HMODULE};
+use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::System::LibraryLoader::{
     GetProcAddress, LoadLibraryExW, LOAD_WITH_ALTERED_SEARCH_PATH,
 };
@@ -52,7 +56,17 @@ pub struct Fence {
     pub ring: u8,
 }
 
+/// How long to wait for the GPU to take a picture before giving up on it.
+const COPY_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Follows each picture shown. The guest's own fence IDs count up from 1.
+const SHOWN: Fence = Fence { flags: FENCE, id: u64::MAX, context: 0, ring: 0 };
+
 impl Fence {
+    fn is_shown(&self) -> bool {
+        self.id == SHOWN.id && self.timeline().is_none()
+    }
+
     /// The context and ring the fence belongs to, or `None` for the global timeline.
     pub fn timeline(&self) -> Option<(u32, u8)> {
         (self.flags & FENCE_RING_INDEX != 0).then_some((self.context, self.ring))
@@ -95,6 +109,27 @@ struct Command {
 struct Callbacks {
     finished: Mutex<Vec<Fence>>,
     waker: Waker,
+    /// Whether the GPU is still copying a picture to the window.
+    copying: Mutex<bool>,
+    copied: Condvar,
+    /// Whether the monitor has refreshed since a picture was shown.
+    refreshed: AtomicBool,
+}
+
+type SetupWindow = unsafe extern "C" fn(*mut c_void, i32, i32, i32, i32, i32, i32);
+
+/// Shows the renderer's pictures in a window, straight from the GPU.
+pub struct GpuScreen(SetupWindow);
+
+impl GpuScreen {
+    /// Covers a part of `window` with the guest's screen. Later calls move and resize it.
+    ///
+    /// # Safety
+    /// `window` must be a valid HWND, always the same one, and belong to the calling thread. The
+    /// screen is a child window of it, so the thread must also handle its messages.
+    pub unsafe fn place(&self, window: *mut c_void, x: i32, y: i32, width: i32, height: i32) {
+        (self.0)(window, x, y, width, height, width, height)
+    }
 }
 
 macro_rules! api {
@@ -140,6 +175,7 @@ api! {
     unmap = "resource_unmap": fn(u32) -> i32;
     map_info = "resource_map_info": fn(u32, *mut u32) -> i32;
     submit = "submit_cmd": fn(*const Command) -> i32;
+    flush = "flush": fn(u32);
     create_fence = "create_fence": fn(*const Fence) -> i32;
     read = "transfer_read_iov":
         fn(u32, u32, u32, u32, u32, *const TransferBox, u64, *const IoVec, i32) -> i32;
@@ -151,12 +187,21 @@ api! {
 /// of these, and it cannot be shared between threads.
 pub struct Gfxstream {
     api: Api,
+    setup_window: Option<SetupWindow>,
     callbacks: &'static Callbacks,
+    /// Asks for `refreshed` at the monitor's next refresh.
+    refresh: mpsc::Sender<()>,
 }
 
 extern "C" fn on_fence(callbacks: *const Callbacks, fence: *const Fence) {
     // The renderer may call this from inside create_fence, so it must not do more than this.
     unsafe {
+        if (*fence).is_shown() {
+            *(*callbacks).copying.lock().unwrap() = false;
+            (*callbacks).copied.notify_all();
+            (*callbacks).waker.wake();
+            return;
+        }
         (*callbacks).finished.lock().unwrap().push(*fence);
         (*callbacks).waker.wake();
     }
@@ -171,6 +216,23 @@ extern "C" fn on_message(_: *const Callbacks, message: *const DebugMessage) {
     }
 }
 
+fn watch_refreshes(callbacks: &'static Callbacks) -> mpsc::Sender<()> {
+    let (sender, requests) = mpsc::channel();
+    thread::spawn(move || {
+        for () in requests {
+            if unsafe { DwmFlush() }.is_err() {
+                thread::sleep(Duration::from_millis(16));
+            }
+            let copying = callbacks.copying.lock().unwrap();
+            let wait = callbacks.copied.wait_timeout_while(copying, COPY_TIMEOUT, |busy| *busy);
+            *wait.unwrap().0 = false;
+            callbacks.refreshed.store(true, Ordering::Release);
+            callbacks.waker.wake();
+        }
+    });
+    sender
+}
+
 fn check(result: i32, action: &str) -> std::result::Result<(), String> {
     if result == 0 { Ok(()) } else { Err(format!("cannot {action} (error {result})")) }
 }
@@ -180,19 +242,30 @@ impl Gfxstream {
     /// fence completes. This may only succeed once per process.
     pub fn start(library: &Path, width: u32, height: u32, waker: Waker) -> Result<Self> {
         let path: Vec<u16> = library.as_os_str().encode_wide().chain([0]).collect();
-        let api = unsafe {
+        let (api, setup_window) = unsafe {
             // The DLL finds the others it needs in its own directory.
             let library =
                 LoadLibraryExW(PCWSTR(path.as_ptr()), None, LOAD_WITH_ALTERED_SEARCH_PATH)?;
-            Api::load(library)?
+            let setup_window =
+                GetProcAddress(library, s!("gfxstream_backend_setup_window")).map(|address| {
+                    std::mem::transmute::<unsafe extern "system" fn() -> isize, SetupWindow>(address)
+                });
+            (Api::load(library)?, setup_window)
         };
         // Never freed: the renderer's threads may use it until the process ends.
         let callbacks: &'static Callbacks =
-            Box::leak(Box::new(Callbacks { finished: Mutex::default(), waker }));
+            Box::leak(Box::new(Callbacks {
+                finished: Mutex::default(),
+                waker,
+                copying: Mutex::default(),
+                copied: Condvar::new(),
+                refreshed: AtomicBool::new(false),
+            }));
         // GlDirectMem stops the renderer from importing all memory from the host, which would hide
         // the memory of AMD GPUs from the guest. Android's UI toolkit needs the second queue that
-        // VulkanVirtualQueue adds on GPUs with only one.
-        let features = c"MinimalLogging:enabled,GlDirectMem:enabled,VulkanVirtualQueue:enabled";
+        // VulkanVirtualQueue adds on GPUs with only one. VulkanNativeSwapchain is for `GpuScreen`.
+        let features = c"MinimalLogging:enabled,GlDirectMem:enabled,VulkanVirtualQueue:enabled,\
+            VulkanNativeSwapchain:enabled";
         let params = [
             (PARAM_USER_DATA, callbacks as *const Callbacks as u64),
             (PARAM_RENDERER_FLAGS, FLAG_VULKAN | FLAG_SURFACELESS),
@@ -204,13 +277,37 @@ impl Gfxstream {
         ]
         .map(|(key, value)| Param { key, value });
         match unsafe { (api.init)(params.as_ptr(), params.len() as u64) } {
-            0 => Ok(Self { api, callbacks }),
+            0 => Ok(Self { api, setup_window, callbacks, refresh: watch_refreshes(callbacks) }),
             code => Err(Error::new(HRESULT(code), "the renderer did not start")),
         }
     }
 
-    /// Takes the fences completed since the last call.
+    /// A way to show pictures without copying them from the GPU, if the renderer has one.
+    pub fn screen(&self) -> Option<GpuScreen> {
+        self.setup_window.map(GpuScreen)
+    }
+
+    /// Shows a picture on the `GpuScreen`. The next call must wait until it is `ready_to_show`.
+    pub fn show(&self, resource: u32) -> std::result::Result<(), String> {
+        *self.callbacks.copying.lock().unwrap() = true;
+        unsafe { (self.api.flush)(resource) };
+        let result = self.create_fence(&SHOWN);
+        let _ = self.refresh.send(());
+        result
+    }
+
+    /// Tells once after each picture that the monitor has refreshed and the next may follow.
+    pub fn ready_to_show(&self) -> bool {
+        self.callbacks.refreshed.swap(false, Ordering::Acquire)
+    }
+
+    /// Takes the fences completed since the last call. There are none while the GPU copies a
+    /// picture to the window: hearing that the next picture is ready would let the guest draw
+    /// into this one again.
     pub fn finished_fences(&self) -> Vec<Fence> {
+        if *self.callbacks.copying.lock().unwrap() {
+            return Vec::new();
+        }
         std::mem::take(&mut self.callbacks.finished.lock().unwrap())
     }
 

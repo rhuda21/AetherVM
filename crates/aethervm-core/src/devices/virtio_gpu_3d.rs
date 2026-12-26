@@ -59,6 +59,12 @@ struct Waiting {
 /// virtio-gpu device that passes the guest's Vulkan calls to the host GPU.
 pub struct VirtioGpu3d {
     display: Box<dyn Display>,
+    /// Whether the renderer shows the frames itself.
+    on_gpu_screen: bool,
+    /// Whether the monitor has yet to refresh since the last frame.
+    showing: bool,
+    /// Whether the guest has flushed a newer frame meanwhile.
+    frame_waiting: bool,
     renderer: Gfxstream,
     resources: HashMap<u32, Resource>,
     contexts: Vec<u32>,
@@ -87,12 +93,17 @@ impl From<String> for Failure {
 type Response = Result<(u32, Vec<u8>), Failure>;
 
 impl VirtioGpu3d {
-    pub fn new(display: Box<dyn Display>, renderer: Gfxstream) -> Self {
+    pub fn new(mut display: Box<dyn Display>, renderer: Gfxstream) -> Self {
         let mut config = [0u8; 16];
         config[8..12].copy_from_slice(&1u32.to_le_bytes()); // num_scanouts
         config[12..16].copy_from_slice(&1u32.to_le_bytes()); // num_capsets
+        let on_gpu_screen =
+            renderer.screen().is_some_and(|screen| display.use_gpu_screen(screen));
         Self {
             display,
+            on_gpu_screen,
+            showing: false,
+            frame_waiting: false,
             renderer,
             resources: HashMap::new(),
             contexts: Vec::new(),
@@ -303,10 +314,27 @@ impl VirtioGpu3d {
         Ok(())
     }
 
+    /// Shows the newest frame unless the GPU screen is still busy with one.
+    fn show_waiting_frame(&mut self) -> Result<(), Failure> {
+        if self.showing || !self.frame_waiting {
+            return Ok(());
+        }
+        self.frame_waiting = false;
+        if let Some(id) = self.scanout {
+            self.renderer.show(id)?;
+            self.showing = true;
+        }
+        Ok(())
+    }
+
     fn flush(&mut self, id: u32) -> Result<(), Failure> {
         self.known(id)?;
         if self.scanout != Some(id) {
             return Ok(());
+        }
+        if self.on_gpu_screen {
+            self.frame_waiting = true;
+            return self.show_waiting_frame();
         }
         let Resource { format, width, height, .. } = self.resources[&id];
         self.frame.resize(width as usize * height as usize * BYTES_PER_PIXEL, 0);
@@ -367,6 +395,7 @@ impl VirtioDevice for VirtioGpu3d {
     fn reset(&mut self, mem: &GuestMemory) {
         self.waiting.clear();
         self.scanout = None;
+        self.frame_waiting = false;
         for context in self.contexts.drain(..) {
             self.renderer.destroy_context(context);
         }
@@ -428,6 +457,15 @@ impl VirtioDevice for VirtioGpu3d {
 
     fn take_finished(&mut self) -> Vec<(usize, u16, u32)> {
         let mut finished = Vec::new();
+        if self.renderer.ready_to_show() {
+            self.showing = false;
+            if let Err(Failure(_, message)) = self.show_waiting_frame() {
+                eprintln!("[AetherVM] Cannot show a frame: {message}");
+            }
+        }
+        if self.frame_waiting {
+            return finished; // The guest must not get to draw into that frame again yet
+        }
         for done in self.renderer.finished_fences() {
             self.waiting.retain(|w| {
                 let reached =

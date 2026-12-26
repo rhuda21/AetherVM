@@ -1,3 +1,4 @@
+pub use super::gfxstream::GpuScreen;
 use super::virtio_pci::VirtioDevice;
 use super::virtqueue::Descriptor;
 use crate::memory::GuestMemory;
@@ -37,6 +38,11 @@ pub trait Display: Send {
     fn size(&self) -> (u32, u32);
     /// Shows a new frame: tightly packed 32-bit pixels, bytes ordered blue, green, red, unused.
     fn present(&mut self, width: u32, height: u32, pixels: &[u8]);
+    /// Offers to show frames straight from the GPU. Returns whether the display does so from now
+    /// on, instead of waiting for `present`.
+    fn use_gpu_screen(&mut self, _screen: GpuScreen) -> bool {
+        false
+    }
 }
 
 #[derive(Clone, Copy)]

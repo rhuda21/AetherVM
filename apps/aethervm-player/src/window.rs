@@ -2,7 +2,7 @@
 //!
 //! The left button touches the screen, the right button goes back and the middle one goes home.
 
-use aethervm_core::devices::virtio_gpu::Display;
+use aethervm_core::devices::virtio_gpu::{Display, GpuScreen};
 use aethervm_core::devices::virtio_input::{Keyboard, Touchscreen};
 use std::cell::{Cell, RefCell};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
@@ -21,6 +21,9 @@ use windows::core::{Result, w};
 const KEY_BACK: u16 = 158;
 const KEY_HOMEPAGE: u16 = 172;
 
+/// Sent when the GPU screen becomes available.
+const WM_GPU_SCREEN: u32 = WM_APP;
+
 struct Frame {
     width: u32,
     height: u32,
@@ -31,6 +34,8 @@ struct Frame {
 struct Shared {
     frame: Mutex<Frame>,
     input: OnceLock<Input>,
+    /// Covers the frame's area of the window if the GPU shows frames itself.
+    gpu_screen: OnceLock<GpuScreen>,
 }
 
 struct Input {
@@ -55,7 +60,11 @@ impl Window {
     pub fn open(width: u32, height: u32) -> Result<Self> {
         let blank = vec![0; width as usize * height as usize * 4];
         let frame = Mutex::new(Frame { width, height, pixels: blank });
-        let shared = Arc::new(Shared { frame, input: OnceLock::new() });
+        let shared = Arc::new(Shared {
+            frame,
+            input: OnceLock::new(),
+            gpu_screen: OnceLock::new(),
+        });
         let (sender, receiver) = mpsc::channel();
         let for_window = Arc::clone(&shared);
         thread::spawn(move || match create(width, height, for_window) {
@@ -94,6 +103,16 @@ impl Display for Window {
             let _ = InvalidateRect(HWND(self.hwnd as *mut _), None, false);
         }
     }
+
+    fn use_gpu_screen(&mut self, screen: GpuScreen) -> bool {
+        let hwnd = HWND(self.hwnd as *mut _);
+        let _ = self.shared.gpu_screen.set(screen);
+        unsafe {
+            // Handled by the window's thread, which must create the screen, before this returns.
+            SendMessageW(hwnd, WM_GPU_SCREEN, WPARAM(0), LPARAM(0));
+            GetWindow(hwnd, GW_CHILD).is_ok()
+        }
+    }
 }
 
 fn create(width: u32, height: u32, shared: Arc<Shared>) -> Result<HWND> {
@@ -128,7 +147,7 @@ fn create(width: u32, height: u32, shared: Arc<Shared>) -> Result<HWND> {
             WINDOW_EX_STYLE(0),
             w!("AetherVM"),
             w!("AetherVM"),
-            WS_OVERLAPPEDWINDOW,
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, // Do not draw over the GPU screen
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             outer.right - outer.left,
@@ -172,6 +191,17 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam:
                     draw(hwnd, dc, &shared.frame.lock().unwrap());
                 }
                 let _ = EndPaint(hwnd, &paint);
+                LRESULT(0)
+            }
+            WM_SIZE | WM_GPU_SCREEN => {
+                if let Some(shared) = shared
+                    && let Some(screen) = shared.gpu_screen.get()
+                    && let Some((_, area)) = placement(hwnd, &shared.frame.lock().unwrap())
+                {
+                    let [x, y, width, height] =
+                        [area.x, area.y, area.width, area.height].map(|v| v as i32);
+                    screen.place(hwnd.0, x, y, width, height);
+                }
                 LRESULT(0)
             }
             WM_ERASEBKGND => LRESULT(1), // WM_PAINT covers everything
