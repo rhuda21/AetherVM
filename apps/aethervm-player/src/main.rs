@@ -1,6 +1,7 @@
 mod adb;
 mod android;
 mod android_log;
+mod after_start;
 mod androids;
 mod apk;
 mod avb;
@@ -27,6 +28,7 @@ mod settings;
 mod settings_window;
 mod sharing;
 mod toolbar;
+mod system_files;
 mod translator;
 mod window;
 mod zip;

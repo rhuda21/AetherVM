@@ -4,6 +4,7 @@
 //! merged ramdisk, the partitioned disk and the `androidboot.*` settings below.
 
 use crate::android_log::{Event, LogWatcher};
+use crate::after_start;
 use crate::androids;
 use crate::avb::{self, VbmetaDigest};
 use crate::clipboard;
@@ -12,10 +13,10 @@ use crate::disk_image::{self, Partition};
 use crate::gamepad;
 use crate::gpu;
 use crate::installer;
-use crate::phone;
 use crate::ramdisk;
 use crate::sensors;
 use crate::settings::{self, Settings};
+use crate::system_files;
 use crate::translator;
 use crate::window::Window;
 use aethervm_core::VirtualMachine;
@@ -86,10 +87,11 @@ pub fn boot(image_dir: &Path, data_dir: &Path, options: Options) -> Result<(), B
     let mut ramdisks = vec![vendor.ramdisk, android_ramdisk];
     let translator = image_dir.with_file_name("translator");
     let runs_arm = translator::is_installed(&translator);
-    let mut files = Vec::new();
+    let translator_files = translator.join("system");
+    let extra = runs_arm.then_some(&*translator_files);
+    let mut files = vec![system_files::install(extra, &disk, vendor.ramdisk, FSTAB_SUFFIX)?];
     let mut properties = String::new();
     if runs_arm {
-        files.push(translator::install(&translator, &disk, vendor.ramdisk, FSTAB_SUFFIX)?);
         properties += &translator::properties();
     } else {
         println!("[AetherVM] No ARM translator in {}", translator.display());
@@ -105,9 +107,7 @@ pub fn boot(image_dir: &Path, data_dir: &Path, options: Options) -> Result<(), B
     }
     let files: Vec<_> = files.iter().map(|(name, data)| (&name[..], data.as_bytes())).collect();
     let extra = ramdisk::build(&files);
-    if !files.is_empty() {
-        ramdisks.push(&extra);
-    }
+    ramdisks.push(&extra);
     let logcat = data_dir.join("logcat.txt");
     println!("[AetherVM] Android log: {}", logcat.display());
 
@@ -159,7 +159,7 @@ pub fn boot(image_dir: &Path, data_dir: &Path, options: Options) -> Result<(), B
             sent.clone(),
             runs_arm,
         );
-        phone::update_name(settings.phone, Arc::clone(&network));
+        after_start::set_up(settings.phone, Arc::clone(&network));
         clipboard::start(visits, Arc::clone(&network), handle, settings_file.clone());
         controls::start(actions, network, control_notices, settings_file, sent);
     }
@@ -324,6 +324,11 @@ fn bootconfig(
             "vendor.apex.com.android.hardware.graphics.composer",
             "com.android.hardware.graphics.composer.ranchu",
         ),
+        // There is no modem. Android would wait for it forever.
+        ("vendor.apex.com.google.cf.rild", "none"),
+        // Nor radios for smart homes (Thread) and for measuring distances (ultra-wideband).
+        ("vendor.apex.com.android.hardware.threadnetwork", "none"),
+        ("vendor.apex.com.android.hardware.uwb", "none"),
         // Security services that run inside the guest instead of on the host
         ("vendor.apex.com.android.hardware.keymint", "com.android.hardware.keymint.rust_nonsecure"),
         ("vendor.apex.com.android.hardware.gatekeeper", "com.android.hardware.gatekeeper.nonsecure"),

@@ -1,16 +1,6 @@
 //! The phones Android can report itself as. Some games unlock high frame rates or better graphics
 //! by the phone's name.
 
-use crate::adb::{self, Adb};
-use aethervm_core::GuestNetwork;
-use std::sync::Arc;
-use std::time::Duration;
-use std::{io, thread};
-
-const RETRY_INTERVAL: Duration = Duration::from_secs(2);
-/// How often to try, as Android may still be starting.
-const TRIES: u32 = 90;
-
 #[derive(Debug, PartialEq)]
 pub struct Phone {
     pub name: &'static str,
@@ -81,30 +71,15 @@ impl Phone {
     }
 }
 
-/// Gives Android the name of the phone, on a new thread. Android keeps this name since its first
-/// start. One that the user chose stays.
-pub fn update_name(phone: Option<&'static Phone>, network: Arc<GuestNetwork>) {
-    thread::spawn(move || {
-        let script = name_script(phone);
-        for _ in 0..TRIES {
-            let result = (network.connect(adb::PORT).and_then(Adb::connect))
-                .and_then(|mut adb| adb.run(&script, io::empty(), 0, |_| ()));
-            if result.is_ok_and(|output| output.trim() == "done") {
-                return;
-            }
-            thread::sleep(RETRY_INTERVAL);
-        }
-    });
-}
-
-fn name_script(phone: Option<&Phone>) -> String {
+/// Commands that give Android the name of the phone. Android keeps this name since its first start.
+/// One that the user chose stays.
+pub fn name_script(phone: Option<&Phone>) -> String {
     let ours: Vec<_> = PHONES.iter().map(|phone| format!("\"{}\"", phone.name)).collect();
     let name = phone.map_or("$own", |phone| phone.name);
     format!(
-        "[ \"$(getprop sys.boot_completed)\" = 1 ] || exit; \
-         own=$(getprop ro.product.vendor.model); \
+        "own=$(getprop ro.product.vendor.model); \
          case \"$(settings get global device_name)\" in \"$own\"|{}) \
-         settings put global device_name \"{name}\";; esac; echo done",
+         settings put global device_name \"{name}\";; esac",
         ours.join("|")
     )
 }
