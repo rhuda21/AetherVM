@@ -20,6 +20,8 @@ use windows::core::{Result, w};
 // Linux key codes that Android treats as its navigation buttons.
 const KEY_BACK: u16 = 158;
 const KEY_HOMEPAGE: u16 = 172;
+const KEY_VOLUMEDOWN: u16 = 114;
+const KEY_VOLUMEUP: u16 = 115;
 
 /// Sent when the GPU screen becomes available.
 const WM_GPU_SCREEN: u32 = WM_APP;
@@ -285,7 +287,9 @@ fn linux_key(lparam: LPARAM) -> Option<u16> {
     if !extended {
         return match scancode {
             0x01 => Some(KEY_BACK),              // Escape
-            0x02..=0x58 => Some(scancode), // Linux numbers these like the original PC keyboard
+            0x57 => Some(KEY_VOLUMEDOWN),        // F11
+            0x58 => Some(KEY_VOLUMEUP),          // F12
+            0x02..=0x56 => Some(scancode), // Linux numbers these like the original PC keyboard
             _ => None,
         };
     }

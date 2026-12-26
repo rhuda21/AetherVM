@@ -6,6 +6,7 @@ pub mod memory;
 mod machine;
 mod mmio;
 mod network;
+mod speaker;
 mod wake;
 
 pub type Result<T> = windows::core::Result<T>;
@@ -21,6 +22,7 @@ use devices::virtio_input::{Keyboard, Touchscreen, VirtioInput};
 use devices::virtio_net::{Cable, VirtioNet};
 use devices::virtio_pci::{VirtioDevice, VirtioPci};
 use devices::virtio_rng::VirtioRng;
+use devices::virtio_snd::{Playback, VirtioSnd};
 use devices::vmware::HostClocks;
 use machine::Machine;
 use memory::GuestMemory;
@@ -208,6 +210,18 @@ impl VirtualMachine {
             if connected { Some(network::start_router(Arc::clone(&cable))?) } else { None };
         let mac = [0x02, 0x41, 0x56, 0x4D, 0x00, index as u8]; // Locally administered
         let device = VirtioPci::new(Box::new(VirtioNet::new(mac, cable, network)));
+        self.pci.attach(device, Some(Waker::new(&queue, index)));
+        self.device_queues.push(queue);
+        Ok(())
+    }
+
+    /// Attaches a sound card that plays on the host's default output device.
+    pub fn attach_sound_card(&mut self) -> std::io::Result<()> {
+        let index = self.pci.device_count();
+        let queue = Arc::new(WakeQueue::default());
+        let playback = Playback::new(Waker::new(&queue, index));
+        speaker::start(Arc::clone(&playback))?;
+        let device = VirtioPci::new(Box::new(VirtioSnd::new(playback)));
         self.pci.attach(device, Some(Waker::new(&queue, index)));
         self.device_queues.push(queue);
         Ok(())

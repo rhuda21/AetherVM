@@ -85,6 +85,7 @@ pub fn boot(
     for connected in NETWORK_CARDS {
         vm.attach_network_card(connected)?;
     }
+    vm.attach_sound_card()?;
     let sensor_data = inputs.swap_remove(SENSORS_DATA_CONSOLE);
     let sensor_control = inputs.swap_remove(SENSORS_CONTROL_CONSOLE);
     sensors::serve(sensor_requests, sensor_control, sensor_data);
@@ -184,7 +185,7 @@ fn bootconfig(vendor: &str, vbmeta: &VbmetaDigest, accelerated: bool) -> String 
         ("hypervisor.version", "aethervm"),
         ("hypervisor.vm.supported", "0"),
         ("hypervisor.protected_vm.supported", "0"),
-        ("audio.tinyalsa.ignore_output", "true"),
+        ("audio.tinyalsa.ignore_output", "false"),
         ("audio.tinyalsa.simulate_input", "true"),
         ("cuttlefish_service_bluetooth_checker", "false"),
         // Graphics
