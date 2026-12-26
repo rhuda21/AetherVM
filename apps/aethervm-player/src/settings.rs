@@ -1,10 +1,12 @@
 //! What the user can choose about the virtual device, kept in a text file beside its disk.
 
+use crate::phone::Phone;
 use aethervm_core::VirtualMachine;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::UI::Shell::*;
 use windows::core::GUID;
 
@@ -23,6 +25,8 @@ pub struct Settings {
     /// Pixels per inch, which decides how large everything looks. `None` follows the screen.
     pub density: Option<u32>,
     pub use_gpu: bool,
+    /// What Android reports itself as, if not as what it is.
+    pub phone: Option<&'static Phone>,
     /// Whether keys and gamepads touch the screen where the user has put them.
     pub map_keys: bool,
     /// Whether text copied on one side can be pasted on the other.
@@ -42,6 +46,7 @@ impl Default for Settings {
             screen: (720, 1280),
             density: None,
             use_gpu: true,
+            phone: None,
             map_keys: true,
             share_clipboard: true,
             files_folder: None,
@@ -124,6 +129,7 @@ impl Settings {
                         settings.screenshots_folder = folder;
                     }
                 }
+                "phone" => settings.phone = Phone::find(value),
                 "key_mapping" => settings.map_keys = value != "off",
                 "clipboard" => settings.share_clipboard = value != "off",
                 "graphics" => settings.use_gpu = value != "cpu",
@@ -139,9 +145,10 @@ impl Settings {
         let graphics = if self.use_gpu { "gpu" } else { "cpu" };
         let [clipboard, map_keys] =
             [self.share_clipboard, self.map_keys].map(|on| if on { "on" } else { "off" });
+        let phone = self.phone.map_or("standard", |phone| phone.name);
         let mut text = format!(
             "cores = {}\nmemory_gb = {}\nscreen = {width}x{height}\ndensity = {density}\n\
-             graphics = {graphics}\nclipboard = {clipboard}\n\
+             graphics = {graphics}\nphone = {phone}\nclipboard = {clipboard}\n\
              key_mapping = {map_keys}\n",
             self.cores, self.memory_gb
         );
@@ -154,6 +161,24 @@ impl Settings {
         }
         text
     }
+}
+
+fn memory_status() -> MEMORYSTATUSEX {
+    let mut status =
+        MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    let _ = unsafe { GlobalMemoryStatusEx(&mut status) };
+    status
+}
+
+/// The host's memory in GB.
+pub fn host_memory() -> u32 {
+    // A little is always missing.
+    (memory_status().ullTotalPhys as f64 / (1u64 << 30) as f64).round() as u32
+}
+
+/// How much of the host's memory is free, in GB.
+pub fn free_memory() -> f64 {
+    memory_status().ullAvailPhys as f64 / (1u64 << 30) as f64
 }
 
 pub fn host_threads() -> u32 {
@@ -184,6 +209,7 @@ mod tests {
             screen: (1920, 1080),
             density: Some(240),
             use_gpu: false,
+            phone: Phone::find("Pixel 9 Pro"),
             map_keys: false,
             share_clipboard: false,
             files_folder: Some("D:\\a = b".into()),
@@ -196,7 +222,7 @@ mod tests {
 
     #[test]
     fn nonsense_is_ignored() {
-        let text = "cores = 0\nmemory_gb=99\nscreen = 5x9\ndensity = -1\nhello\nwhat = ever\n";
+        let text = "cores = 0\nmemory_gb=99\nscreen = 5x9\ndensity = -1\nphone = 3310\nhello\nwhat = ever\n";
         assert_eq!(Settings::parse(text), Settings::default());
     }
 

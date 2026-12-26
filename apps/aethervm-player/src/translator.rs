@@ -22,13 +22,19 @@ pub fn is_installed(dir: &Path) -> bool {
     dir.join("system/lib64").join(LIBRARY).exists()
 }
 
-/// Puts the translator in `dir` on the disk, and returns a ramdisk to follow `vendor_ramdisk`.
+/// Tells Android which translator to use, for which processor.
+pub fn properties() -> String {
+    format!("ro.dalvik.vm.native.bridge={LIBRARY}\nro.dalvik.vm.isa.arm64=x86_64\n")
+}
+
+/// Puts the translator in `dir` on the disk. Returns the path and content of a file that has to
+/// replace the one in `vendor_ramdisk`.
 pub fn install(
     dir: &Path,
     disk: &Path,
     vendor_ramdisk: &[u8],
     fstab_suffix: &str,
-) -> Result<Vec<u8>, Box<dyn Error>> {
+) -> Result<(String, String), Box<dyn Error>> {
     let system = dir.join("system");
     let files = read_dir(&system, "")
         .map_err(|e| format!("cannot read the ARM translator in {}: {e}", system.display()))?;
@@ -48,16 +54,7 @@ pub fn install(
              first_stage_mount,nofail\n"
         );
     }
-    let properties = format!(
-        "ro.dalvik.vm.native.bridge={LIBRARY}\n\
-         ro.dalvik.vm.isa.arm64=x86_64\n"
-    );
-    Ok(ramdisk::build(&[
-        (&fstab_path, fstab.as_bytes()),
-        // Meant for debugging, these make Android load properties that override the image's.
-        ("force_debuggable", b""),
-        ("adb_debug.prop", properties.as_bytes()),
-    ]))
+    Ok((fstab_path, fstab))
 }
 
 /// Reads a directory whose path below `/system` is `path`.

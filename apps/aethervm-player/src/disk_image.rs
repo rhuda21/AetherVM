@@ -4,6 +4,10 @@ use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::os::windows::io::AsRawHandle;
+use windows::Win32::Foundation::{ERROR_MORE_DATA, HANDLE};
+use windows::Win32::System::IO::DeviceIoControl;
+use windows::Win32::System::Ioctl::{FILE_ALLOCATED_RANGE_BUFFER, FSCTL_QUERY_ALLOCATED_RANGES};
 
 const SECTOR: u64 = 512;
 const ALIGNMENT: u64 = 1024 * 1024;
@@ -82,6 +86,79 @@ pub fn build_gpt_disk(path: &Path, partitions: &[Partition]) -> io::Result<()> {
     disk.sync_all()?;
     drop(disk);
     fs::rename(&partial, path)
+}
+
+/// Copies a disk without the parts that were never written. `progress` gets the share that is done,
+/// and says whether to go on.
+pub fn copy_disk(
+    source: &Path,
+    target: &Path,
+    mut progress: impl FnMut(f32) -> bool,
+) -> io::Result<()> {
+    let mut source = File::open(source)?;
+    let size = source.metadata()?.len();
+    let ranges = written_ranges(&source, size)?;
+    let total: u64 = ranges.iter().map(|(_, length)| length).sum();
+    let mut target = create_blank(target, size)?;
+    let mut buffer = vec![0; 4 << 20];
+    let mut done = 0;
+    for (start, length) in ranges {
+        source.seek(SeekFrom::Start(start))?;
+        target.seek(SeekFrom::Start(start))?;
+        let mut left = length;
+        while left > 0 {
+            let part = &mut buffer[..left.min(4 << 20) as usize];
+            source.read_exact(part)?;
+            target.write_all(part)?;
+            left -= part.len() as u64;
+            done += part.len() as u64;
+            if !progress(done as f32 / total as f32) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+        }
+    }
+    target.sync_all()
+}
+
+/// The parts of a file that take space on the host's disk, as start and length.
+fn written_ranges(file: &File, size: u64) -> io::Result<Vec<(u64, u64)>> {
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    while start < size {
+        let rest = FILE_ALLOCATED_RANGE_BUFFER {
+            FileOffset: start as i64,
+            Length: (size - start) as i64,
+        };
+        let mut found = [FILE_ALLOCATED_RANGE_BUFFER::default(); 512];
+        let mut returned = 0;
+        let result = unsafe {
+            DeviceIoControl(
+                HANDLE(file.as_raw_handle()),
+                FSCTL_QUERY_ALLOCATED_RANGES,
+                Some(&rest as *const _ as *const _),
+                size_of_val(&rest) as u32,
+                Some(found.as_mut_ptr().cast()),
+                size_of_val(&found) as u32,
+                Some(&mut returned),
+                None,
+            )
+        };
+        let more = match result {
+            Ok(()) => false,
+            Err(e) if e.code() == ERROR_MORE_DATA.to_hresult() => true,
+            Err(e) => return Err(e.into()),
+        };
+        let count = returned as usize / size_of::<FILE_ALLOCATED_RANGE_BUFFER>();
+        for range in &found[..count] {
+            let (from, length) = (range.FileOffset as u64, range.Length as u64);
+            ranges.push((from, length.min(size - from)));
+            start = from + length;
+        }
+        if !more || count == 0 {
+            break;
+        }
+    }
+    Ok(ranges)
 }
 
 /// Overwrites the start of the partition called `name` on an existing GPT disk.

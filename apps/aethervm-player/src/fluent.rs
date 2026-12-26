@@ -300,6 +300,15 @@ impl Rect {
     }
 }
 
+/// The state of a button.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Look {
+    Normal,
+    Hovered,
+    Pressed,
+    Disabled,
+}
+
 /// A window's contents.
 pub struct Canvas {
     target: ID2D1HwndRenderTarget,
@@ -373,6 +382,47 @@ impl Canvas {
 
     pub fn icon(&self, icon: char, area: Rect, font: Font, colour: Colour) {
         self.text(icon.encode_utf8(&mut [0; 4]), area, font, Align::Centre, colour);
+    }
+
+    /// Draws a button. The `main` one of a window or card has the accent colour.
+    pub fn button(&self, area: Rect, text: &str, main: bool, look: Look, theme: &Theme) {
+        let accent = |opacity: u32| theme.accent & 0x00FF_FFFF | opacity << 24;
+        let (fill, colour) = match (main, look) {
+            (true, Look::Normal) => (accent(0xFF), theme.on_accent),
+            (true, Look::Hovered) => (accent(0xE6), theme.on_accent),
+            (true, Look::Pressed) => (accent(0xCC), theme.on_accent),
+            (true, Look::Disabled) => (theme.accent_disabled, theme.on_accent_disabled),
+            (false, Look::Normal) => (theme.control, theme.text),
+            (false, Look::Hovered) => (theme.control_hovered, theme.text),
+            (false, Look::Pressed) => (theme.control_pressed, theme.text_secondary),
+            (false, Look::Disabled) => (theme.control_pressed, theme.text_disabled),
+        };
+        self.fill(area, RADIUS, fill);
+        if !main {
+            self.outline(area, RADIUS, 1.0, theme.control_edge);
+        }
+        self.text(text, area, Font::Body, Align::Centre, colour);
+    }
+
+    /// Draws the background of a button or line that only shows itself under the mouse.
+    pub fn subtle(&self, area: Rect, look: Look, theme: &Theme) {
+        match look {
+            Look::Hovered => self.fill(area, RADIUS, theme.subtle_hovered),
+            Look::Pressed => self.fill(area, RADIUS, theme.subtle_pressed),
+            Look::Normal | Look::Disabled => {}
+        }
+    }
+
+    /// Draws the background of a list or menu that is over everything else.
+    pub fn flyout(&self, area: Rect, theme: &Theme) {
+        // A soft shadow
+        for i in 1..=8 {
+            let shadow = area.grow(i as f32);
+            let shadow = Rect { y: shadow.y + 3.0, ..shadow };
+            self.fill(shadow, 8.0 + i as f32, 0x0800_0000);
+        }
+        self.fill(area, 8.0, theme.flyout);
+        self.outline(area, 8.0, 1.0, theme.control_edge);
     }
 }
 

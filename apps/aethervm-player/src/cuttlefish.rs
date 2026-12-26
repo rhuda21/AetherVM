@@ -4,6 +4,7 @@
 //! merged ramdisk, the partitioned disk and the `androidboot.*` settings below.
 
 use crate::android_log::{Event, LogWatcher};
+use crate::androids;
 use crate::avb::{self, VbmetaDigest};
 use crate::clipboard;
 use crate::controls;
@@ -11,6 +12,8 @@ use crate::disk_image::{self, Partition};
 use crate::gamepad;
 use crate::gpu;
 use crate::installer;
+use crate::phone;
+use crate::ramdisk;
 use crate::sensors;
 use crate::settings::{self, Settings};
 use crate::translator;
@@ -21,7 +24,6 @@ use aethervm_core::devices::virtio_gpu::Display;
 use std::error::Error;
 use std::fs::{self, File};
 use std::io::{self, Write};
-use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::{Arc, mpsc};
 use std::thread;
@@ -65,7 +67,7 @@ pub fn boot(image_dir: &Path, data_dir: &Path, options: Options) -> Result<(), B
     let boot_image = read("boot.img")?;
     let kernel = parse_boot_image(&boot_image).ok_or("boot.img is not a v4 boot image")?.0;
     let init_boot = read("init_boot.img")?;
-    let ramdisk = parse_boot_image(&init_boot).ok_or("init_boot.img is not a v4 boot image")?.1;
+    let android_ramdisk = parse_boot_image(&init_boot).ok_or("init_boot.img is not a v4 boot image")?.1;
     let vendor_boot = read("vendor_boot.img")?;
     let vendor =
         VendorBoot::parse(&vendor_boot).ok_or("vendor_boot.img is not a v4 vendor boot image")?;
@@ -76,20 +78,35 @@ pub fn boot(image_dir: &Path, data_dir: &Path, options: Options) -> Result<(), B
     let mut settings = Settings::load(&settings_file);
     settings.cores = options.cores.unwrap_or(settings.cores);
     settings.use_gpu &= !options.no_gpu;
-    let disk = data_dir.join("disk.img");
+    let disk = data_dir.join(androids::DISK);
     if !disk.exists() {
         println!("[AetherVM] Creating {} (first boot only)", disk.display());
         disk_image::build_gpt_disk(&disk, &partitions(image_dir))?;
     }
-    let mut ramdisks = vec![vendor.ramdisk, ramdisk];
+    let mut ramdisks = vec![vendor.ramdisk, android_ramdisk];
     let translator = image_dir.with_file_name("translator");
     let runs_arm = translator::is_installed(&translator);
-    let extra;
+    let mut files = Vec::new();
+    let mut properties = String::new();
     if runs_arm {
-        extra = translator::install(&translator, &disk, vendor.ramdisk, FSTAB_SUFFIX)?;
-        ramdisks.push(&extra);
+        files.push(translator::install(&translator, &disk, vendor.ramdisk, FSTAB_SUFFIX)?);
+        properties += &translator::properties();
     } else {
         println!("[AetherVM] No ARM translator in {}", translator.display());
+    }
+    if let Some(phone) = settings.phone {
+        println!("[AetherVM] Android reports itself as a {}", phone.name);
+        properties += &phone.properties();
+    }
+    if !properties.is_empty() {
+        // Meant for debugging, these make Android load properties that override the image's.
+        files.push(("force_debuggable".into(), String::new()));
+        files.push(("adb_debug.prop".into(), properties));
+    }
+    let files: Vec<_> = files.iter().map(|(name, data)| (&name[..], data.as_bytes())).collect();
+    let extra = ramdisk::build(&files);
+    if !files.is_empty() {
+        ramdisks.push(&extra);
     }
     let logcat = data_dir.join("logcat.txt");
     println!("[AetherVM] Android log: {}", logcat.display());
@@ -142,6 +159,7 @@ pub fn boot(image_dir: &Path, data_dir: &Path, options: Options) -> Result<(), B
             sent.clone(),
             runs_arm,
         );
+        phone::update_name(settings.phone, Arc::clone(&network));
         clipboard::start(visits, Arc::clone(&network), handle, settings_file.clone());
         controls::start(actions, network, control_notices, settings_file, sent);
     }
@@ -162,9 +180,8 @@ pub fn boot(image_dir: &Path, data_dir: &Path, options: Options) -> Result<(), B
 /// them would destroy Android's disk.
 fn lock(data_dir: &Path) -> Result<File, String> {
     const ATTEMPTS: u32 = 30;
-    let path = data_dir.join("lock");
     for _ in 0..ATTEMPTS {
-        if let Ok(file) = File::options().write(true).create(true).share_mode(0).open(&path) {
+        if let Ok(file) = androids::lock(data_dir) {
             return Ok(file);
         }
         // The previous instance may be about to end.

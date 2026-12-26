@@ -1,6 +1,7 @@
 mod adb;
 mod android;
 mod android_log;
+mod androids;
 mod apk;
 mod avb;
 mod clipboard;
@@ -17,6 +18,8 @@ mod inflate;
 mod installer;
 mod key_editor;
 mod key_map;
+mod manager;
+mod phone;
 mod ramdisk;
 mod rotation;
 mod sensors;
@@ -46,11 +49,13 @@ const IMAGE_DIR: &str = "images/cuttlefish/image";
 
 const USAGE: &str = "Usage:
   aethervm-player
+  aethervm-player --manager
   aethervm-player [--cpus <n>] <vmlinuz> [initramfs] [disk.img ...]
   aethervm-player [--cpus <n>] [--no-gpu] --android <system-image-dir> [data-dir]
 
   Without anything else it starts the Cuttlefish image in images/cuttlefish/image, as the
-  toolbar's settings say. The options below win over those settings.
+  toolbar's settings say. If there are several Androids, it shows the list of them, as
+  --manager always does. The options below win over the settings.
 
   --cpus sets how many CPU cores the guest gets. The default is half of the host's threads,
   but no more than 4.
@@ -68,8 +73,22 @@ const USAGE: &str = "Usage:
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    if args.is_empty() {
-        return start_android().inspect_err(|e| show_error(&e.to_string()));
+    let started = match args[..] {
+        [] => Some(find_image().and_then(|image_dir| {
+            if androids::list(&image_dir).len() > 1 {
+                return Ok(manager::run(&image_dir)?);
+            }
+            boot_android(&image_dir, None, Options::default())
+        })),
+        ["--manager"] => Some(find_image().and_then(|dir| Ok(manager::run(&dir)?))),
+        // The manager starts Androids like this.
+        ["--open", data_dir] => Some(find_image().and_then(|image_dir| {
+            boot_android(&image_dir, Some(data_dir.into()), Options::default())
+        })),
+        _ => None,
+    };
+    if let Some(result) = started {
+        return result.inspect_err(|e| show_error(&e.to_string()));
     }
     let (cores, args) = match args[..] {
         ["--cpus", count, ref rest @ ..] => {
@@ -100,8 +119,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 }
 
-/// Starts the Android that belongs to the project the program or the current directory is in.
-fn start_android() -> Result<(), Box<dyn Error>> {
+/// Finds the Android image of the project the program or the current directory is in.
+fn find_image() -> Result<PathBuf, Box<dyn Error>> {
     let places = [env::current_exe(), env::current_dir()];
     let image_dir = places
         .iter()
@@ -110,7 +129,7 @@ fn start_android() -> Result<(), Box<dyn Error>> {
         .map(|dir| dir.join(IMAGE_DIR))
         .find(|dir| cuttlefish::is_image_dir(dir))
         .ok_or_else(|| format!("There is no Android image in {IMAGE_DIR}."))?;
-    boot_android(&image_dir, None, Options::default())
+    Ok(image_dir)
 }
 
 /// There may be no console to print errors to.
@@ -125,7 +144,7 @@ fn boot_android(
     options: Options,
 ) -> Result<(), Box<dyn Error>> {
     if cuttlefish::is_image_dir(image_dir) {
-        let data_dir = data_dir.unwrap_or_else(|| image_dir.with_file_name("data"));
+        let data_dir = data_dir.unwrap_or_else(|| androids::main_folder(image_dir));
         cuttlefish::boot(image_dir, &data_dir, options)
     } else {
         let data_dir = data_dir.unwrap_or_else(|| "images/android".into());

@@ -1,7 +1,9 @@
 //! The window in which the user changes the settings.
 
+use crate::androids;
 use crate::file_dialog;
-use crate::fluent::{self, Align, Canvas, Font, RADIUS, Rect, Theme};
+use crate::fluent::{self, Align, Canvas, Font, Look, RADIUS, Rect, Theme};
+use crate::phone::{PHONES, Phone};
 use crate::settings::{self, Settings};
 use crate::toolbar::{self, Tool};
 use aethervm_core::VirtualMachine;
@@ -10,7 +12,6 @@ use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -74,6 +75,7 @@ enum Control {
     Cores,
     Memory,
     Graphics,
+    Phone,
     Screen,
     Density,
     MapKeys,
@@ -85,7 +87,7 @@ enum Control {
     Restart,
 }
 
-const CONTROLS: [Control; 16] = [
+const CONTROLS: [Control; 17] = [
     Control::Tab(Tab::Performance),
     Control::Tab(Tab::Display),
     Control::Tab(Tab::Controls),
@@ -93,6 +95,7 @@ const CONTROLS: [Control; 16] = [
     Control::Cores,
     Control::Memory,
     Control::Graphics,
+    Control::Phone,
     Control::Screen,
     Control::Density,
     Control::MapKeys,
@@ -106,10 +109,11 @@ const CONTROLS: [Control; 16] = [
 
 /// The cards with their tab, position, icon, title and explanation.
 /// The icons exist in the icon fonts of both Windows 10 and 11.
-const CARDS: [(Tab, Control, f32, char, &str, &str); 10] = [
+const CARDS: [(Tab, Control, f32, char, &str, &str); 11] = [
     (Tab::Performance, Control::Cores, 64.0, '\u{E950}', "Processor cores", "More cores help with heavy games"),
     (Tab::Performance, Control::Memory, 132.0, '\u{E964}', "Memory", "Taken from Windows while Android runs"),
     (Tab::Performance, Control::Graphics, 200.0, '\u{F211}', "Graphics card", "Turn off only if the picture is wrong"),
+    (Tab::Performance, Control::Phone, 268.0, '\u{E8CC}', "Phone model", "Some games unlock more on certain phones"),
     (Tab::Display, Control::Screen, 64.0, '\u{E8EA}', "Screen", "Larger is sharper but slower"),
     (Tab::Display, Control::Density, 132.0, '\u{E8E9}', "Text and icon size", "How large everything looks"),
     (Tab::Controls, Control::MapKeys, 64.0, '\u{E765}', "Key mapping", "Play touch games with keys. F9 pauses it"),
@@ -142,10 +146,13 @@ enum Outcome {
 struct Page {
     saved: Settings,
     now: Settings,
+    /// Whether the Android runs that these settings are for.
+    running: bool,
     most_cores: u32,
     memory: Choices<u32>,
     screens: Choices<(u32, u32)>,
     densities: Choices<Option<u32>>,
+    phones: Choices<Option<&'static Phone>>,
     tab: Tab,
     /// The control whose list is open, and the line the keyboard is at.
     open: Option<(Control, usize)>,
@@ -157,9 +164,10 @@ struct Page {
 }
 
 impl Page {
-    fn new(saved: Settings, host_threads: u32, host_memory: u32) -> Self {
+    fn new(saved: Settings, running: bool, host_threads: u32, host_memory: u32) -> Self {
         let screen = |(w, h), kind| format!("{kind}, {w} × {h}");
         Self {
+            running,
             most_cores: host_threads.min(VirtualMachine::MAX_CPUS).max(saved.cores),
             memory: with_current(
                 // Windows needs some memory too.
@@ -181,6 +189,9 @@ impl Page {
                 saved.density,
                 |density| format!("{} dpi", density.unwrap_or_default()),
             ),
+            phones: std::iter::once((None, "Standard".into()))
+                .chain(PHONES.iter().map(|phone| (Some(phone), phone.name.into())))
+                .collect(),
             now: saved.clone(),
             saved,
             tab: Tab::Performance,
@@ -197,7 +208,7 @@ impl Page {
     }
 
     fn needs_restart(&self) -> bool {
-        self.now.needs_restart(&self.saved)
+        self.running && self.now.needs_restart(&self.saved)
     }
 
     /// The state of a switch.
@@ -237,6 +248,8 @@ impl Page {
             Control::Tab(_) => true,
             Control::Later => self.is_changed(),
             Control::Restart => self.needs_restart(),
+            // Keys are placed on the app that is open.
+            Control::EditKeys if !self.running => false,
             _ => CARDS.iter().any(|card| card.0 == self.tab && card.1 == control),
         }
     }
@@ -251,6 +264,7 @@ impl Page {
             Control::Memory => Some(lines(&self.memory, &self.now.memory_gb)),
             Control::Screen => Some(lines(&self.screens, &self.now.screen)),
             Control::Density => Some(lines(&self.densities, &self.now.density)),
+            Control::Phone => Some(lines(&self.phones, &self.now.phone)),
             _ => None,
         }
     }
@@ -260,6 +274,7 @@ impl Page {
             Control::Memory => self.now.memory_gb = self.memory[line].0,
             Control::Screen => self.now.screen = self.screens[line].0,
             Control::Density => self.now.density = self.densities[line].0,
+            Control::Phone => self.now.phone = self.phones[line].0,
             _ => {}
         }
     }
@@ -280,7 +295,9 @@ impl Page {
             Control::Graphics | Control::MapKeys | Control::Clipboard => {
                 on_card(SWITCH.0, SWITCH.1)
             }
-            Control::Memory | Control::Screen | Control::Density => on_card(BOX.0, BOX.1),
+            Control::Memory | Control::Phone | Control::Screen | Control::Density => {
+                on_card(BOX.0, BOX.1)
+            }
             Control::EditKeys | Control::Files | Control::Screenshots => on_card(96.0, BOX.1),
             Control::Later => Rect::new(WIDTH - MARGIN - 296.0, FOOTER, 144.0, 32.0),
             Control::Restart => Rect::new(WIDTH - MARGIN - 144.0, FOOTER, 144.0, 32.0),
@@ -380,7 +397,7 @@ impl Page {
             Control::Graphics => self.now.use_gpu ^= true,
             Control::MapKeys => self.now.map_keys ^= true,
             Control::Clipboard => self.now.share_clipboard ^= true,
-            Control::Memory | Control::Screen | Control::Density => {
+            Control::Memory | Control::Phone | Control::Screen | Control::Density => {
                 self.open = self.list(control).map(|(_, selected)| (control, selected));
             }
             Control::EditKeys => return Outcome::EditKeys,
@@ -497,14 +514,17 @@ impl Page {
         }
         let (note, save) = match (self.is_changed(), self.needs_restart()) {
             (false, _) => ("Everything is saved", "Save"),
+            (true, false) if !self.running => ("For the next start", "Save"),
             (true, false) => ("Android keeps running", "Save"),
             (true, true) => ("Android has to restart", "Save for later"),
         };
         let area = Rect::new(LEFT, FOOTER, 220.0, 32.0);
         canvas.text(note, area, Font::Caption, left, theme.text_secondary);
-        let restart = self.needs_restart() || !self.is_changed();
+        let restart = self.running && (self.needs_restart() || !self.is_changed());
         self.draw_button(Control::Later, save, !restart, canvas, theme);
-        self.draw_button(Control::Restart, "Save and restart", restart, canvas, theme);
+        if self.running {
+            self.draw_button(Control::Restart, "Save and restart", restart, canvas, theme);
+        }
         if self.show_focus && self.open.is_none() {
             let gap = if matches!(self.focus, Control::Tab(_)) { 2.0 } else { 4.0 };
             canvas.outline(Self::area(self.focus).grow(gap), RADIUS + gap, 2.0, theme.text);
@@ -599,30 +619,14 @@ impl Page {
         canvas: &Canvas,
         theme: &Theme,
     ) {
-        let area = Self::area(control);
-        let mut colours = self.fill_for(control, theme);
-        let enabled = self.is_enabled(control);
-        if main {
-            let opacity = match () {
-                _ if self.pressed == Some(Target::Control(control)) => 0xCC,
-                _ if self.hovered == Some(Target::Control(control)) => 0xE6,
-                _ => 0xFF,
-            };
-            let fill = theme.accent & 0x00FF_FFFF | opacity << 24;
-            colours = Colours { fill, text: theme.on_accent };
-        }
-        if !enabled {
-            colours = if main {
-                Colours { fill: theme.accent_disabled, text: theme.on_accent_disabled }
-            } else {
-                Colours { fill: theme.control_pressed, text: theme.text_disabled }
-            };
-        }
-        canvas.fill(area, RADIUS, colours.fill);
-        if !main {
-            canvas.outline(area, RADIUS, 1.0, theme.control_edge);
-        }
-        canvas.text(text, area, Font::Body, Align::Centre, colours.text);
+        let target = Some(Target::Control(control));
+        let look = match () {
+            _ if !self.is_enabled(control) => Look::Disabled,
+            _ if self.pressed == target => Look::Pressed,
+            _ if self.hovered == target && self.pressed.is_none() => Look::Hovered,
+            _ => Look::Normal,
+        };
+        canvas.button(Self::area(control), text, main, look, theme);
     }
 
     fn draw_list(&self, canvas: &Canvas, theme: &Theme) {
@@ -630,14 +634,7 @@ impl Page {
         let (Some(list), Some((lines, selected))) = (self.list_area(), self.list(control)) else {
             return;
         };
-        // A soft shadow
-        for i in 1..=8 {
-            let shadow = list.grow(i as f32);
-            let shadow = Rect { y: shadow.y + 3.0, ..shadow };
-            canvas.fill(shadow, 8.0 + i as f32, 0x0800_0000);
-        }
-        canvas.fill(list, 8.0, theme.flyout);
-        canvas.outline(list, 8.0, 1.0, theme.control_edge);
+        canvas.flyout(list, theme);
         for (line, text) in lines.into_iter().enumerate() {
             let area = Self::option_area(list, line);
             let target = Some(Target::Option(line));
@@ -681,8 +678,8 @@ struct State {
     owner: HWND,
     page: Page,
     path: PathBuf,
-    /// Learns that Android should start again.
-    restart: fn(HWND),
+    /// Learns that Android should start again, if it runs.
+    restart: Option<fn(HWND)>,
     canvas: Option<Canvas>,
     /// Whether Windows draws the background.
     mica: bool,
@@ -694,13 +691,19 @@ thread_local! {
 }
 
 /// Shows the settings stored at `path`. `restart` is called with `owner` if the user wants to use
-/// changed settings at once.
-pub fn open(owner: HWND, path: PathBuf, restart: fn(HWND)) -> Result<()> {
+/// changed settings at once. It is `None` if that Android does not run.
+pub fn open(owner: HWND, path: PathBuf, restart: Option<fn(HWND)>) -> Result<()> {
     if let Some(window) = STATE.with_borrow(|state| state.as_ref().map(|state| state.window)) {
         let _ = unsafe { SetForegroundWindow(window) };
         return Ok(());
     }
-    let page = Page::new(Settings::load(&path), settings::host_threads(), host_memory());
+    let page = Page::new(
+        Settings::load(&path),
+        restart.is_some(),
+        settings::host_threads(),
+        settings::host_memory(),
+    );
+    let name = androids::title(path.parent().unwrap_or(&path));
     unsafe {
         let instance = GetModuleHandleW(None)?;
         let class = WNDCLASSW {
@@ -723,7 +726,7 @@ pub fn open(owner: HWND, path: PathBuf, restart: fn(HWND)) -> Result<()> {
         let window = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             w!("AetherVM settings"),
-            w!("AetherVM settings"),
+            &HSTRING::from(format!("{name} settings")),
             style,
             x,
             y,
@@ -741,17 +744,8 @@ pub fn open(owner: HWND, path: PathBuf, restart: fn(HWND)) -> Result<()> {
     }
 }
 
-/// The host's memory in GB.
-fn host_memory() -> u32 {
-    let mut status =
-        MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
-    let _ = unsafe { GlobalMemoryStatusEx(&mut status) };
-    // A little is always missing.
-    (status.ullTotalPhys as f64 / (1u64 << 30) as f64).round() as u32
-}
-
 /// Where a window has to be to have the same centre as another one, but stay on the desktop.
-unsafe fn centre(other: HWND, width: i32, height: i32) -> (i32, i32) {
+pub unsafe fn centre(other: HWND, width: i32, height: i32) -> (i32, i32) {
     unsafe {
         let mut area = RECT::default();
         let _ = GetWindowRect(other, &mut area);
@@ -818,7 +812,7 @@ fn carry_out(window: HWND, outcome: Outcome) {
                 unsafe { MessageBoxW(window, &text, w!("AetherVM"), MB_OK | MB_ICONWARNING) };
                 return;
             }
-            restart.then_some((action, owner))
+            action.filter(|_| restart).map(|action| (action, owner))
         }
     };
     let _ = unsafe { DestroyWindow(window) };
@@ -898,7 +892,7 @@ mod tests {
     use super::*;
 
     fn page() -> Page {
-        Page::new(Settings { cores: 4, ..Settings::default() }, 8, 16)
+        Page::new(Settings { cores: 4, ..Settings::default() }, true, 8, 16)
     }
 
     fn click(page: &mut Page, area: Rect) -> Outcome {
@@ -918,7 +912,7 @@ mod tests {
         page.press((slider.x, slider.y + 5.0));
         page.move_mouse((slider.right() + 50.0, 0.0));
         page.release((slider.right() + 50.0, 0.0));
-        for control in [Control::Memory, Control::Screen, Control::Density] {
+        for control in [Control::Memory, Control::Phone, Control::Screen, Control::Density] {
             if control == Control::Screen {
                 click(&mut page, Page::area(Control::Tab(Tab::Display)));
             }
@@ -934,6 +928,7 @@ mod tests {
             screen: (1280, 720),
             density: Some(320),
             use_gpu: false,
+            phone: Phone::find("Pixel 10 Pro"),
             ..Settings::default()
         };
         assert_eq!(page.now, expected);
@@ -961,6 +956,17 @@ mod tests {
         assert!(!page.is_enabled(Control::Restart));
         let outcome = click(&mut page, Page::area(Control::Later));
         assert_eq!(outcome, Outcome::Save { restart: false });
+    }
+
+    #[test]
+    fn a_stopped_android_needs_no_restart() {
+        let mut page = Page::new(Settings::default(), false, 8, 16);
+        click(&mut page, Page::area(Control::Graphics));
+        assert!(!page.is_enabled(Control::Restart));
+        let outcome = click(&mut page, Page::area(Control::Later));
+        assert_eq!(outcome, Outcome::Save { restart: false });
+        click(&mut page, Page::area(Control::Tab(Tab::Controls)));
+        assert_eq!(click(&mut page, Page::area(Control::EditKeys)), Outcome::Nothing);
     }
 
     #[test]

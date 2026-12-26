@@ -129,7 +129,7 @@ impl VirtioInput {
     pub fn keyboard(waker: Waker) -> (Self, Keyboard) {
         let keys = (1..=KEY_LAST).chain([KEY_APPSELECT]);
         let (device, sender) =
-            Self::new("AetherVM Keyboard", keys.collect(), Vec::new(), waker);
+            Self::new("Keyboard", keys.collect(), Vec::new(), waker);
         (device, Keyboard(sender))
     }
 
@@ -140,7 +140,7 @@ impl VirtioInput {
             (ABS_MT_POSITION_X, width - 1),
             (ABS_MT_POSITION_Y, height - 1),
         ];
-        let (device, sender) = Self::new("AetherVM Touchscreen", vec![BTN_TOUCH], axes, waker);
+        let (device, sender) = Self::new("Touchscreen", vec![BTN_TOUCH], axes, waker);
         (device, Touchscreen { sender, down: Mutex::default() })
     }
 
@@ -272,7 +272,7 @@ mod tests {
             let size = device.config()[2] as usize;
             device.config()[CONFIG_PAYLOAD..][..size].to_vec()
         };
-        assert_eq!(query(SELECT_NAME, 0), b"AetherVM Touchscreen");
+        assert_eq!(query(SELECT_NAME, 0), b"Touchscreen");
         assert_eq!(query(SELECT_PROPERTIES, 0), [0b10]);
         let y_axis = query(SELECT_AXIS_INFO, ABS_MT_POSITION_Y as u8);
         assert_eq!((y_axis.len(), &y_axis[4..8]), (20, &1279u32.to_le_bytes()[..]));

@@ -4,6 +4,8 @@
 //! Files can be dropped on the window. It turns along with Android's screen. A toolbar beside the
 //! screen has buttons for everything else.
 
+use crate::androids;
+use crate::manager;
 use crate::controls::Action;
 use crate::file_dialog;
 use crate::fluent;
@@ -23,7 +25,7 @@ use aethervm_core::devices::virtio_input::{Keyboard, Touchscreen};
 use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::Instant;
@@ -193,7 +195,7 @@ impl Window {
     }
 
     pub fn notices(&self) -> Notices {
-        Notices { hwnd: self.hwnd }
+        Notices { hwnd: self.hwnd, folder: self.shared.folder().into() }
     }
 }
 
@@ -201,6 +203,13 @@ impl Window {
 pub struct Follower {
     shared: Arc<Shared>,
     hwnd: isize,
+}
+
+impl Shared {
+    /// The Android's folder
+    fn folder(&self) -> &Path {
+        self.settings_file.parent().unwrap_or(&self.settings_file)
+    }
 }
 
 impl Follower {
@@ -227,18 +236,23 @@ impl Follower {
 #[derive(Clone)]
 pub struct Notices {
     hwnd: isize,
+    /// Where the Android is that the window belongs to.
+    folder: PathBuf,
+}
+
+/// Shows an Android's name in the title, and a short text unless it is empty.
+fn set_title(hwnd: HWND, folder: &Path, status: &str) {
+    let mut title = androids::title(folder);
+    if !status.is_empty() {
+        title += &format!(" - {status}");
+    }
+    let _ = unsafe { SetWindowTextW(hwnd, &HSTRING::from(title)) };
 }
 
 impl Notices {
     /// Shows a short text in the window's title, or nothing if it is empty.
     pub fn set_status(&self, status: &str) {
-        let title = match status {
-            "" => "AetherVM".into(),
-            _ => format!("AetherVM - {status}"),
-        };
-        unsafe {
-            let _ = SetWindowTextW(HWND(self.hwnd as *mut _), &HSTRING::from(title));
-        }
+        set_title(HWND(self.hwnd as *mut _), &self.folder, status);
     }
 
     /// Shows a message and waits until the user closes it.
@@ -322,6 +336,8 @@ fn create(width: u32, height: u32, shared: Arc<Shared>) -> Result<HWND> {
             instance,
             None,
         )?;
+        set_title(hwnd, shared.folder(), "");
+        let _ = SetPropW(hwnd, manager::FOLDER_PROPERTY, androids::mark(shared.folder()));
         TOOLBAR.set(toolbar::create(hwnd)?);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Arc::into_raw(shared) as isize);
         place_toolbar(hwnd);
@@ -489,11 +505,13 @@ fn close(hwnd: HWND, restart: bool) {
     unsafe {
         if told {
             let title = if restart {
-                w!("AetherVM - Restarting Android...")
+                "Restarting Android..."
             } else {
-                w!("AetherVM - Shutting down Android... Close again to stop it at once")
+                "Shutting down Android... Close again to stop it at once"
             };
-            let _ = SetWindowTextW(hwnd, title);
+            if let Some(shared) = shared {
+                set_title(hwnd, shared.folder(), title);
+            }
         } else {
             let _ = DestroyWindow(hwnd);
         }
@@ -537,9 +555,14 @@ fn use_tool(hwnd: HWND, shared: &Shared, tool: Tool, press: Press) {
             }
         }
         (Tool::Keys, Press::Up) => edit_keys(hwnd, shared),
+        (Tool::Androids, Press::Up) => {
+            if let Err(e) = manager::open() {
+                eprintln!("[AetherVM] Cannot show the list of Androids: {e}");
+            }
+        }
         (Tool::Settings, Press::Up) => {
             let path = shared.settings_file.clone();
-            if let Err(e) = settings_window::open(hwnd, path, |hwnd| close(hwnd, true)) {
+            if let Err(e) = settings_window::open(hwnd, path, Some(|hwnd| close(hwnd, true))) {
                 eprintln!("[AetherVM] Cannot show the settings: {e}");
             }
         }
@@ -585,7 +608,7 @@ fn start_aiming(hwnd: HWND, shared: &Shared) {
         AIMING.set(Some(before));
         hold_mouse(hwnd, shared);
         MAPPER.with_borrow_mut(|mapper| mapper.set_aiming(true));
-        let _ = SetWindowTextW(hwnd, w!("AetherVM - Aiming (Esc gives the mouse back)"));
+        set_title(hwnd, shared.folder(), "Aiming (Esc gives the mouse back)");
     }
 }
 
@@ -603,7 +626,7 @@ fn stop_aiming(hwnd: HWND, shared: &Shared) {
         let _ = ClipCursor(None);
         let _ = SetCursorPos(before.x, before.y);
         ShowCursor(true);
-        let _ = SetWindowTextW(hwnd, w!("AetherVM"));
+        set_title(hwnd, shared.folder(), "");
     }
 }
 
@@ -702,8 +725,7 @@ fn pause_mapper(hwnd: HWND, shared: &Shared) {
     let paused = !MAPPER_PAUSED.get();
     MAPPER_PAUSED.set(paused);
     release_mapper(hwnd, shared);
-    let title = if paused { w!("AetherVM - Key mapping is paused (F9)") } else { w!("AetherVM") };
-    let _ = unsafe { SetWindowTextW(hwnd, title) };
+    set_title(hwnd, shared.folder(), if paused { "Key mapping is paused (F9)" } else { "" });
 }
 
 fn use_gamepad(hwnd: HWND, shared: &Shared, message: u32, what: u8, lparam: LPARAM) {
