@@ -1,26 +1,100 @@
-use aethervm_core::boot::load_linux_bzimage;
+mod android;
+mod avb;
+mod cuttlefish;
+mod disk_image;
+mod sensors;
+mod window;
+
 use aethervm_core::VirtualMachine;
+use aethervm_core::boot::{load_linux_bzimage, with_shell_init};
 use std::env;
+use std::error::Error;
 use std::fs;
+use std::path::{Path, PathBuf};
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args: Vec<String> = env::args().collect();
-    if args.len() < 2 {
-        eprintln!("Usage: {} <vmlinuz> [initramfs]", args[0]);
-        std::process::exit(1);
+const MB: usize = 1024 * 1024;
+
+const USAGE: &str = "Usage:
+  aethervm-player [--cpus <n>] <vmlinuz> [initramfs] [disk.img ...]
+  aethervm-player [--cpus <n>] --android <system-image-dir> [data-dir]
+
+  --cpus sets how many CPU cores the guest gets. The default is half of the host's threads,
+  but no more than 4.
+
+  --android boots a Cuttlefish x86_64 image or an Android SDK x86_64 system image.
+  Its files are never modified; user data lives in data-dir. That defaults to 'data' beside
+  a Cuttlefish image and to images/android for an SDK image.";
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (cpu_count, args) = match args[..] {
+        ["--cpus", count, ref rest @ ..] => {
+            let valid = count.parse().ok().filter(|n| (1..=VirtualMachine::MAX_CPUS).contains(n));
+            let max = VirtualMachine::MAX_CPUS;
+            (valid.ok_or_else(|| format!("--cpus needs a number from 1 to {max}"))?, rest)
+        }
+        ref rest => (default_cpu_count(), rest),
+    };
+    match *args {
+        ["--android", image_dir] => boot_android(Path::new(image_dir), None, cpu_count),
+        ["--android", image_dir, data_dir] => {
+            boot_android(Path::new(image_dir), Some(data_dir.into()), cpu_count)
+        }
+        [kernel, ref rest @ ..] if !kernel.starts_with('-') => boot_linux(kernel, rest, cpu_count),
+        _ => {
+            eprintln!("{USAGE}");
+            std::process::exit(1);
+        }
     }
+}
 
-    let kernel_bytes = fs::read(&args[1])?;
-    let initrd_bytes = match args.get(2) {
-        Some(path) => Some(fs::read(path)?),
+/// Leaves the host enough CPU time to stay responsive.
+fn default_cpu_count() -> u32 {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    (threads / 2).clamp(1, 4) as u32
+}
+
+fn boot_android(
+    image_dir: &Path,
+    data_dir: Option<PathBuf>,
+    cpu_count: u32,
+) -> Result<(), Box<dyn Error>> {
+    if cuttlefish::is_image_dir(image_dir) {
+        let data_dir = data_dir.unwrap_or_else(|| image_dir.with_file_name("data"));
+        cuttlefish::boot(image_dir, &data_dir, cpu_count)
+    } else {
+        let data_dir = data_dir.unwrap_or_else(|| "images/android".into());
+        android::boot(image_dir, &data_dir, cpu_count)
+    }
+}
+
+fn boot_linux(kernel: &str, rest: &[&str], cpu_count: u32) -> Result<(), Box<dyn Error>> {
+    let kernel = fs::read(kernel)?;
+    let initrd = match rest.first() {
+        Some(path) => Some(with_shell_init(&fs::read(path)?)),
         None => None,
     };
+    let mut vm = VirtualMachine::new(512 * MB, cpu_count)?;
+    for disk in rest.iter().skip(1) {
+        attach_disk(&mut vm, Path::new(disk), false)?;
+    }
+    run(vm, &kernel, initrd.as_deref(), "")
+}
 
-    let vm = VirtualMachine::new(512 * 1024 * 1024)?; // 512 MB RAM
-    let boot_cfg = load_linux_bzimage(&vm.memory, &kernel_bytes, initrd_bytes.as_deref())?;
+fn attach_disk(vm: &mut VirtualMachine, path: &Path, read_only: bool) -> Result<(), String> {
+    vm.attach_disk(path, read_only)
+        .map_err(|e| format!("cannot open disk {}: {e}", path.display()))
+}
 
+fn run(
+    mut vm: VirtualMachine,
+    kernel: &[u8],
+    initrd: Option<&[u8]>,
+    cmdline: &str,
+) -> Result<(), Box<dyn Error>> {
+    let boot_cfg = load_linux_bzimage(&vm.memory, kernel, initrd, cmdline)?;
     vm.init_long_mode(boot_cfg.entry_rip, 0x80000, boot_cfg.boot_params_rsi)?;
     vm.boot()?;
-
     Ok(())
 }

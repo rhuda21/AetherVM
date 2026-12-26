@@ -1,5 +1,6 @@
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU16, Ordering};
 use windows::Win32::System::Hypervisor::*;
 
 pub struct GuestMemory {
@@ -7,6 +8,11 @@ pub struct GuestMemory {
     ptr: NonNull<u8>,
     size: usize,
 }
+
+// The guest changes this memory behind Rust's back anyway, so access is only ever by copying
+// through raw pointers, never by reference.
+unsafe impl Send for GuestMemory {}
+unsafe impl Sync for GuestMemory {}
 
 impl GuestMemory {
     pub fn new(partition: WHV_PARTITION_HANDLE, size: usize) -> windows::core::Result<Self> {
@@ -35,9 +41,15 @@ impl GuestMemory {
         self.size
     }
 
+    /// Returns true if `[gpa, gpa + len)` lies entirely within guest RAM.
+    pub fn contains(&self, gpa: u64, len: u64) -> bool {
+        gpa.checked_add(len)
+            .is_some_and(|end| end <= self.size as u64)
+    }
+
     pub fn write_bytes(&self, gpa: usize, data: &[u8]) {
         assert!(
-            gpa + data.len() <= self.size,
+            self.contains(gpa as u64, data.len() as u64),
             "Guest memory write out of bounds: GPA 0x{:X} + {} > 0x{:X}",
             gpa,
             data.len(),
@@ -50,7 +62,7 @@ impl GuestMemory {
 
     pub fn read_bytes(&self, gpa: usize, buf: &mut [u8]) {
         assert!(
-            gpa + buf.len() <= self.size,
+            self.contains(gpa as u64, buf.len() as u64),
             "Guest memory read out of bounds: GPA 0x{:X} + {} > 0x{:X}",
             gpa,
             buf.len(),
@@ -61,6 +73,10 @@ impl GuestMemory {
         }
     }
 
+    pub fn write_u16(&self, gpa: usize, val: u16) {
+        self.write_bytes(gpa, &val.to_le_bytes());
+    }
+
     pub fn write_u32(&self, gpa: usize, val: u32) {
         self.write_bytes(gpa, &val.to_le_bytes());
     }
@@ -69,8 +85,35 @@ impl GuestMemory {
         self.write_bytes(gpa, &val.to_le_bytes());
     }
 
+    pub fn read_u16(&self, gpa: usize) -> u16 {
+        let mut buf = [0u8; 2];
+        self.read_bytes(gpa, &mut buf);
+        u16::from_le_bytes(buf)
+    }
+
+    /// Reads a 2-byte aligned value; later reads see at least what the writer wrote before it.
+    pub fn load_u16(&self, gpa: usize) -> u16 {
+        u16::from_le(self.atomic_u16(gpa).load(Ordering::Acquire))
+    }
+
+    /// Writes a 2-byte aligned value after everything written before it.
+    pub fn store_u16(&self, gpa: usize, val: u16) {
+        self.atomic_u16(gpa).store(val.to_le(), Ordering::Release);
+    }
+
+    fn atomic_u16(&self, gpa: usize) -> &AtomicU16 {
+        assert!(gpa % 2 == 0 && self.contains(gpa as u64, 2), "Bad atomic access: 0x{gpa:X}");
+        unsafe { AtomicU16::from_ptr(self.ptr.as_ptr().add(gpa).cast()) }
+    }
+
+    pub fn read_u32(&self, gpa: usize) -> u32 {
+        let mut buf = [0u8; 4];
+        self.read_bytes(gpa, &mut buf);
+        u32::from_le_bytes(buf)
+    }
+
     pub fn read_u64(&self, gpa: usize) -> Option<u64> {
-        if gpa + 8 > self.size {
+        if !self.contains(gpa as u64, 8) {
             return None;
         }
         let mut buf = [0u8; 8];

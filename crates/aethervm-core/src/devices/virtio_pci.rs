@@ -1,0 +1,383 @@
+use super::pci::{ConfigSpace, Msi};
+use super::virtqueue::{Descriptor, Virtqueue, QUEUE_SIZE_MAX};
+use crate::memory::GuestMemory;
+
+const VIRTIO_F_VERSION_1: u64 = 1 << 32;
+
+const STATUS_DRIVER_OK: u8 = 0x04;
+const STATUS_FEATURES_OK: u8 = 0x08;
+const STATUS_NEEDS_RESET: u8 = 0x40;
+
+const ISR_QUEUE: u8 = 1;
+const ISR_CONFIG: u8 = 2;
+
+const NO_VECTOR: u16 = 0xFFFF;
+const MSIX_CAP: u8 = 0x40;
+const MSIX_ENABLE: u16 = 0x8000;
+const MSIX_FUNCTION_MASK: u16 = 0x4000;
+const MSIX_ENTRY_MASKED: u32 = 1;
+
+// BAR 0 layout. Each structure has its own page.
+const PAGE: u32 = 0x1000;
+const COMMON_CFG: u32 = 0x0000;
+const ISR_CFG: u32 = 0x1000;
+const DEVICE_CFG: u32 = 0x2000;
+const NOTIFY_CFG: u32 = 0x3000;
+const MSIX_TABLE: u32 = 0x4000;
+const MSIX_PBA: u32 = 0x5000;
+
+/// The device-specific half of a virtio device; [`VirtioPci`] provides the transport.
+pub trait VirtioDevice: Send {
+    /// Virtio device type (1 = network, 2 = block, ...).
+    fn device_type(&self) -> u16;
+    /// 24-bit PCI class code.
+    fn pci_class(&self) -> u32;
+    /// Device-specific feature bits.
+    fn features(&self) -> u64;
+    /// Device-specific configuration space.
+    fn config(&self) -> &[u8];
+    /// Handles a driver write to the device-specific configuration space.
+    fn write_config(&mut self, _offset: usize, _bytes: &[u8]) {}
+    fn queue_count(&self) -> usize;
+    /// Whether the device can handle a buffer on `queue` now. Input queues wait for input.
+    fn ready(&self, _queue: usize) -> bool {
+        true
+    }
+    /// Handles one buffer chain and returns the number of bytes written to guest memory.
+    fn process(&mut self, queue: usize, mem: &GuestMemory, chain: &[Descriptor]) -> u32;
+}
+
+struct Queue {
+    ring: Virtqueue,
+    vector: u16,
+}
+
+impl Queue {
+    fn new() -> Self {
+        Self { ring: Virtqueue::default(), vector: NO_VECTOR }
+    }
+}
+
+/// Modern (virtio 1.x) virtio-pci function with MSI-X interrupts. There is no INTx fallback.
+pub struct VirtioPci {
+    pub config: ConfigSpace,
+    device: Box<dyn VirtioDevice>,
+    device_features_sel: u32,
+    driver_features_sel: u32,
+    driver_features: u64,
+    config_vector: u16,
+    status: u8,
+    isr: u8,
+    queue_sel: u16,
+    queues: Vec<Queue>,
+    /// MSI-X table entries: address low, address high, data, vector control.
+    msix_table: Vec<[u32; 4]>,
+    msix_pending: Vec<bool>,
+}
+
+impl VirtioPci {
+    pub const BAR_SIZE: u32 = 0x8000;
+
+    pub fn new(device: Box<dyn VirtioDevice>) -> Self {
+        let queue_count = device.queue_count();
+        let vectors = queue_count + 1; // One per queue plus configuration changes
+        let device_id = 0x1040 + device.device_type();
+
+        let mut config = ConfigSpace::new(0x1AF4, device_id, device.pci_class());
+        config.set_writable(0x04, &0x0406u16.to_le_bytes()); // Memory, bus master, INTx disable
+        config.set(0x06, &0x0010u16.to_le_bytes()); // Status: has capability list
+        config.set_writable(0x10, &(!(Self::BAR_SIZE - 1)).to_le_bytes());
+        config.set(0x2C, &0x1AF4u16.to_le_bytes());
+        config.set(0x2E, &device_id.to_le_bytes());
+        config.set(0x34, &[MSIX_CAP]);
+        config.set_writable(0x3C, &[0xFF]);
+
+        config.set(MSIX_CAP as usize, &[0x11, 0x50]);
+        config.set(MSIX_CAP as usize + 2, &(vectors as u16 - 1).to_le_bytes());
+        config.set_writable(
+            MSIX_CAP as usize + 2,
+            &(MSIX_ENABLE | MSIX_FUNCTION_MASK).to_le_bytes(),
+        );
+        config.set(MSIX_CAP as usize + 4, &MSIX_TABLE.to_le_bytes());
+        config.set(MSIX_CAP as usize + 8, &MSIX_PBA.to_le_bytes());
+
+        let mut virtio_cap = |at: usize, next: u8, len: u8, kind: u8, offset: u32, size: u32| {
+            config.set(at, &[0x09, next, len, kind]);
+            config.set(at + 8, &offset.to_le_bytes());
+            config.set(at + 12, &size.to_le_bytes());
+        };
+        virtio_cap(0x50, 0x60, 16, 1, COMMON_CFG, PAGE);
+        // The notify multiplier after this capability stays 0: all queues share one register.
+        virtio_cap(0x60, 0x74, 20, 2, NOTIFY_CFG, PAGE);
+        virtio_cap(0x74, 0x84, 16, 3, ISR_CFG, PAGE);
+        virtio_cap(0x84, 0x00, 16, 4, DEVICE_CFG, PAGE);
+
+        Self {
+            config,
+            device,
+            device_features_sel: 0,
+            driver_features_sel: 0,
+            driver_features: 0,
+            config_vector: NO_VECTOR,
+            status: 0,
+            isr: 0,
+            queue_sel: 0,
+            queues: (0..queue_count).map(|_| Queue::new()).collect(),
+            msix_table: vec![[0, 0, 0, MSIX_ENTRY_MASKED]; vectors],
+            msix_pending: vec![false; vectors],
+        }
+    }
+
+    pub fn set_bar(&mut self, address: u32) {
+        self.config.set(0x10, &address.to_le_bytes());
+    }
+
+    /// The BAR address, if memory decoding is enabled.
+    pub fn mapped_bar(&self) -> Option<u32> {
+        ((self.config.read_u16(0x04) & 2) != 0).then(|| self.config.read_u32(0x10))
+    }
+
+    /// Resets the virtio state; MSI-X setup belongs to PCI and survives.
+    fn reset(&mut self) {
+        self.device_features_sel = 0;
+        self.driver_features_sel = 0;
+        self.driver_features = 0;
+        self.config_vector = NO_VECTOR;
+        self.status = 0;
+        self.isr = 0;
+        self.queue_sel = 0;
+        self.queues.fill_with(Queue::new);
+        self.msix_pending.fill(false);
+    }
+
+    fn raise(&mut self, cause: u8, vector: u16) {
+        self.isr |= cause;
+        if let Some(pending) = self.msix_pending.get_mut(vector as usize) {
+            *pending = true;
+        }
+    }
+
+    pub fn take_msi(&mut self) -> Option<Msi> {
+        let control = self.config.read_u16(MSIX_CAP as usize + 2);
+        if (control & (MSIX_ENABLE | MSIX_FUNCTION_MASK)) != MSIX_ENABLE {
+            return None;
+        }
+        let vector = (0..self.msix_table.len())
+            .find(|&v| self.msix_pending[v] && (self.msix_table[v][3] & MSIX_ENTRY_MASKED) == 0)?;
+        self.msix_pending[vector] = false;
+        let [address, _, data, _] = self.msix_table[vector];
+        Some(Msi { address, data })
+    }
+
+    pub fn bar_read(&mut self, offset: u32, size: u8) -> u64 {
+        let reg = offset % PAGE;
+        match offset - reg {
+            COMMON_CFG if size == 8 => {
+                self.common_read(reg) as u64 | (self.common_read(reg + 4) as u64) << 32
+            }
+            COMMON_CFG => self.common_read(reg) as u64,
+            ISR_CFG if reg == 0 => std::mem::take(&mut self.isr) as u64,
+            DEVICE_CFG => read_bytes(self.device.config(), reg, size),
+            MSIX_TABLE => {
+                let table: Vec<u8> = self
+                    .msix_table
+                    .iter()
+                    .flatten()
+                    .flat_map(|word| word.to_le_bytes())
+                    .collect();
+                read_bytes(&table, reg, size)
+            }
+            MSIX_PBA => {
+                let bits = self
+                    .msix_pending
+                    .iter()
+                    .enumerate()
+                    .fold(0u64, |acc, (i, &p)| acc | (p as u64) << i);
+                read_bytes(&bits.to_le_bytes(), reg, size)
+            }
+            _ => 0,
+        }
+    }
+
+    pub fn bar_write(&mut self, offset: u32, size: u8, val: u64, mem: &GuestMemory) {
+        let reg = offset % PAGE;
+        match offset - reg {
+            COMMON_CFG => {
+                self.common_write(reg, val as u32);
+                if size == 8 {
+                    self.common_write(reg + 4, (val >> 32) as u32);
+                }
+            }
+            DEVICE_CFG => {
+                let bytes = val.to_le_bytes();
+                self.device.write_config(reg as usize, &bytes[..size.min(8) as usize]);
+            }
+            NOTIFY_CFG => self.process_queue(val as u16 as usize, mem),
+            MSIX_TABLE => {
+                self.msix_table_write(reg, val as u32);
+                if size == 8 {
+                    self.msix_table_write(reg + 4, (val >> 32) as u32);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn msix_table_write(&mut self, reg: u32, val: u32) {
+        let word = reg as usize / 4;
+        if let Some(entry) = self.msix_table.get_mut(word / 4) {
+            entry[word % 4] = val;
+        }
+    }
+
+    fn common_read(&self, reg: u32) -> u32 {
+        match reg {
+            0x00 => return self.device_features_sel,
+            0x04 => {
+                let features = self.device.features() | VIRTIO_F_VERSION_1;
+                return match self.device_features_sel {
+                    0 => features as u32,
+                    1 => (features >> 32) as u32,
+                    _ => 0,
+                };
+            }
+            0x08 => return self.driver_features_sel,
+            0x0C => {
+                return match self.driver_features_sel {
+                    0 => self.driver_features as u32,
+                    1 => (self.driver_features >> 32) as u32,
+                    _ => 0,
+                }
+            }
+            0x10 => return self.config_vector as u32,
+            0x12 => return self.queues.len() as u32,
+            0x14 => return self.status as u32,
+            0x16 => return self.queue_sel as u32,
+            _ => {}
+        }
+        // Everything else describes the selected queue; an absent queue reads as size 0.
+        let Some(queue) = self.queues.get(self.queue_sel as usize) else {
+            return 0;
+        };
+        let ring = &queue.ring;
+        match reg {
+            0x18 => ring.size as u32,
+            0x1A => queue.vector as u32,
+            0x1C => ring.ready as u32,
+            0x20 => ring.desc as u32,
+            0x24 => (ring.desc >> 32) as u32,
+            0x28 => ring.avail as u32,
+            0x2C => (ring.avail >> 32) as u32,
+            0x30 => ring.used as u32,
+            0x34 => (ring.used >> 32) as u32,
+            _ => 0, // Includes queue_notify_off (0x1E)
+        }
+    }
+
+    fn common_write(&mut self, reg: u32, val: u32) {
+        // A vector beyond the table reads back as NO_VECTOR, telling the driver it was refused.
+        let vector = if (val as usize) < self.msix_table.len() { val as u16 } else { NO_VECTOR };
+        match reg {
+            0x00 => return self.device_features_sel = val,
+            0x08 => return self.driver_features_sel = val,
+            0x0C => {
+                return match self.driver_features_sel {
+                    0 => set_low(&mut self.driver_features, val),
+                    1 => set_high(&mut self.driver_features, val),
+                    _ => {}
+                }
+            }
+            0x10 => return self.config_vector = vector,
+            0x14 => return self.write_status(val as u8),
+            0x16 => return self.queue_sel = val as u16,
+            _ => {}
+        }
+        let Some(queue) = self.queues.get_mut(self.queue_sel as usize) else {
+            return;
+        };
+        let ring = &mut queue.ring;
+        match reg {
+            0x18 => ring.size = (val as u16).min(QUEUE_SIZE_MAX),
+            0x1A => queue.vector = vector,
+            0x1C => ring.ready = val == 1,
+            0x20 => set_low(&mut ring.desc, val),
+            0x24 => set_high(&mut ring.desc, val),
+            0x28 => set_low(&mut ring.avail, val),
+            0x2C => set_high(&mut ring.avail, val),
+            0x30 => set_low(&mut ring.used, val),
+            0x34 => set_high(&mut ring.used, val),
+            _ => {}
+        }
+    }
+
+    fn write_status(&mut self, val: u8) {
+        if val == 0 {
+            self.reset();
+            return;
+        }
+        self.status = val;
+        let offered = self.device.features() | VIRTIO_F_VERSION_1;
+        let acceptable = (self.driver_features & !offered) == 0
+            && (self.driver_features & VIRTIO_F_VERSION_1) != 0;
+        if !acceptable {
+            self.status &= !STATUS_FEATURES_OK;
+        }
+    }
+
+    /// Delivers any new input to the driver.
+    pub fn poll(&mut self, mem: &GuestMemory) {
+        if (self.status & STATUS_DRIVER_OK) != 0 {
+            for index in 0..self.queues.len() {
+                self.process_queue(index, mem);
+            }
+        }
+    }
+
+    fn process_queue(&mut self, index: usize, mem: &GuestMemory) {
+        if (self.status & STATUS_NEEDS_RESET) != 0 {
+            return;
+        }
+        let Some(queue) = self.queues.get_mut(index).filter(|q| q.ring.ready) else {
+            return;
+        };
+        let vector = queue.vector;
+        let mut completed = false;
+        let result = loop {
+            if !self.device.ready(index) {
+                break Ok(());
+            }
+            match queue.ring.pop(mem) {
+                Ok(Some((head, chain))) => {
+                    let written = self.device.process(index, mem, &chain);
+                    queue.ring.push_used(mem, head, written);
+                    completed = true;
+                }
+                Ok(None) => break Ok(()),
+                Err(reason) => break Err(reason),
+            }
+        };
+        if completed {
+            self.raise(ISR_QUEUE, vector);
+        }
+        if let Err(reason) = result {
+            eprintln!("[AetherVM] virtio device stopped: {reason}");
+            self.status |= STATUS_NEEDS_RESET;
+            self.raise(ISR_CONFIG, self.config_vector);
+        }
+    }
+}
+
+fn set_low(target: &mut u64, val: u32) {
+    *target = (*target & 0xFFFF_FFFF_0000_0000) | val as u64;
+}
+
+fn set_high(target: &mut u64, val: u32) {
+    *target = (*target & 0x0000_0000_FFFF_FFFF) | (val as u64) << 32;
+}
+
+/// Little-endian read of `size` bytes; bytes past the end read as zero.
+fn read_bytes(src: &[u8], offset: u32, size: u8) -> u64 {
+    (0..size.min(8) as usize).fold(0, |acc, i| {
+        acc | (src.get(offset as usize + i).copied().unwrap_or(0) as u64) << (i * 8)
+    })
+}

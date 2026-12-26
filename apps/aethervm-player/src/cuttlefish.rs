@@ -1,0 +1,229 @@
+//! Boots a Cuttlefish x86_64 image, Google's Android build for virtual machines.
+//!
+//! This stands in for both the bootloader and Google's `cvd` launcher, which normally supply the
+//! merged ramdisk, the partitioned disk and the `androidboot.*` settings below.
+
+use crate::avb::{self, VbmetaDigest};
+use crate::disk_image::{self, Partition};
+use crate::sensors;
+use crate::window::Window;
+use aethervm_core::VirtualMachine;
+use aethervm_core::boot::with_bootconfig;
+use std::error::Error;
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::Path;
+
+const MB: u64 = crate::MB as u64;
+const RAM_SIZE: usize = 3072 * crate::MB;
+const SCREEN_SIZE: (u32, u32) = (720, 1280);
+const VBMETA_SIZE: u64 = 64 * 1024;
+const METADATA_SIZE: u64 = 64 * MB;
+const USERDATA_SIZE: u64 = 8 * 1024 * MB;
+
+/// The image addresses its virtio consoles by number, so all of them have to exist.
+const CONSOLE_COUNT: usize = 20;
+const LOGCAT_CONSOLE: usize = 2;
+const SENSORS_CONTROL_CONSOLE: usize = 18;
+const SENSORS_DATA_CONSOLE: usize = 19;
+
+pub fn is_image_dir(dir: &Path) -> bool {
+    dir.join("super.img").exists() && dir.join("vendor_boot.img").exists()
+}
+
+pub fn boot(image_dir: &Path, data_dir: &Path, cpu_count: u32) -> Result<(), Box<dyn Error>> {
+    let read = |name: &str| {
+        let path = image_dir.join(name);
+        fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))
+    };
+    let boot_image = read("boot.img")?;
+    let kernel = parse_boot_image(&boot_image).ok_or("boot.img is not a v4 boot image")?.0;
+    let init_boot = read("init_boot.img")?;
+    let ramdisk = parse_boot_image(&init_boot).ok_or("init_boot.img is not a v4 boot image")?.1;
+    let vendor_boot = read("vendor_boot.img")?;
+    let vendor =
+        VendorBoot::parse(&vendor_boot).ok_or("vendor_boot.img is not a v4 vendor boot image")?;
+
+    // The generic ramdisk unpacks over the vendor one.
+    let config = bootconfig(vendor.bootconfig, &avb::vbmeta_digest(image_dir)?);
+    let initrd = with_bootconfig(&[vendor.ramdisk, ramdisk].concat(), &config);
+
+    fs::create_dir_all(data_dir)?;
+    let disk = data_dir.join("disk.img");
+    if !disk.exists() {
+        println!("[AetherVM] Creating {} (first boot only)", disk.display());
+        disk_image::build_gpt_disk(&disk, &partitions(image_dir))?;
+    }
+    let logcat = data_dir.join("logcat.txt");
+    println!("[AetherVM] Android log: {}", logcat.display());
+
+    let mut vm = VirtualMachine::new(RAM_SIZE, cpu_count)?;
+    crate::attach_disk(&mut vm, &disk, false)?;
+    let window = Window::open(SCREEN_SIZE.0, SCREEN_SIZE.1)?;
+    let touchscreen = vm.attach_touchscreen(SCREEN_SIZE.0, SCREEN_SIZE.1);
+    window.connect_input(touchscreen, vm.attach_keyboard());
+    vm.attach_display(Box::new(window));
+    vm.attach_rng();
+    let (sensor_output, sensor_requests) = sensors::requests();
+    let mut sensor_output = Some(sensor_output);
+    let mut inputs = Vec::new();
+    for console in 0..CONSOLE_COUNT {
+        let output: Box<dyn Write + Send> = match console {
+            LOGCAT_CONSOLE => Box::new(File::create(&logcat)?),
+            SENSORS_CONTROL_CONSOLE => Box::new(sensor_output.take().unwrap()),
+            _ => Box::new(io::sink()),
+        };
+        inputs.push(vm.attach_console(output));
+    }
+    let sensor_data = inputs.swap_remove(SENSORS_DATA_CONSOLE);
+    let sensor_control = inputs.swap_remove(SENSORS_CONTROL_CONSOLE);
+    sensors::serve(sensor_requests, sensor_control, sensor_data);
+    crate::run(vm, kernel, Some(&initrd), vendor.cmdline)
+}
+
+/// The disk layout the image's fstab expects. Blank partitions are formatted by Android.
+fn partitions(image_dir: &Path) -> Vec<Partition> {
+    let blank = |name: &str, size| Partition { name: name.into(), image: None, size };
+    let mut parts = vec![blank("misc", MB), blank("frp", MB)];
+    for (name, size) in [
+        ("boot", 0),
+        ("init_boot", 0),
+        ("vendor_boot", 0),
+        ("vbmeta", VBMETA_SIZE),
+        ("vbmeta_system", VBMETA_SIZE),
+        ("vbmeta_vendor_dlkm", VBMETA_SIZE),
+        ("vbmeta_system_dlkm", VBMETA_SIZE),
+    ] {
+        for slot in ["a", "b"] {
+            parts.push(Partition {
+                name: format!("{name}_{slot}"),
+                image: Some(image_dir.join(format!("{name}.img"))),
+                size,
+            });
+        }
+    }
+    parts.push(Partition {
+        name: "super".into(),
+        image: Some(image_dir.join("super.img")),
+        size: 0,
+    });
+    parts.push(blank("metadata", METADATA_SIZE));
+    parts.push(blank("userdata", USERDATA_SIZE));
+    parts
+}
+
+fn bootconfig(vendor: &str, vbmeta: &VbmetaDigest) -> String {
+    let mut config = format!("{}\n", vendor.trim_end_matches(['\0', '\n']));
+    let vbmeta_size = vbmeta.size.to_string();
+    let settings = [
+        // Bootloader
+        ("boot_devices", "pci0000:00/0000:00:03.0"),
+        ("slot_suffix", "_a"),
+        ("force_normal_boot", "1"),
+        ("verifiedbootstate", "orange"),
+        ("veritymode", "enforcing"),
+        ("vbmeta.device_state", "unlocked"),
+        ("vbmeta.hash_alg", "sha256"),
+        ("vbmeta.size", &vbmeta_size),
+        ("vbmeta.digest", &vbmeta.sha256),
+        // Device
+        ("serialno", "AETHERVM0"),
+        ("serialconsole", "0"),
+        ("ddr_size", "3072MB"),
+        ("lcd_density", "320"),
+        ("fstab_suffix", "cf.ext4.cts"),
+        ("setupwizard_mode", "DISABLED"),
+        ("enable_bootanimation", "1"),
+        ("enable_confirmationui", "0"),
+        ("hw_timeout_multiplier", "3"),
+        ("openthread_node_id", "1"),
+        // Without a port the light service crashes, and the system waits for it forever.
+        ("vsock_lights_port", "6900"),
+        ("vsock_lights_cid", "3"),
+        ("wifi_mac_prefix", "5554"),
+        ("wifi_impl", "virt_wifi"),
+        ("hypervisor.version", "aethervm"),
+        ("hypervisor.vm.supported", "0"),
+        ("hypervisor.protected_vm.supported", "0"),
+        ("audio.tinyalsa.ignore_output", "true"),
+        ("audio.tinyalsa.simulate_input", "true"),
+        ("cuttlefish_service_bluetooth_checker", "false"),
+        // Graphics drawn by the guest CPU
+        ("cpuvulkan.version", "4206592"), // Vulkan 1.3
+        ("hardware.gralloc", "minigbm"),
+        ("hardware.hwcomposer", "ranchu"),
+        ("hardware.hwcomposer.display_finder_mode", "drm"),
+        ("hardware.hwcomposer.display_framebuffer_format", "rgba"),
+        ("hardware.egl", "angle"),
+        ("hardware.vulkan", "pastel"),
+        ("opengles.version", "196609"), // OpenGL ES 3.1
+        ("vendor.apex.com.google.cf.vulkan", "com.google.cf.vulkan.pastel"),
+        (
+            "vendor.apex.com.android.hardware.graphics.composer",
+            "com.android.hardware.graphics.composer.ranchu",
+        ),
+        // Security services that run inside the guest instead of on the host
+        ("vendor.apex.com.android.hardware.keymint", "com.android.hardware.keymint.rust_nonsecure"),
+        ("vendor.apex.com.android.hardware.gatekeeper", "com.android.hardware.gatekeeper.nonsecure"),
+        ("vendor.apex.com.android.hardware.secure_element", "com.android.hardware.secure_element"),
+        ("vendor.apex.com.android.hardware.strongbox", "none"),
+        ("vendor.apex.com.android.hardware.weaver", "none"),
+        (
+            "vendor.apex.com.google.emulated.camera.provider.hal",
+            "com.google.emulated.camera.provider.hal",
+        ),
+    ];
+    for (key, value) in settings {
+        config.push_str(&format!("androidboot.{key}=\"{value}\"\n"));
+    }
+    config
+}
+
+/// Splits a v4 boot image into its kernel and ramdisk.
+fn parse_boot_image(image: &[u8]) -> Option<(&[u8], &[u8])> {
+    const PAGE: usize = 4096;
+    if !image.starts_with(b"ANDROID!") || le32(image, 40)? != 4 {
+        return None;
+    }
+    let kernel_size = le32(image, 8)?;
+    let ramdisk_start = PAGE + kernel_size.next_multiple_of(PAGE);
+    Some((
+        image.get(PAGE..PAGE + kernel_size)?,
+        image.get(ramdisk_start..ramdisk_start + le32(image, 12)?)?,
+    ))
+}
+
+struct VendorBoot<'a> {
+    ramdisk: &'a [u8],
+    cmdline: &'a str,
+    bootconfig: &'a str,
+}
+
+impl<'a> VendorBoot<'a> {
+    fn parse(image: &'a [u8]) -> Option<Self> {
+        if !image.starts_with(b"VNDRBOOT") || le32(image, 8)? != 4 {
+            return None;
+        }
+        let page = le32(image, 12)?;
+        if !page.is_power_of_two() {
+            return None;
+        }
+        let ramdisk_size = le32(image, 24)?;
+        let cmdline = std::str::from_utf8(image.get(28..28 + 2048)?).ok()?;
+        let ramdisk_start = le32(image, 2096)?.next_multiple_of(page);
+        let bootconfig_start = [ramdisk_size, le32(image, 2100)?, le32(image, 2112)?]
+            .iter()
+            .fold(ramdisk_start, |at, size| at + size.next_multiple_of(page));
+        let bootconfig = image.get(bootconfig_start..bootconfig_start + le32(image, 2124)?)?;
+        Some(Self {
+            ramdisk: image.get(ramdisk_start..ramdisk_start + ramdisk_size)?,
+            cmdline: cmdline.trim_end_matches('\0'),
+            bootconfig: std::str::from_utf8(bootconfig).ok()?,
+        })
+    }
+}
+
+fn le32(data: &[u8], offset: usize) -> Option<usize> {
+    let bytes = data.get(offset..offset + 4)?;
+    Some(u32::from_le_bytes(bytes.try_into().ok()?) as usize)
+}

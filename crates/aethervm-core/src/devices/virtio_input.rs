@@ -1,0 +1,234 @@
+use super::virtio_pci::VirtioDevice;
+use super::virtqueue::Descriptor;
+use crate::memory::GuestMemory;
+use crate::wake::Waker;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+
+const EVENT_QUEUE: usize = 0;
+const EVENT_SIZE: usize = 8;
+/// Events beyond this are dropped until the guest catches up.
+const MAX_PENDING_EVENTS: usize = 4096;
+
+// Linux input event types and codes.
+const EV_SYN: u16 = 0;
+const EV_KEY: u16 = 1;
+const EV_ABS: u16 = 3;
+const BTN_TOUCH: u16 = 0x14A;
+const ABS_MT_SLOT: u16 = 0x2F;
+const ABS_MT_POSITION_X: u16 = 0x35;
+const ABS_MT_POSITION_Y: u16 = 0x36;
+const ABS_MT_TRACKING_ID: u16 = 0x39;
+const INPUT_PROP_DIRECT: u16 = 1;
+/// Highest code of an ordinary keyboard key.
+const KEY_LAST: u16 = 248;
+
+// Configuration space: `select` and `subsel` choose what the 128-byte payload shows.
+const CONFIG_PAYLOAD: usize = 8;
+const CONFIG_SIZE: usize = CONFIG_PAYLOAD + 128;
+const SELECT_NAME: u8 = 0x01;
+const SELECT_PROPERTIES: u8 = 0x10;
+const SELECT_EVENT_BITS: u8 = 0x11;
+const SELECT_AXIS_INFO: u8 = 0x12;
+
+type Pending = Arc<Mutex<VecDeque<[u8; EVENT_SIZE]>>>;
+
+struct Sender {
+    pending: Pending,
+    waker: Waker,
+}
+
+impl Sender {
+    /// Sends (type, code, value) events as one update.
+    fn send(&self, events: &[(u16, u16, u32)]) {
+        let mut pending = self.pending.lock().unwrap();
+        if pending.len() + events.len() >= MAX_PENDING_EVENTS {
+            return;
+        }
+        for &(kind, code, value) in events.iter().chain(&[(EV_SYN, 0, 0)]) {
+            let mut event = [0u8; EVENT_SIZE];
+            event[0..2].copy_from_slice(&kind.to_le_bytes());
+            event[2..4].copy_from_slice(&code.to_le_bytes());
+            event[4..8].copy_from_slice(&value.to_le_bytes());
+            pending.push_back(event);
+        }
+        drop(pending);
+        self.waker.wake();
+    }
+}
+
+/// Presses keys on the guest's keyboard.
+pub struct Keyboard(Sender);
+
+impl Keyboard {
+    /// Reports a key, given as a Linux key code, going down or up.
+    pub fn key(&self, code: u16, down: bool) {
+        self.0.send(&[(EV_KEY, code, down as u32)]);
+    }
+}
+
+/// Touches the guest's screen with one finger.
+pub struct Touchscreen(Sender);
+
+impl Touchscreen {
+    pub fn press(&self, x: u32, y: u32) {
+        self.0.send(&[
+            (EV_ABS, ABS_MT_SLOT, 0),
+            (EV_ABS, ABS_MT_TRACKING_ID, 1),
+            (EV_ABS, ABS_MT_POSITION_X, x),
+            (EV_ABS, ABS_MT_POSITION_Y, y),
+            (EV_KEY, BTN_TOUCH, 1),
+        ]);
+    }
+
+    pub fn drag(&self, x: u32, y: u32) {
+        self.0.send(&[(EV_ABS, ABS_MT_POSITION_X, x), (EV_ABS, ABS_MT_POSITION_Y, y)]);
+    }
+
+    pub fn release(&self) {
+        self.0.send(&[(EV_ABS, ABS_MT_TRACKING_ID, u32::MAX), (EV_KEY, BTN_TOUCH, 0)]);
+    }
+}
+
+/// virtio-input device: a keyboard or a touchscreen.
+pub struct VirtioInput {
+    name: &'static str,
+    direct: bool,
+    keys: Vec<u16>,
+    /// Absolute axes with their highest value.
+    axes: Vec<(u16, u32)>,
+    pending: Pending,
+    config: [u8; CONFIG_SIZE],
+}
+
+impl VirtioInput {
+    pub fn keyboard(waker: Waker) -> (Self, Keyboard) {
+        let (device, sender) =
+            Self::new("AetherVM Keyboard", (1..=KEY_LAST).collect(), Vec::new(), waker);
+        (device, Keyboard(sender))
+    }
+
+    pub fn touchscreen(width: u32, height: u32, waker: Waker) -> (Self, Touchscreen) {
+        let axes = vec![
+            (ABS_MT_SLOT, 0),
+            (ABS_MT_TRACKING_ID, 0xFFFF),
+            (ABS_MT_POSITION_X, width - 1),
+            (ABS_MT_POSITION_Y, height - 1),
+        ];
+        let (device, sender) = Self::new("AetherVM Touchscreen", vec![BTN_TOUCH], axes, waker);
+        (device, Touchscreen(sender))
+    }
+
+    fn new(
+        name: &'static str,
+        keys: Vec<u16>,
+        axes: Vec<(u16, u32)>,
+        waker: Waker,
+    ) -> (Self, Sender) {
+        let pending = Pending::default();
+        let sender = Sender { pending: Arc::clone(&pending), waker };
+        let direct = !axes.is_empty();
+        (Self { name, direct, keys, axes, pending, config: [0; CONFIG_SIZE] }, sender)
+    }
+
+    fn describe(&self, select: u8, subsel: u8) -> Vec<u8> {
+        match (select, subsel as u16) {
+            (SELECT_NAME, 0) => self.name.as_bytes().to_vec(),
+            (SELECT_PROPERTIES, 0) if self.direct => bitmap([INPUT_PROP_DIRECT]),
+            (SELECT_EVENT_BITS, EV_KEY) => bitmap(self.keys.iter().copied()),
+            (SELECT_EVENT_BITS, EV_ABS) => bitmap(self.axes.iter().map(|axis| axis.0)),
+            (SELECT_AXIS_INFO, code) => match self.axes.iter().find(|axis| axis.0 == code) {
+                // Minimum, maximum, fuzz, flat, resolution
+                Some(&(_, max)) => [0, max, 0, 0, 0].iter().flat_map(|v| v.to_le_bytes()).collect(),
+                None => Vec::new(),
+            },
+            _ => Vec::new(),
+        }
+    }
+}
+
+fn bitmap(bits: impl IntoIterator<Item = u16>) -> Vec<u8> {
+    let mut map = Vec::new();
+    for bit in bits {
+        let byte = bit as usize / 8;
+        if map.len() <= byte {
+            map.resize(byte + 1, 0);
+        }
+        map[byte] |= 1 << (bit % 8);
+    }
+    map
+}
+
+impl VirtioDevice for VirtioInput {
+    fn device_type(&self) -> u16 {
+        18
+    }
+
+    fn pci_class(&self) -> u32 {
+        0x09_8000 // Input device
+    }
+
+    fn features(&self) -> u64 {
+        0
+    }
+
+    fn config(&self) -> &[u8] {
+        &self.config
+    }
+
+    fn write_config(&mut self, offset: usize, bytes: &[u8]) {
+        for (i, &byte) in bytes.iter().enumerate() {
+            if offset + i < 2 {
+                self.config[offset + i] = byte;
+            }
+        }
+        let payload = self.describe(self.config[0], self.config[1]);
+        self.config[2..].fill(0);
+        self.config[2] = payload.len() as u8;
+        self.config[CONFIG_PAYLOAD..][..payload.len()].copy_from_slice(&payload);
+    }
+
+    fn queue_count(&self) -> usize {
+        2 // Events, and status such as keyboard LEDs
+    }
+
+    fn ready(&self, queue: usize) -> bool {
+        queue != EVENT_QUEUE || !self.pending.lock().unwrap().is_empty()
+    }
+
+    fn process(&mut self, queue: usize, mem: &GuestMemory, chain: &[Descriptor]) -> u32 {
+        if queue != EVENT_QUEUE {
+            return 0;
+        }
+        let buffer =
+            chain.iter().find(|d| d.device_writable() && d.len as usize >= EVENT_SIZE);
+        let (Some(desc), Some(event)) = (buffer, self.pending.lock().unwrap().pop_front()) else {
+            return 0;
+        };
+        mem.write_bytes(desc.addr as usize, &event);
+        EVENT_SIZE as u32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn touchscreen_describes_itself() {
+        let waker = Waker::new(&Arc::default(), 0);
+        let (mut device, _touch) = VirtioInput::touchscreen(720, 1280, waker);
+        let mut query = |select, subsel| {
+            device.write_config(0, &[select]);
+            device.write_config(1, &[subsel]);
+            let size = device.config()[2] as usize;
+            device.config()[CONFIG_PAYLOAD..][..size].to_vec()
+        };
+        assert_eq!(query(SELECT_NAME, 0), b"AetherVM Touchscreen");
+        assert_eq!(query(SELECT_PROPERTIES, 0), [0b10]);
+        let y_axis = query(SELECT_AXIS_INFO, ABS_MT_POSITION_Y as u8);
+        assert_eq!((y_axis.len(), &y_axis[4..8]), (20, &1279u32.to_le_bytes()[..]));
+        assert_eq!(query(SELECT_AXIS_INFO, 0), []);
+        assert_eq!(query(SELECT_EVENT_BITS, EV_KEY as u8)[0x14A / 8], 1 << (0x14A % 8));
+    }
+}

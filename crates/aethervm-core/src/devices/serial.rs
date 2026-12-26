@@ -1,3 +1,4 @@
+use crate::wake::Waker;
 use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex};
@@ -8,12 +9,14 @@ use windows::Win32::System::Console::{
     ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT, INPUT_RECORD, KEY_EVENT,
     STD_INPUT_HANDLE,
 };
-use windows::Win32::System::Hypervisor::{WHvCancelRunVirtualProcessor, WHV_PARTITION_HANDLE};
 
 struct ConsoleModeGuard {
     handle: HANDLE,
     orig_mode: CONSOLE_MODE,
 }
+
+// Console handles may be used from any thread.
+unsafe impl Send for ConsoleModeGuard {}
 
 impl ConsoleModeGuard {
     fn new() -> Option<Self> {
@@ -53,11 +56,11 @@ pub struct SerialConsole {
 }
 
 impl SerialConsole {
-    pub fn new(partition: WHV_PARTITION_HANDLE, vcpu_index: u32) -> Self {
+    /// `waker` is called when there is keyboard input.
+    pub fn new(waker: Waker) -> Self {
         let console_guard = ConsoleModeGuard::new();
         let rx_queue = Arc::new(Mutex::new(VecDeque::new()));
         let rx_clone = Arc::clone(&rx_queue);
-        let part_raw = partition.0;
 
         thread::spawn(move || unsafe {
             let Ok(stdin_handle) = GetStdHandle(STD_INPUT_HANDLE) else {
@@ -111,11 +114,7 @@ impl SerialConsole {
                 }
 
                 if pushed {
-                    let _ = WHvCancelRunVirtualProcessor(
-                        WHV_PARTITION_HANDLE(part_raw),
-                        vcpu_index,
-                        0,
-                    );
+                    waker.wake();
                 }
             }
         });
