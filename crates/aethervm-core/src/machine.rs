@@ -26,6 +26,7 @@ pub struct Machine<'a> {
     pci: &'a PciBus,
     legacy: Mutex<LegacyDevices>,
     wake_queue: &'a Arc<WakeQueue>,
+    device_queues: &'a [Arc<WakeQueue>],
     started: Instant,
     stopping: AtomicBool,
 }
@@ -53,6 +54,7 @@ impl Drop for StopOnExit<'_> {
     fn drop(&mut self) {
         self.machine.stopping.store(true, Ordering::Release);
         self.machine.wake_queue.stop();
+        self.machine.device_queues.iter().for_each(|queue| queue.stop());
         for vcpu in self.vcpus {
             vcpu.cancel();
         }
@@ -86,6 +88,7 @@ impl<'a> Machine<'a> {
         pci: &'a PciBus,
         clocks: &'a HostClocks,
         wake_queue: &'a Arc<WakeQueue>,
+        device_queues: &'a [Arc<WakeQueue>],
     ) -> Self {
         let legacy = LegacyDevices {
             ioapic: IoApic::new(interrupt_sink(partition)),
@@ -98,15 +101,20 @@ impl<'a> Machine<'a> {
             pci,
             legacy: Mutex::new(legacy),
             wake_queue,
+            device_queues,
             started: Instant::now(),
             stopping: AtomicBool::new(false),
         }
     }
 
-    /// Runs every CPU on its own thread until the guest stops or one of them fails.
+    /// Runs every CPU and every device queue on its own thread until the guest stops or a CPU
+    /// fails.
     pub fn run(&self, vcpus: &[Vcpu]) -> windows::core::Result<()> {
         thread::scope(|scope| {
-            scope.spawn(|| self.deliver_input());
+            scope.spawn(|| self.serve(self.wake_queue));
+            for queue in self.device_queues {
+                scope.spawn(|| self.serve(queue));
+            }
             let threads: Vec<_> = vcpus
                 .iter()
                 .map(|vcpu| {
@@ -124,8 +132,9 @@ impl<'a> Machine<'a> {
         self.stopping.load(Ordering::Acquire)
     }
 
-    fn deliver_input(&self) {
-        while let Some(sources) = self.wake_queue.wait() {
+    /// Handles the devices that ask for attention through `queue`.
+    fn serve(&self, queue: &WakeQueue) {
+        while let Some(sources) = queue.wait() {
             for source in (0..u32::BITS as usize).filter(|s| sources & (1 << s) != 0) {
                 if source == SERIAL_SOURCE {
                     self.legacy.lock().unwrap().update_serial_irq();

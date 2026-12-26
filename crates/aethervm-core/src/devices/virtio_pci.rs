@@ -1,4 +1,4 @@
-use super::pci::{ConfigSpace, Msi};
+use super::pci::{self, ConfigSpace, Msi};
 use super::virtqueue::{Descriptor, Virtqueue, QUEUE_SIZE_MAX};
 use crate::memory::GuestMemory;
 
@@ -43,8 +43,33 @@ pub trait VirtioDevice: Send {
     fn ready(&self, _queue: usize) -> bool {
         true
     }
-    /// Handles one buffer chain and returns the number of bytes written to guest memory.
-    fn process(&mut self, queue: usize, mem: &GuestMemory, chain: &[Descriptor]) -> u32;
+    /// Handles one buffer chain and returns the number of bytes written to guest memory. `head`
+    /// identifies the chain. If the device needs more time it returns `None`, and reports the
+    /// chain through `take_finished` later.
+    fn process(
+        &mut self,
+        queue: usize,
+        mem: &GuestMemory,
+        head: u16,
+        chain: &[Descriptor],
+    ) -> Option<u32>;
+    /// Takes the chains that were finished late: queue, head and number of bytes written.
+    fn take_finished(&mut self) -> Vec<(usize, u16, u32)> {
+        Vec::new()
+    }
+    /// A window through which the guest can access host memory.
+    fn shared_memory(&self) -> Option<SharedMemory> {
+        None
+    }
+    /// Forgets everything the driver set up, including unfinished chains.
+    fn reset(&mut self, _mem: &GuestMemory) {}
+}
+
+/// Describes a shared memory window. The size is a power of two of at least 4 GB.
+pub struct SharedMemory {
+    /// Tells the driver what the window is for.
+    pub id: u8,
+    pub size: u64,
 }
 
 struct Queue {
@@ -110,7 +135,20 @@ impl VirtioPci {
         // The notify multiplier after this capability stays 0: all queues share one register.
         virtio_cap(0x60, 0x74, 20, 2, NOTIFY_CFG, PAGE);
         virtio_cap(0x74, 0x84, 16, 3, ISR_CFG, PAGE);
-        virtio_cap(0x84, 0x00, 16, 4, DEVICE_CFG, PAGE);
+        let shared_memory = device.shared_memory();
+        let next = if shared_memory.is_some() { 0x94 } else { 0 };
+        virtio_cap(0x84, next, 16, 4, DEVICE_CFG, PAGE);
+
+        if let Some(window) = shared_memory {
+            const BAR: u8 = 2;
+            assert!(window.size.is_power_of_two() && window.size >= 1 << 32);
+            // A 64-bit prefetchable BAR. The size leaves only its upper half writable.
+            config.set(0x18, &(pci::SHARED_MEMORY_BASE | 0b1100).to_le_bytes());
+            config.set_writable(0x1C, &(!(window.size - 1) >> 32 as u32).to_le_bytes()[..4]);
+            config.set(0x94, &[0x09, 0, 24, 8, BAR, window.id]);
+            config.set(0x94 + 12, &(window.size as u32).to_le_bytes());
+            config.set(0x94 + 20, &((window.size >> 32) as u32).to_le_bytes());
+        }
 
         Self {
             config,
@@ -138,7 +176,8 @@ impl VirtioPci {
     }
 
     /// Resets the virtio state; MSI-X setup belongs to PCI and survives.
-    fn reset(&mut self) {
+    fn reset(&mut self, mem: &GuestMemory) {
+        self.device.reset(mem);
         self.device_features_sel = 0;
         self.driver_features_sel = 0;
         self.driver_features = 0;
@@ -203,9 +242,9 @@ impl VirtioPci {
         let reg = offset % PAGE;
         match offset - reg {
             COMMON_CFG => {
-                self.common_write(reg, val as u32);
+                self.common_write(reg, val as u32, mem);
                 if size == 8 {
-                    self.common_write(reg + 4, (val >> 32) as u32);
+                    self.common_write(reg + 4, (val >> 32) as u32, mem);
                 }
             }
             DEVICE_CFG => {
@@ -274,7 +313,7 @@ impl VirtioPci {
         }
     }
 
-    fn common_write(&mut self, reg: u32, val: u32) {
+    fn common_write(&mut self, reg: u32, val: u32, mem: &GuestMemory) {
         // A vector beyond the table reads back as NO_VECTOR, telling the driver it was refused.
         let vector = if (val as usize) < self.msix_table.len() { val as u16 } else { NO_VECTOR };
         match reg {
@@ -288,7 +327,7 @@ impl VirtioPci {
                 }
             }
             0x10 => return self.config_vector = vector,
-            0x14 => return self.write_status(val as u8),
+            0x14 => return self.write_status(val as u8, mem),
             0x16 => return self.queue_sel = val as u16,
             _ => {}
         }
@@ -310,9 +349,9 @@ impl VirtioPci {
         }
     }
 
-    fn write_status(&mut self, val: u8) {
+    fn write_status(&mut self, val: u8, mem: &GuestMemory) {
         if val == 0 {
-            self.reset();
+            self.reset(mem);
             return;
         }
         self.status = val;
@@ -324,8 +363,20 @@ impl VirtioPci {
         }
     }
 
-    /// Delivers any new input to the driver.
+    /// Whether a write to this BAR offset announces new buffers.
+    pub fn is_notification(offset: u32) -> bool {
+        offset / PAGE == NOTIFY_CFG / PAGE
+    }
+
+    /// Handles waiting buffers and delivers any new input to the driver.
     pub fn poll(&mut self, mem: &GuestMemory) {
+        for (index, head, written) in self.device.take_finished() {
+            if let Some(queue) = self.queues.get(index).filter(|q| q.ring.ready) {
+                queue.ring.push_used(mem, head, written);
+                let vector = queue.vector;
+                self.raise(ISR_QUEUE, vector);
+            }
+        }
         if (self.status & STATUS_DRIVER_OK) != 0 {
             for index in 0..self.queues.len() {
                 self.process_queue(index, mem);
@@ -348,9 +399,10 @@ impl VirtioPci {
             }
             match queue.ring.pop(mem) {
                 Ok(Some((head, chain))) => {
-                    let written = self.device.process(index, mem, &chain);
-                    queue.ring.push_used(mem, head, written);
-                    completed = true;
+                    if let Some(written) = self.device.process(index, mem, head, &chain) {
+                        queue.ring.push_used(mem, head, written);
+                        completed = true;
+                    }
                 }
                 Ok(None) => break Ok(()),
                 Err(reason) => break Err(reason),

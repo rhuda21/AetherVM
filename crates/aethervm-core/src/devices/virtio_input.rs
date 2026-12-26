@@ -20,6 +20,9 @@ const ABS_MT_POSITION_X: u16 = 0x35;
 const ABS_MT_POSITION_Y: u16 = 0x36;
 const ABS_MT_TRACKING_ID: u16 = 0x39;
 const INPUT_PROP_DIRECT: u16 = 1;
+/// Highest finger number. Only finger 0 is used, but Android ignores an axis whose range is 0 to
+/// 0, and then forgets each coordinate that stays the same from one update to the next.
+const LAST_SLOT: u32 = 9;
 /// Highest code of an ordinary keyboard key.
 const KEY_LAST: u16 = 248;
 
@@ -110,7 +113,7 @@ impl VirtioInput {
 
     pub fn touchscreen(width: u32, height: u32, waker: Waker) -> (Self, Touchscreen) {
         let axes = vec![
-            (ABS_MT_SLOT, 0),
+            (ABS_MT_SLOT, LAST_SLOT),
             (ABS_MT_TRACKING_ID, 0xFFFF),
             (ABS_MT_POSITION_X, width - 1),
             (ABS_MT_POSITION_Y, height - 1),
@@ -196,17 +199,23 @@ impl VirtioDevice for VirtioInput {
         queue != EVENT_QUEUE || !self.pending.lock().unwrap().is_empty()
     }
 
-    fn process(&mut self, queue: usize, mem: &GuestMemory, chain: &[Descriptor]) -> u32 {
+    fn process(
+        &mut self,
+        queue: usize,
+        mem: &GuestMemory,
+        _head: u16,
+        chain: &[Descriptor],
+    ) -> Option<u32> {
         if queue != EVENT_QUEUE {
-            return 0;
+            return Some(0);
         }
         let buffer =
             chain.iter().find(|d| d.device_writable() && d.len as usize >= EVENT_SIZE);
         let (Some(desc), Some(event)) = (buffer, self.pending.lock().unwrap().pop_front()) else {
-            return 0;
+            return Some(0);
         };
         mem.write_bytes(desc.addr as usize, &event);
-        EVENT_SIZE as u32
+        Some(EVENT_SIZE as u32)
     }
 }
 
@@ -228,6 +237,8 @@ mod tests {
         assert_eq!(query(SELECT_PROPERTIES, 0), [0b10]);
         let y_axis = query(SELECT_AXIS_INFO, ABS_MT_POSITION_Y as u8);
         assert_eq!((y_axis.len(), &y_axis[4..8]), (20, &1279u32.to_le_bytes()[..]));
+        let slots = query(SELECT_AXIS_INFO, ABS_MT_SLOT as u8);
+        assert_ne!(slots[0..4], slots[4..8]);
         assert_eq!(query(SELECT_AXIS_INFO, 0), []);
         assert_eq!(query(SELECT_EVENT_BITS, EV_KEY as u8)[0x14A / 8], 1 << (0x14A % 8));
     }

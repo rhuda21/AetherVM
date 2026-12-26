@@ -31,7 +31,8 @@ fn aml_package(body: &[u8]) -> Vec<u8> {
 /// Scope (\_SB) { Device (PCI0) {
 ///     Name (_HID, EisaId ("PNP0A03"))
 ///     Name (_CRS, ResourceTemplate () {
-///         WordBusNumber (0..0), IO (0xCF8, 8 ports), DWordMemory (PCI MMIO window)
+///         WordBusNumber (0..0), IO (0xCF8, 8 ports), DWordMemory (PCI MMIO window),
+///         QWordMemory (shared memory window)
 ///     })
 /// } }
 /// ```
@@ -45,6 +46,11 @@ fn pci_root_aml() -> Vec<u8> {
     let last = pci::MMIO_BASE + (pci::MMIO_SIZE - 1);
     for dword in [0, pci::MMIO_BASE, last, 0, pci::MMIO_SIZE] {
         crs.extend(dword.to_le_bytes());
+    }
+    crs.extend([0x8A, 0x2B, 0x00, 0, 0x0C, 0x07]); // QWord: prefetchable read/write memory
+    let last = pci::SHARED_MEMORY_BASE + (pci::SHARED_MEMORY_SIZE - 1);
+    for qword in [0, pci::SHARED_MEMORY_BASE, last, 0, pci::SHARED_MEMORY_SIZE] {
+        crs.extend(qword.to_le_bytes());
     }
     crs.extend([0x79, 0x00]); // End tag
 

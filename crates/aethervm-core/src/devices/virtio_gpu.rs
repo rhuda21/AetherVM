@@ -3,32 +3,33 @@ use super::virtqueue::Descriptor;
 use crate::memory::GuestMemory;
 use std::collections::HashMap;
 
-const CONTROL_QUEUE: usize = 0;
+pub(super) const CONTROL_QUEUE: usize = 0;
 const HEADER_SIZE: usize = 24;
 const FLAG_FENCE: u32 = 1;
 const MAX_SCANOUTS: usize = 16;
-const BYTES_PER_PIXEL: usize = 4;
+pub(super) const BYTES_PER_PIXEL: usize = 4;
 /// Limit on pixel data held for the guest, across all resources.
 const MAX_RESOURCE_BYTES: usize = 512 << 20;
 /// Largest request read from the guest; bounds the size of a backing page list.
 const MAX_REQUEST_BYTES: usize = 4 << 20;
 
-const CMD_GET_DISPLAY_INFO: u32 = 0x0100;
-const CMD_RESOURCE_CREATE_2D: u32 = 0x0101;
-const CMD_RESOURCE_UNREF: u32 = 0x0102;
-const CMD_SET_SCANOUT: u32 = 0x0103;
-const CMD_RESOURCE_FLUSH: u32 = 0x0104;
-const CMD_TRANSFER_TO_HOST_2D: u32 = 0x0105;
-const CMD_ATTACH_BACKING: u32 = 0x0106;
-const CMD_DETACH_BACKING: u32 = 0x0107;
+pub(super) const CMD_GET_DISPLAY_INFO: u32 = 0x0100;
+pub(super) const CMD_RESOURCE_CREATE_2D: u32 = 0x0101;
+pub(super) const CMD_RESOURCE_UNREF: u32 = 0x0102;
+pub(super) const CMD_SET_SCANOUT: u32 = 0x0103;
+pub(super) const CMD_RESOURCE_FLUSH: u32 = 0x0104;
+pub(super) const CMD_TRANSFER_TO_HOST_2D: u32 = 0x0105;
+pub(super) const CMD_ATTACH_BACKING: u32 = 0x0106;
+pub(super) const CMD_DETACH_BACKING: u32 = 0x0107;
 
-const RESP_OK_NODATA: u32 = 0x1100;
-const RESP_OK_DISPLAY_INFO: u32 = 0x1101;
-const ERR_UNSPEC: u32 = 0x1200;
+pub(super) const RESP_OK_NODATA: u32 = 0x1100;
+pub(super) const RESP_OK_DISPLAY_INFO: u32 = 0x1101;
+pub(super) const ERR_UNSPEC: u32 = 0x1200;
 const ERR_OUT_OF_MEMORY: u32 = 0x1201;
-const ERR_INVALID_SCANOUT: u32 = 0x1202;
-const ERR_INVALID_RESOURCE: u32 = 0x1203;
-const ERR_INVALID_PARAMETER: u32 = 0x1205;
+pub(super) const ERR_INVALID_SCANOUT: u32 = 0x1202;
+pub(super) const ERR_INVALID_RESOURCE: u32 = 0x1203;
+pub(super) const ERR_INVALID_CONTEXT: u32 = 0x1204;
+pub(super) const ERR_INVALID_PARAMETER: u32 = 0x1205;
 
 /// Where the guest's screen is shown.
 pub trait Display: Send {
@@ -101,7 +102,8 @@ fn read_backing(
     Some(())
 }
 
-/// virtio-gpu device with one 2D screen. The guest renders; this copies its frames out.
+/// virtio-gpu device with one 2D screen. The guest renders with its CPUs; this copies its frames
+/// out.
 pub struct VirtioGpu {
     display: Box<dyn Display>,
     resources: HashMap<u32, Resource>,
@@ -129,7 +131,7 @@ impl VirtioGpu {
     /// Runs a control command. Returns the response type and any data following its header.
     fn execute(&mut self, mem: &GuestMemory, request: &Request) -> Result<(u32, Vec<u8>), u32> {
         match request.u32(0)? {
-            CMD_GET_DISPLAY_INFO => return Ok((RESP_OK_DISPLAY_INFO, self.display_info())),
+            CMD_GET_DISPLAY_INFO => return Ok((RESP_OK_DISPLAY_INFO, display_info(self.display.size()))),
             CMD_RESOURCE_CREATE_2D => self.create_resource(request)?,
             CMD_RESOURCE_UNREF => self.remove_resource(request.u32(24)?)?,
             CMD_SET_SCANOUT => self.set_scanout(request)?,
@@ -149,15 +151,6 @@ impl VirtioGpu {
             _ => return Err(ERR_UNSPEC),
         }
         Ok((RESP_OK_NODATA, Vec::new()))
-    }
-
-    fn display_info(&self) -> Vec<u8> {
-        let (width, height) = self.display.size();
-        let mut info = vec![0u8; MAX_SCANOUTS * 24];
-        for (i, value) in [0, 0, width, height, 1].into_iter().enumerate() {
-            info[i * 4..i * 4 + 4].copy_from_slice(&value.to_le_bytes());
-        }
-        info
     }
 
     fn resource(&mut self, id: u32) -> Result<&mut Resource, u32> {
@@ -259,6 +252,26 @@ impl VirtioGpu {
     }
 }
 
+/// The byte positions of blue, green and red within a pixel of a virtio-gpu format.
+pub(super) fn color_order(format: u32) -> Option<[usize; 3]> {
+    Some(match format {
+        1 | 2 => [0, 1, 2],    // B8G8R8A8, B8G8R8X8
+        3 | 4 => [3, 2, 1],    // A8R8G8B8, X8R8G8B8
+        67 | 134 => [2, 1, 0], // R8G8B8A8, R8G8B8X8
+        68 | 121 => [1, 2, 3], // X8B8G8R8, A8B8G8R8
+        _ => return None,
+    })
+}
+
+/// Describes one enabled screen.
+pub(super) fn display_info((width, height): (u32, u32)) -> Vec<u8> {
+    let mut info = vec![0u8; MAX_SCANOUTS * 24];
+    for (i, value) in [0, 0, width, height, 1].into_iter().enumerate() {
+        info[i * 4..i * 4 + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    info
+}
+
 impl VirtioDevice for VirtioGpu {
     fn device_type(&self) -> u16 {
         16
@@ -280,7 +293,13 @@ impl VirtioDevice for VirtioGpu {
         2 // Control and cursor
     }
 
-    fn process(&mut self, queue: usize, mem: &GuestMemory, chain: &[Descriptor]) -> u32 {
+    fn process(
+        &mut self,
+        queue: usize,
+        mem: &GuestMemory,
+        _head: u16,
+        chain: &[Descriptor],
+    ) -> Option<u32> {
         let request = Request::read(mem, chain);
         let result = if queue == CONTROL_QUEUE {
             self.execute(mem, &request)
@@ -293,22 +312,33 @@ impl VirtioDevice for VirtioGpu {
             (error, Vec::new())
         });
 
-        let mut response = vec![0u8; HEADER_SIZE];
-        response[0..4].copy_from_slice(&kind.to_le_bytes());
-        // A fenced request is complete by now; echoing the fence signals it.
-        if let Some(fence) = request.fence() {
-            response[4..HEADER_SIZE].copy_from_slice(fence);
-        }
-        response.extend(data);
-        write_chain(mem, chain, &response)
+        Some(write_response(mem, chain, &request, kind, data))
     }
 }
 
+/// Writes the answer to `request` and returns its size.
+pub(super) fn write_response(
+    mem: &GuestMemory,
+    chain: &[Descriptor],
+    request: &Request,
+    kind: u32,
+    data: Vec<u8>,
+) -> u32 {
+    let mut response = vec![0u8; HEADER_SIZE];
+    response[0..4].copy_from_slice(&kind.to_le_bytes());
+    // Echoing the fence tells the driver that the request is complete.
+    if let Some(fence) = request.fence() {
+        response[4..HEADER_SIZE].copy_from_slice(fence);
+    }
+    response.extend(data);
+    write_chain(mem, chain, &response)
+}
+
 /// The device-readable part of a command, gathered from its descriptors.
-struct Request(Vec<u8>);
+pub(super) struct Request(Vec<u8>);
 
 impl Request {
-    fn read(mem: &GuestMemory, chain: &[Descriptor]) -> Self {
+    pub(super) fn read(mem: &GuestMemory, chain: &[Descriptor]) -> Self {
         let mut bytes = Vec::new();
         for desc in chain.iter().filter(|d| !d.device_writable()) {
             let start = bytes.len();
@@ -319,13 +349,25 @@ impl Request {
         Self(bytes)
     }
 
-    fn u32(&self, offset: usize) -> Result<u32, u32> {
+    pub(super) fn u32(&self, offset: usize) -> Result<u32, u32> {
         let bytes = self.0.get(offset..offset + 4).ok_or(ERR_INVALID_PARAMETER)?;
         Ok(u32::from_le_bytes(bytes.try_into().unwrap()))
     }
 
-    fn u64(&self, offset: usize) -> Result<u64, u32> {
+    pub(super) fn u64(&self, offset: usize) -> Result<u64, u32> {
         Ok(self.u32(offset)? as u64 | (self.u32(offset + 4)? as u64) << 32)
+    }
+
+    pub(super) fn u32s<const N: usize>(&self, offset: usize) -> Result<[u32; N], u32> {
+        let mut values = [0; N];
+        for (i, value) in values.iter_mut().enumerate() {
+            *value = self.u32(offset + i * 4)?;
+        }
+        Ok(values)
+    }
+
+    pub(super) fn bytes(&self, offset: usize, len: usize) -> Result<&[u8], u32> {
+        self.0.get(offset..).and_then(|rest| rest.get(..len)).ok_or(ERR_INVALID_PARAMETER)
     }
 
     fn rect(&self, offset: usize) -> Result<Rect, u32> {
@@ -338,7 +380,7 @@ impl Request {
     }
 
     /// The header fields after the type, if they request a fence.
-    fn fence(&self) -> Option<&[u8]> {
+    pub(super) fn fence(&self) -> Option<&[u8]> {
         let fenced = self.u32(4).ok()? & FLAG_FENCE != 0;
         self.0.get(4..HEADER_SIZE).filter(|_| fenced)
     }

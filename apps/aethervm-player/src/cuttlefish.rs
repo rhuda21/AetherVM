@@ -5,6 +5,7 @@
 
 use crate::avb::{self, VbmetaDigest};
 use crate::disk_image::{self, Partition};
+use crate::gpu;
 use crate::sensors;
 use crate::window::Window;
 use aethervm_core::VirtualMachine;
@@ -31,7 +32,12 @@ pub fn is_image_dir(dir: &Path) -> bool {
     dir.join("super.img").exists() && dir.join("vendor_boot.img").exists()
 }
 
-pub fn boot(image_dir: &Path, data_dir: &Path, cpu_count: u32) -> Result<(), Box<dyn Error>> {
+pub fn boot(
+    image_dir: &Path,
+    data_dir: &Path,
+    cpu_count: u32,
+    use_gpu: bool,
+) -> Result<(), Box<dyn Error>> {
     let read = |name: &str| {
         let path = image_dir.join(name);
         fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))
@@ -43,10 +49,6 @@ pub fn boot(image_dir: &Path, data_dir: &Path, cpu_count: u32) -> Result<(), Box
     let vendor_boot = read("vendor_boot.img")?;
     let vendor =
         VendorBoot::parse(&vendor_boot).ok_or("vendor_boot.img is not a v4 vendor boot image")?;
-
-    // The generic ramdisk unpacks over the vendor one.
-    let config = bootconfig(vendor.bootconfig, &avb::vbmeta_digest(image_dir)?);
-    let initrd = with_bootconfig(&[vendor.ramdisk, ramdisk].concat(), &config);
 
     fs::create_dir_all(data_dir)?;
     let disk = data_dir.join("disk.img");
@@ -62,7 +64,7 @@ pub fn boot(image_dir: &Path, data_dir: &Path, cpu_count: u32) -> Result<(), Box
     let window = Window::open(SCREEN_SIZE.0, SCREEN_SIZE.1)?;
     let touchscreen = vm.attach_touchscreen(SCREEN_SIZE.0, SCREEN_SIZE.1);
     window.connect_input(touchscreen, vm.attach_keyboard());
-    vm.attach_display(Box::new(window));
+    let accelerated = attach_display(&mut vm, window, use_gpu);
     vm.attach_rng();
     let (sensor_output, sensor_requests) = sensors::requests();
     let mut sensor_output = Some(sensor_output);
@@ -78,7 +80,36 @@ pub fn boot(image_dir: &Path, data_dir: &Path, cpu_count: u32) -> Result<(), Box
     let sensor_data = inputs.swap_remove(SENSORS_DATA_CONSOLE);
     let sensor_control = inputs.swap_remove(SENSORS_CONTROL_CONSOLE);
     sensors::serve(sensor_requests, sensor_control, sensor_data);
+
+    // The generic ramdisk unpacks over the vendor one.
+    let config = bootconfig(vendor.bootconfig, &avb::vbmeta_digest(image_dir)?, accelerated);
+    let initrd = with_bootconfig(&[vendor.ramdisk, ramdisk].concat(), &config);
     crate::run(vm, kernel, Some(&initrd), vendor.cmdline)
+}
+
+/// Attaches the window as the screen. Returns whether the host's GPU draws its contents.
+fn attach_display(vm: &mut VirtualMachine, window: Window, use_gpu: bool) -> bool {
+    if !use_gpu {
+        vm.attach_display(Box::new(window));
+        return false;
+    }
+    let Some(renderer) = gpu::find_renderer() else {
+        println!("[AetherVM] Drawing on the CPU: no Android SDK with the emulator was found.");
+        println!("[AetherVM] Set ANDROID_HOME to the SDK's directory to use the GPU.");
+        vm.attach_display(Box::new(window));
+        return false;
+    };
+    match vm.attach_accelerated_display(Box::new(window), &renderer) {
+        Ok(()) => {
+            println!("[AetherVM] Drawing on the GPU with {}", renderer.display());
+            true
+        }
+        Err((window, e)) => {
+            println!("[AetherVM] Drawing on the CPU: cannot use {}: {e}", renderer.display());
+            vm.attach_display(window);
+            false
+        }
+    }
 }
 
 /// The disk layout the image's fstab expects. Blank partitions are formatted by Android.
@@ -112,7 +143,7 @@ fn partitions(image_dir: &Path) -> Vec<Partition> {
     parts
 }
 
-fn bootconfig(vendor: &str, vbmeta: &VbmetaDigest) -> String {
+fn bootconfig(vendor: &str, vbmeta: &VbmetaDigest, accelerated: bool) -> String {
     let mut config = format!("{}\n", vendor.trim_end_matches(['\0', '\n']));
     let vbmeta_size = vbmeta.size.to_string();
     let settings = [
@@ -148,14 +179,12 @@ fn bootconfig(vendor: &str, vbmeta: &VbmetaDigest) -> String {
         ("audio.tinyalsa.ignore_output", "true"),
         ("audio.tinyalsa.simulate_input", "true"),
         ("cuttlefish_service_bluetooth_checker", "false"),
-        // Graphics drawn by the guest CPU
-        ("cpuvulkan.version", "4206592"), // Vulkan 1.3
+        // Graphics
         ("hardware.gralloc", "minigbm"),
         ("hardware.hwcomposer", "ranchu"),
         ("hardware.hwcomposer.display_finder_mode", "drm"),
         ("hardware.hwcomposer.display_framebuffer_format", "rgba"),
         ("hardware.egl", "angle"),
-        ("hardware.vulkan", "pastel"),
         ("opengles.version", "196609"), // OpenGL ES 3.1
         ("vendor.apex.com.google.cf.vulkan", "com.google.cf.vulkan.pastel"),
         (
@@ -173,7 +202,19 @@ fn bootconfig(vendor: &str, vbmeta: &VbmetaDigest) -> String {
             "com.google.emulated.camera.provider.hal",
         ),
     ];
-    for (key, value) in settings {
+    let vulkan_settings: &[_] = if accelerated {
+        &[
+            ("cpuvulkan.version", "0"),
+            ("hardware.vulkan", "ranchu"),
+            ("hardware.gltransport", "virtio-gpu-asg"),
+        ]
+    } else {
+        &[
+            ("cpuvulkan.version", "4206592"), // Vulkan 1.3
+            ("hardware.vulkan", "pastel"),
+        ]
+    };
+    for (key, value) in settings.iter().chain(vulkan_settings) {
         config.push_str(&format!("androidboot.{key}=\"{value}\"\n"));
     }
     config

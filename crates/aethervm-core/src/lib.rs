@@ -13,7 +13,9 @@ use cpu::Vcpu;
 use devices::pci::{self, PciBus};
 use devices::virtio_blk::VirtioBlk;
 use devices::virtio_console::{ConsoleInput, VirtioConsole};
+use devices::gfxstream::Gfxstream;
 use devices::virtio_gpu::{Display, VirtioGpu};
+use devices::virtio_gpu_3d::VirtioGpu3d;
 use devices::virtio_input::{Keyboard, Touchscreen, VirtioInput};
 use devices::virtio_pci::{VirtioDevice, VirtioPci};
 use devices::virtio_rng::VirtioRng;
@@ -32,11 +34,14 @@ const PD_BASE_ADDR: usize = 0xB000;
 
 pub struct VirtualMachine {
     partition: WHV_PARTITION_HANDLE,
-    pub memory: GuestMemory,
     vcpus: Vec<Vcpu>,
+    /// Dropped before the memory, which devices may still refer to.
     pci: PciBus,
+    pub memory: GuestMemory,
     clocks: HostClocks,
     wake_queue: Arc<WakeQueue>,
+    /// Queues of the devices that have their own thread.
+    device_queues: Vec<Arc<WakeQueue>>,
 }
 
 impl VirtualMachine {
@@ -134,6 +139,7 @@ impl VirtualMachine {
                 pci: PciBus::new(machine::interrupt_sink(partition)),
                 clocks,
                 wake_queue: Arc::default(),
+                device_queues: Vec::new(),
             })
         }
     }
@@ -143,6 +149,27 @@ impl VirtualMachine {
         let serial = format!("aethervm-disk{}", self.pci.device_count());
         let disk = VirtioBlk::open(path, read_only, &serial)?;
         self.attach(disk);
+        Ok(())
+    }
+
+    /// Attaches a screen like `attach_display`, with 3D acceleration on the host's GPU. `renderer`
+    /// is the path of `libgfxstream_backend.dll`. Returns the display if that does not start.
+    pub fn attach_accelerated_display(
+        &mut self,
+        display: Box<dyn Display>,
+        renderer: &Path,
+    ) -> std::result::Result<(), (Box<dyn Display>, windows::core::Error)> {
+        let queue = Arc::new(WakeQueue::default());
+        let waker = || Waker::new(&queue, self.pci.device_count());
+        let (width, height) = display.size();
+        let renderer = match Gfxstream::start(renderer, width, height, waker()) {
+            Ok(renderer) => renderer,
+            Err(e) => return Err((display, e)),
+        };
+        let device = VirtioPci::new(Box::new(VirtioGpu3d::new(display, renderer)));
+        let doorbell = waker();
+        self.pci.attach(device, Some(doorbell));
+        self.device_queues.push(queue);
         Ok(())
     }
 
@@ -175,7 +202,7 @@ impl VirtualMachine {
     }
 
     fn attach(&mut self, device: impl VirtioDevice + 'static) {
-        self.pci.attach(VirtioPci::new(Box::new(device)));
+        self.pci.attach(VirtioPci::new(Box::new(device)), None);
     }
 
     /// Attaches a console as the next `/dev/hvc0`, `/dev/hvc1`, ... in the guest. Returns the
@@ -219,8 +246,15 @@ impl VirtualMachine {
     }
 
     pub fn boot(&mut self) -> Result<()> {
-        Machine::new(self.partition, &self.memory, &self.pci, &self.clocks, &self.wake_queue)
-            .run(&self.vcpus)
+        Machine::new(
+            self.partition,
+            &self.memory,
+            &self.pci,
+            &self.clocks,
+            &self.wake_queue,
+            &self.device_queues,
+        )
+        .run(&self.vcpus)
     }
 }
 

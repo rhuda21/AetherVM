@@ -74,7 +74,13 @@ impl VirtioDevice for VirtioConsole {
         queue != RECEIVE_QUEUE || !self.pending.lock().unwrap().is_empty()
     }
 
-    fn process(&mut self, queue: usize, mem: &GuestMemory, chain: &[Descriptor]) -> u32 {
+    fn process(
+        &mut self,
+        queue: usize,
+        mem: &GuestMemory,
+        _head: u16,
+        chain: &[Descriptor],
+    ) -> Option<u32> {
         if queue == RECEIVE_QUEUE {
             let mut pending = self.pending.lock().unwrap();
             let mut written = 0;
@@ -84,7 +90,7 @@ impl VirtioDevice for VirtioConsole {
                 mem.write_bytes(desc.addr as usize, &bytes);
                 written += count as u32;
             }
-            return written;
+            return Some(written);
         }
         for desc in chain.iter().filter(|d| !d.device_writable()) {
             let mut bytes = vec![0u8; desc.len as usize];
@@ -93,6 +99,6 @@ impl VirtioDevice for VirtioConsole {
                 eprintln!("[AetherVM] virtio-console output failed: {e}");
             }
         }
-        0
+        Some(0)
     }
 }

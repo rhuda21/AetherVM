@@ -1,5 +1,6 @@
 use super::virtio_pci::VirtioPci;
 use crate::memory::GuestMemory;
+use crate::wake::Waker;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -7,6 +8,10 @@ use std::sync::{Arc, Mutex};
 pub const MMIO_BASE: u32 = 0xD000_0000;
 
 pub const MMIO_SIZE: u32 = 0x1000_0000;
+
+/// A second window, far above guest RAM, for the one device that shares host memory.
+pub const SHARED_MEMORY_BASE: u64 = 0x4_0000_0000;
+pub const SHARED_MEMORY_SIZE: u64 = 0x2_0000_0000;
 
 const CONFIG_ADDRESS: u16 = 0xCF8;
 const CONFIG_DATA: u16 = 0xCFC;
@@ -79,6 +84,8 @@ struct Slot {
     /// must not wait for devices that are busy.
     bar: AtomicU32,
     device: Mutex<VirtioPci>,
+    /// Wakes the thread that handles the device's buffers, if it has its own.
+    doorbell: Option<Waker>,
 }
 
 const UNMAPPED: u32 = u32::MAX;
@@ -107,11 +114,13 @@ impl PciBus {
     }
 
     /// Plugs `device` into the next free slot and assigns its BAR.
-    pub fn attach(&mut self, mut device: VirtioPci) {
+    /// If there is a `doorbell`, new buffers only ring it, and `poll` handles them.
+    pub fn attach(&mut self, mut device: VirtioPci, doorbell: Option<Waker>) {
         let index = self.slots.len();
         assert!(FIRST_DEVICE_SLOT + index < SLOT_COUNT, "PCI bus is full");
         device.set_bar(MMIO_BASE + index as u32 * VirtioPci::BAR_SIZE);
-        self.slots.push(Slot { bar: AtomicU32::new(UNMAPPED), device: Mutex::new(device) });
+        let (bar, device) = (AtomicU32::new(UNMAPPED), Mutex::new(device));
+        self.slots.push(Slot { bar, device, doorbell });
     }
 
     pub fn device_count(&self) -> usize {
@@ -196,6 +205,10 @@ impl PciBus {
     /// Writes to an address no device decodes are dropped.
     pub fn mmio_write(&self, gpa: u64, size: u8, val: u64, mem: &GuestMemory) {
         if let Some((slot, offset)) = self.slot_at(gpa) {
+            match &slot.doorbell {
+                Some(doorbell) if VirtioPci::is_notification(offset) => return doorbell.wake(),
+                _ => {}
+            }
             slot.with_device(&self.sink, |device| device.bar_write(offset, size, val, mem));
         }
     }
@@ -231,14 +244,20 @@ mod tests {
         fn queue_count(&self) -> usize {
             1
         }
-        fn process(&mut self, _: usize, _: &GuestMemory, _: &[Descriptor]) -> u32 {
-            0
+        fn process(
+            &mut self,
+            _: usize,
+            _: &GuestMemory,
+            _: u16,
+            _: &[Descriptor],
+        ) -> Option<u32> {
+            Some(0)
         }
     }
 
     fn bus() -> PciBus {
         let mut bus = PciBus::new(Arc::new(|_: &Msi| {}));
-        bus.attach(VirtioPci::new(Box::new(Dummy)));
+        bus.attach(VirtioPci::new(Box::new(Dummy)), None);
         bus
     }
 

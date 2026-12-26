@@ -161,13 +161,19 @@ impl VirtioDevice for VirtioBlk {
         1
     }
 
-    fn process(&mut self, _queue: usize, mem: &GuestMemory, chain: &[Descriptor]) -> u32 {
+    fn process(
+        &mut self,
+        _queue: usize,
+        mem: &GuestMemory,
+        _head: u16,
+        chain: &[Descriptor],
+    ) -> Option<u32> {
         // A request is a 16-byte header, data buffers, and a writable status byte.
         let [header, data @ .., status] = chain else {
-            return 0;
+            return Some(0);
         };
         if header.len < 16 || status.len < 1 || !status.device_writable() {
-            return 0;
+            return Some(0);
         }
         let mut hdr = [0u8; 16];
         mem.read_bytes(header.addr as usize, &mut hdr);
@@ -190,6 +196,6 @@ impl VirtioDevice for VirtioBlk {
             }
         };
         mem.write_bytes(status.addr as usize, &[code]);
-        written.saturating_add(1)
+        Some(written.saturating_add(1))
     }
 }

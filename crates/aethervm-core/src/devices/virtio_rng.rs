@@ -30,15 +30,21 @@ impl VirtioDevice for VirtioRng {
         1
     }
 
-    fn process(&mut self, _queue: usize, mem: &GuestMemory, chain: &[Descriptor]) -> u32 {
+    fn process(
+        &mut self,
+        _queue: usize,
+        mem: &GuestMemory,
+        _head: u16,
+        chain: &[Descriptor],
+    ) -> Option<u32> {
         let Some(desc) = chain.iter().find(|d| d.device_writable()) else {
-            return 0;
+            return Some(0);
         };
         let mut bytes = vec![0u8; (desc.len as usize).min(MAX_CHUNK)];
         if unsafe { BCryptGenRandom(None, &mut bytes, BCRYPT_USE_SYSTEM_PREFERRED_RNG) }.is_err() {
-            return 0;
+            return Some(0);
         }
         mem.write_bytes(desc.addr as usize, &bytes);
-        bytes.len() as u32
+        Some(bytes.len() as u32)
     }
 }

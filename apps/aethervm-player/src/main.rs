@@ -2,6 +2,7 @@ mod android;
 mod avb;
 mod cuttlefish;
 mod disk_image;
+mod gpu;
 mod sensors;
 mod window;
 
@@ -16,10 +17,13 @@ const MB: usize = 1024 * 1024;
 
 const USAGE: &str = "Usage:
   aethervm-player [--cpus <n>] <vmlinuz> [initramfs] [disk.img ...]
-  aethervm-player [--cpus <n>] --android <system-image-dir> [data-dir]
+  aethervm-player [--cpus <n>] [--no-gpu] --android <system-image-dir> [data-dir]
 
   --cpus sets how many CPU cores the guest gets. The default is half of the host's threads,
   but no more than 4.
+
+  A Cuttlefish image draws on the host's GPU if the Android SDK's emulator is installed.
+  --no-gpu makes it draw on the CPU.
 
   --android boots a Cuttlefish x86_64 image or an Android SDK x86_64 system image.
   Its files are never modified; user data lives in data-dir. That defaults to 'data' beside
@@ -36,10 +40,14 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         ref rest => (default_cpu_count(), rest),
     };
+    let (use_gpu, args) = match *args {
+        ["--no-gpu", ref rest @ ..] => (false, rest),
+        ref rest => (true, rest),
+    };
     match *args {
-        ["--android", image_dir] => boot_android(Path::new(image_dir), None, cpu_count),
+        ["--android", image_dir] => boot_android(Path::new(image_dir), None, cpu_count, use_gpu),
         ["--android", image_dir, data_dir] => {
-            boot_android(Path::new(image_dir), Some(data_dir.into()), cpu_count)
+            boot_android(Path::new(image_dir), Some(data_dir.into()), cpu_count, use_gpu)
         }
         [kernel, ref rest @ ..] if !kernel.starts_with('-') => boot_linux(kernel, rest, cpu_count),
         _ => {
@@ -59,10 +67,11 @@ fn boot_android(
     image_dir: &Path,
     data_dir: Option<PathBuf>,
     cpu_count: u32,
+    use_gpu: bool,
 ) -> Result<(), Box<dyn Error>> {
     if cuttlefish::is_image_dir(image_dir) {
         let data_dir = data_dir.unwrap_or_else(|| image_dir.with_file_name("data"));
-        cuttlefish::boot(image_dir, &data_dir, cpu_count)
+        cuttlefish::boot(image_dir, &data_dir, cpu_count, use_gpu)
     } else {
         let data_dir = data_dir.unwrap_or_else(|| "images/android".into());
         android::boot(image_dir, &data_dir, cpu_count)

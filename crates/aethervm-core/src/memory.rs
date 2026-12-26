@@ -47,6 +47,31 @@ impl GuestMemory {
             .is_some_and(|end| end <= self.size as u64)
     }
 
+    /// The host address of `[gpa, gpa + len)`, if that lies entirely within guest RAM.
+    pub fn host_address(&self, gpa: u64, len: u64) -> Option<*mut u8> {
+        self.contains(gpa, len).then(|| unsafe { self.ptr.as_ptr().add(gpa as usize) })
+    }
+
+    /// Makes page-aligned host memory appear at `gpa`, outside guest RAM.
+    ///
+    /// # Safety
+    /// The memory must stay valid until `unmap_host_memory`.
+    pub unsafe fn map_host_memory(
+        &self,
+        gpa: u64,
+        address: *mut std::ffi::c_void,
+        size: u64,
+    ) -> windows::core::Result<()> {
+        let access = WHvMapGpaRangeFlagRead | WHvMapGpaRangeFlagWrite;
+        WHvMapGpaRange(self.partition, address, gpa, size, access)
+    }
+
+    pub fn unmap_host_memory(&self, gpa: u64, size: u64) {
+        if let Err(e) = unsafe { WHvUnmapGpaRange(self.partition, gpa, size) } {
+            eprintln!("[AetherVM] Cannot unmap host memory at {gpa:#x}: {e}");
+        }
+    }
+
     pub fn write_bytes(&self, gpa: usize, data: &[u8]) {
         assert!(
             self.contains(gpa as u64, data.len() as u64),

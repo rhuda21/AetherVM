@@ -1,3 +1,4 @@
+pub(crate) mod gfxstream;
 pub mod ioapic;
 pub mod pci;
 pub mod rtc;
@@ -5,6 +6,7 @@ pub mod serial;
 pub mod virtio_blk;
 pub mod virtio_console;
 pub mod virtio_gpu;
+pub mod virtio_gpu_3d;
 pub mod virtio_input;
 pub mod virtio_pci;
 pub mod virtio_rng;
