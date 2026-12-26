@@ -1,7 +1,8 @@
-//! Installs APK files, and bundles of them, in Android.
+//! Installs APK files, and bundles of them, in Android. Other files are copied there.
 
 use crate::adb::{self, Adb};
 use crate::apk::{self, Package};
+use crate::sharing;
 use crate::window::Notices;
 use crate::zip::{self, Entry};
 use aethervm_core::GuestNetwork;
@@ -20,9 +21,18 @@ const RETRY_INTERVAL: Duration = Duration::from_secs(1);
 /// How long to tell that an app was installed.
 const NOTICE_TIME: Duration = Duration::from_secs(6);
 
-/// Installs all `files` one after the other on a new thread. `runs_arm` tells whether Android can
-/// run apps made for ARM processors.
-pub fn start(files: Receiver<PathBuf>, network: Arc<GuestNetwork>, notices: Notices, runs_arm: bool) {
+/// Files with these extensions are installed instead of copied.
+const APPS: [&str; 4] = ["apk", "xapk", "apks", "apkm"];
+
+/// Installs or copies all `files` one after the other on a new thread. `sent` is the list of copied
+/// files. `runs_arm` tells whether Android can run apps made for ARM processors.
+pub fn start(
+    files: Receiver<PathBuf>,
+    network: Arc<GuestNetwork>,
+    notices: Notices,
+    sent: PathBuf,
+    runs_arm: bool,
+) {
     thread::spawn(move || {
         loop {
             let file = match files.recv_timeout(NOTICE_TIME) {
@@ -37,15 +47,26 @@ pub fn start(files: Receiver<PathBuf>, network: Arc<GuestNetwork>, notices: Noti
                 Err(RecvTimeoutError::Disconnected) => return,
             };
             let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
-            match install(&file, &name, &network, &notices, runs_arm) {
+            let extension = file.extension().unwrap_or_default();
+            let is_app =
+                !file.is_dir() && APPS.iter().any(|app| extension.eq_ignore_ascii_case(app));
+            let (result, done, verb) = if is_app {
+                let result = install(&file, &name, &network, &notices, runs_arm);
+                (result, format!("Installed {name}"), "install")
+            } else {
+                let result = connect(&network, &notices)
+                    .and_then(|mut adb| sharing::send(&file, &mut adb, &sent, &notices));
+                (result, format!("Copied {name} to Android's Downloads"), "copy")
+            };
+            match result {
                 Ok(()) => {
-                    println!("[AetherVM] Installed {name}");
-                    notices.set_status(&format!("Installed {name}"));
+                    println!("[AetherVM] {done}");
+                    notices.set_status(&done);
                 }
                 Err(reason) => {
-                    eprintln!("[AetherVM] Cannot install {name}: {reason}");
+                    eprintln!("[AetherVM] Cannot {verb} {name}: {reason}");
                     notices.set_status("");
-                    notices.show_error(&format!("Cannot install {name}.\n\n{reason}"));
+                    notices.show_error(&format!("Cannot {verb} {name}.\n\n{reason}"));
                 }
             }
         }
@@ -59,9 +80,6 @@ fn install(
     notices: &Notices,
     runs_arm: bool,
 ) -> Result<(), String> {
-    if path.is_dir() {
-        return Err("This is a folder, not an APK file.".into());
-    }
     let unreadable = |e: io::Error| format!("The file cannot be read: {e}");
     let mut file = File::open(path).map_err(unreadable)?;
     let size = file.metadata().map_err(unreadable)?.len();

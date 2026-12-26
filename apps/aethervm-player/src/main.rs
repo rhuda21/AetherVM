@@ -17,6 +17,7 @@ mod rotation;
 mod sensors;
 mod settings;
 mod settings_window;
+mod sharing;
 mod toolbar;
 mod translator;
 mod window;
@@ -56,7 +57,8 @@ const USAGE: &str = "Usage:
   Its files are never modified; user data lives in data-dir. That defaults to 'data' beside
   a Cuttlefish image and to images/android for an SDK image.
 
-  Drop APK files on a Cuttlefish image's window to install them.";
+  Drop APK files on a Cuttlefish image's window to install them. Other files are copied to
+  Android's Downloads folder.";
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = env::args().skip(1).collect();

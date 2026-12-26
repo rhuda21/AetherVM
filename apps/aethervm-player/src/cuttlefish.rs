@@ -95,7 +95,7 @@ pub fn boot(image_dir: &Path, data_dir: &Path, options: Options) -> Result<(), B
     let mut vm = VirtualMachine::new(settings.memory_gb as usize * 1024 * crate::MB, settings.cores)?;
     crate::attach_disk(&mut vm, &disk, false)?;
     let (width, height) = settings.screen;
-    let window = Window::open(width, height, settings_file)?;
+    let window = Window::open(width, height, settings_file.clone())?;
     let touchscreen = vm.attach_touchscreen(width, height);
     window.connect_input(touchscreen, vm.attach_keyboard());
     let [install_notices, control_notices] = [window.notices(), window.notices()];
@@ -125,8 +125,15 @@ pub fn boot(image_dir: &Path, data_dir: &Path, options: Options) -> Result<(), B
     }
     if let Some(network) = network {
         let network = Arc::new(network);
-        installer::start(files, Arc::clone(&network), install_notices, runs_arm);
-        controls::start(actions, network, control_notices);
+        let sent = data_dir.join("sent files.txt");
+        installer::start(
+            files,
+            Arc::clone(&network),
+            install_notices,
+            sent.clone(),
+            runs_arm,
+        );
+        controls::start(actions, network, control_notices, settings_file, sent);
     }
     vm.attach_sound_card()?;
     let sensor_data = inputs.swap_remove(SENSORS_DATA_CONSOLE);

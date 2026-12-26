@@ -1,17 +1,24 @@
-//! Lets the user pick apps to install.
+//! Lets the user pick apps, files and folders.
 
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::HWND;
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+};
 use windows::Win32::UI::Controls::Dialogs::*;
-use windows::core::{PWSTR, w};
+use windows::Win32::UI::Shell::{
+    FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog,
+    IShellItem, SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
+};
+use windows::core::{HSTRING, PWSTR, w};
 
 /// Room for the names of many files.
 const BUFFER_SIZE: usize = 32 << 10;
 
 /// Waits until the user has picked files, or none.
-pub fn pick_apps(owner: HWND) -> Vec<PathBuf> {
+pub fn pick_files(owner: HWND) -> Vec<PathBuf> {
     let mut buffer = vec![0u16; BUFFER_SIZE];
     let mut dialog = OPENFILENAMEW {
         lStructSize: size_of::<OPENFILENAMEW>() as u32,
@@ -19,7 +26,7 @@ pub fn pick_apps(owner: HWND) -> Vec<PathBuf> {
         lpstrFilter: w!("Android apps\0*.apk;*.xapk;*.apks;*.apkm\0All files\0*.*\0"),
         lpstrFile: PWSTR(buffer.as_mut_ptr()),
         nMaxFile: BUFFER_SIZE as u32,
-        lpstrTitle: w!("Install apps"),
+        lpstrTitle: w!("Install apps or send files"),
         Flags: OFN_ALLOWMULTISELECT
             | OFN_EXPLORER
             | OFN_FILEMUSTEXIST
@@ -28,6 +35,27 @@ pub fn pick_apps(owner: HWND) -> Vec<PathBuf> {
         ..Default::default()
     };
     if unsafe { GetOpenFileNameW(&mut dialog) }.as_bool() { split(&buffer) } else { Vec::new() }
+}
+
+/// Waits until the user has picked a folder, or none. `current` is where to start.
+pub fn pick_folder(owner: HWND, current: &Path) -> Option<PathBuf> {
+    unsafe {
+        // The dialog needs this. Doing it again does no harm.
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        dialog.SetOptions(FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR).ok()?;
+        let start: windows::core::Result<IShellItem> =
+            SHCreateItemFromParsingName(&HSTRING::from(current), None);
+        if let Ok(start) = start {
+            let _ = dialog.SetFolder(&start);
+        }
+        dialog.Show(owner).ok()?;
+        let name = dialog.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let folder = OsString::from_wide(name.as_wide());
+        CoTaskMemFree(Some(name.0.cast()));
+        Some(folder.into())
+    }
 }
 
 /// Takes the list apart. It is either one path, or a folder followed by names in it.

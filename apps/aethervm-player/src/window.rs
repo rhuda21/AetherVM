@@ -169,6 +169,7 @@ impl Turner {
 }
 
 /// Tells the user what is going on.
+#[derive(Clone)]
 pub struct Notices {
     hwnd: isize,
 }
@@ -435,8 +436,9 @@ fn use_tool(hwnd: HWND, shared: &Shared, tool: Tool, press: Press) {
         (Tool::FullScreen, Press::Up) => toggle_full_screen(hwnd, shared),
         (Tool::Turn, Press::Up) => ask(Action::Turn { sideways: !is_sideways(ROTATION.get()) }),
         (Tool::Screenshot, Press::Up) => ask(Action::Screenshot),
+        (Tool::Fetch, Press::Up) => ask(Action::Fetch),
         (Tool::Install, Press::Up) => {
-            let files = file_dialog::pick_apps(hwnd);
+            let files = file_dialog::pick_files(hwnd);
             if let Some(sender) = shared.files.get() {
                 files.into_iter().for_each(|file| drop(sender.send(file)));
             }

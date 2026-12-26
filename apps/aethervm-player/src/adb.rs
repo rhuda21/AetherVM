@@ -102,15 +102,23 @@ impl<S: Read + Write> Adb<S> {
         Ok(output)
     }
 
+    /// Runs a command in the guest and passes on what it prints.
+    pub fn run_to(&mut self, command: &str, output: &mut impl Write) -> io::Result<()> {
+        self.command_id += 1;
+        self.send(OPEN, self.command_id, 0, format!("exec:{command}\0").as_bytes())?;
+        while self.wait_until_ready(output)?.is_some() {}
+        Ok(())
+    }
+
     /// Collects output until Android can take more input. Returns its number for the stream, or
     /// `None` if the command has ended.
-    fn wait_until_ready(&mut self, output: &mut Vec<u8>) -> io::Result<Option<u32>> {
+    fn wait_until_ready(&mut self, output: &mut impl Write) -> io::Result<Option<u32>> {
         loop {
             let message = self.receive()?;
             match message.command {
                 READY => return Ok(Some(message.from)),
                 DATA => {
-                    output.extend(message.data);
+                    output.write_all(&message.data)?;
                     self.send(READY, self.command_id, message.from, &[])?;
                 }
                 CLOSE => {

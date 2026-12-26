@@ -1,10 +1,11 @@
 //! The window in which the user changes the settings.
 
+use crate::file_dialog;
 use crate::fluent::{self, Align, Canvas, Font, RADIUS, Rect, Theme};
 use crate::settings::{self, Settings};
 use aethervm_core::VirtualMachine;
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -53,11 +54,15 @@ type Choices<T> = Vec<(T, String)>;
 enum Tab {
     Performance,
     Display,
+    Integration,
 }
 
 /// The tabs with their icon and title.
-const TABS: [(Tab, char, &str); 2] =
-    [(Tab::Performance, '\u{EC4A}', "Performance"), (Tab::Display, '\u{E7F4}', "Display")];
+const TABS: [(Tab, char, &str); 3] = [
+    (Tab::Performance, '\u{EC4A}', "Performance"),
+    (Tab::Display, '\u{E7F4}', "Display"),
+    (Tab::Integration, '\u{E71B}', "Integration"),
+];
 
 /// What the user can operate, in the order of the Tab key.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -68,30 +73,38 @@ enum Control {
     Graphics,
     Screen,
     Density,
+    Files,
+    Screenshots,
     Later,
     Restart,
 }
 
-const CONTROLS: [Control; 9] = [
+const CONTROLS: [Control; 12] = [
     Control::Tab(Tab::Performance),
     Control::Tab(Tab::Display),
+    Control::Tab(Tab::Integration),
     Control::Cores,
     Control::Memory,
     Control::Graphics,
     Control::Screen,
     Control::Density,
+    Control::Files,
+    Control::Screenshots,
     Control::Later,
     Control::Restart,
 ];
 
 /// The cards with their tab, position, icon, title and explanation.
 /// The icons exist in the icon fonts of both Windows 10 and 11.
-const CARDS: [(Tab, Control, f32, char, &str, &str); 5] = [
+const CARDS: [(Tab, Control, f32, char, &str, &str); 7] = [
     (Tab::Performance, Control::Cores, 64.0, '\u{E950}', "Processor cores", "More cores help with heavy games"),
     (Tab::Performance, Control::Memory, 132.0, '\u{E964}', "Memory", "Taken from Windows while Android runs"),
     (Tab::Performance, Control::Graphics, 200.0, '\u{F211}', "Graphics card", "Turn off only if the picture is wrong"),
     (Tab::Display, Control::Screen, 64.0, '\u{E8EA}', "Screen", "Larger is sharper but slower"),
     (Tab::Display, Control::Density, 132.0, '\u{E8E9}', "Text and icon size", "How large everything looks"),
+    // These show the folder instead of an explanation.
+    (Tab::Integration, Control::Files, 64.0, '\u{E8B7}', "Files from Android", ""),
+    (Tab::Integration, Control::Screenshots, 132.0, '\u{E722}', "Screenshots", ""),
 ];
 
 /// Something under the mouse.
@@ -108,6 +121,7 @@ enum Outcome {
     Nothing,
     Close,
     Save { restart: bool },
+    PickFolder(Control),
 }
 
 /// The window's contents, independent of Windows.
@@ -168,11 +182,37 @@ impl Page {
         self.now != self.saved
     }
 
+    fn needs_restart(&self) -> bool {
+        self.now.needs_restart(&self.saved)
+    }
+
+    /// The folder a control is about.
+    fn folder(&self, control: Control) -> Option<PathBuf> {
+        match control {
+            Control::Files => Some(self.now.files_folder()),
+            Control::Screenshots => Some(self.now.screenshots_folder()),
+            _ => None,
+        }
+    }
+
+    fn set_folder(&mut self, control: Control, folder: &Path) {
+        // The usual folder stays the usual one, even if Windows moves it.
+        if self.folder(control).as_deref() == Some(folder) {
+            return;
+        }
+        match control {
+            Control::Files => self.now.files_folder = Some(folder.into()),
+            Control::Screenshots => self.now.screenshots_folder = Some(folder.into()),
+            _ => {}
+        }
+    }
+
     /// Whether the user can operate a control now.
     fn is_enabled(&self, control: Control) -> bool {
         match control {
             Control::Tab(_) => true,
-            Control::Later | Control::Restart => self.is_changed(),
+            Control::Later => self.is_changed(),
+            Control::Restart => self.needs_restart(),
             _ => CARDS.iter().any(|card| card.0 == self.tab && card.1 == control),
         }
     }
@@ -215,6 +255,7 @@ impl Page {
             Control::Cores => on_card(SLIDER_WIDTH, BOX.1),
             Control::Graphics => on_card(SWITCH.0, SWITCH.1),
             Control::Memory | Control::Screen | Control::Density => on_card(BOX.0, BOX.1),
+            Control::Files | Control::Screenshots => on_card(96.0, BOX.1),
             Control::Later => Rect::new(WIDTH - MARGIN - 296.0, FOOTER, 144.0, 32.0),
             Control::Restart => Rect::new(WIDTH - MARGIN - 144.0, FOOTER, 144.0, 32.0),
         }
@@ -314,6 +355,7 @@ impl Page {
             Control::Memory | Control::Screen | Control::Density => {
                 self.open = self.list(control).map(|(_, selected)| (control, selected));
             }
+            Control::Files | Control::Screenshots => return Outcome::PickFolder(control),
             Control::Later => return Outcome::Save { restart: false },
             Control::Restart => return Outcome::Save { restart: true },
         }
@@ -407,18 +449,30 @@ impl Page {
             let text = Rect::new(card.x + 56.0, y + 12.0, 260.0, 20.0);
             canvas.text(title, text, Font::Body, left, theme.text);
             let text = Rect { y: y + 34.0, height: 16.0, ..text };
+            let folder = self.folder(control).map(|folder| folder.display().to_string());
+            let width = Self::area(control).x - text.x - 12.0;
+            let text = if folder.is_some() { Rect { width, ..text } } else { text };
+            let explanation = folder.as_deref().unwrap_or(explanation);
             canvas.text(explanation, text, Font::Caption, left, theme.text_secondary);
             match control {
                 Control::Cores => self.draw_slider(canvas, theme),
                 Control::Graphics => self.draw_switch(canvas, theme),
+                Control::Files | Control::Screenshots => {
+                    self.draw_button(control, "Change", false, canvas, theme)
+                }
                 _ => self.draw_box(control, canvas, theme),
             }
         }
-        let note = if self.is_changed() { "Android has to restart" } else { "Everything is saved" };
+        let (note, save) = match (self.is_changed(), self.needs_restart()) {
+            (false, _) => ("Everything is saved", "Save"),
+            (true, false) => ("Android keeps running", "Save"),
+            (true, true) => ("Android has to restart", "Save for later"),
+        };
         let area = Rect::new(LEFT, FOOTER, 220.0, 32.0);
         canvas.text(note, area, Font::Caption, left, theme.text_secondary);
-        self.draw_button(Control::Later, "Save for later", canvas, theme);
-        self.draw_button(Control::Restart, "Save and restart", canvas, theme);
+        let restart = self.needs_restart() || !self.is_changed();
+        self.draw_button(Control::Later, save, !restart, canvas, theme);
+        self.draw_button(Control::Restart, "Save and restart", restart, canvas, theme);
         if self.show_focus && self.open.is_none() {
             let gap = if matches!(self.focus, Control::Tab(_)) { 2.0 } else { 4.0 };
             canvas.outline(Self::area(self.focus).grow(gap), RADIUS + gap, 2.0, theme.text);
@@ -504,10 +558,18 @@ impl Page {
         canvas.text(text, label, Font::Body, Align::Right, theme.text);
     }
 
-    fn draw_button(&self, control: Control, text: &str, canvas: &Canvas, theme: &Theme) {
+    /// The `main` button of the window has the accent colour.
+    fn draw_button(
+        &self,
+        control: Control,
+        text: &str,
+        main: bool,
+        canvas: &Canvas,
+        theme: &Theme,
+    ) {
         let area = Self::area(control);
         let mut colours = self.fill_for(control, theme);
-        let (enabled, main) = (self.is_enabled(control), control == Control::Restart);
+        let enabled = self.is_enabled(control);
         if main {
             let opacity = match () {
                 _ if self.pressed == Some(Target::Control(control)) => 0xCC,
@@ -689,6 +751,17 @@ fn carry_out(window: HWND, outcome: Outcome) {
     let restart = match outcome {
         Outcome::Nothing => return,
         Outcome::Close => None,
+        Outcome::PickFolder(control) => {
+            let folder = STATE.with_borrow(|state| state.as_ref()?.page.folder(control));
+            // The page still gets messages while the dialog is open.
+            if let Some(folder) = file_dialog::pick_folder(window, &folder.unwrap_or_default()) {
+                with_page(|page| {
+                    page.set_folder(control, &folder);
+                    Outcome::Nothing
+                });
+            }
+            return;
+        }
         Outcome::Save { restart } => {
             let result = STATE.with_borrow(|state| {
                 let state = state.as_ref()?;
@@ -816,6 +889,7 @@ mod tests {
             screen: (1280, 720),
             density: Some(320),
             use_gpu: false,
+            ..Settings::default()
         };
         assert_eq!(page.now, expected);
         let outcome = click(&mut page, Page::area(Control::Restart));
@@ -828,6 +902,20 @@ mod tests {
         click(&mut page, Page::area(Control::Memory));
         click(&mut page, Page::area(Control::Tab(Tab::Display)));
         assert_eq!((page.open, page.tab), (None, Tab::Performance));
+    }
+
+    #[test]
+    fn folders_need_no_restart() {
+        let mut page = page();
+        click(&mut page, Page::area(Control::Tab(Tab::Integration)));
+        let outcome = click(&mut page, Page::area(Control::Files));
+        assert_eq!(outcome, Outcome::PickFolder(Control::Files));
+        page.set_folder(Control::Files, &Settings::default().files_folder());
+        assert!(!page.is_changed());
+        page.set_folder(Control::Files, Path::new("D:\\files"));
+        assert!(!page.is_enabled(Control::Restart));
+        let outcome = click(&mut page, Page::area(Control::Later));
+        assert_eq!(outcome, Outcome::Save { restart: false });
     }
 
     #[test]

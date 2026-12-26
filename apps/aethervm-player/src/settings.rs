@@ -3,7 +3,10 @@
 use aethervm_core::VirtualMachine;
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::UI::Shell::*;
+use windows::core::GUID;
 
 pub const FILE_NAME: &str = "settings.txt";
 
@@ -20,6 +23,10 @@ pub struct Settings {
     /// Pixels per inch, which decides how large everything looks. `None` follows the screen.
     pub density: Option<u32>,
     pub use_gpu: bool,
+    /// Where files from Android go, if not to the usual folder.
+    pub files_folder: Option<PathBuf>,
+    /// The same for screenshots
+    pub screenshots_folder: Option<PathBuf>,
 }
 
 impl Default for Settings {
@@ -31,6 +38,8 @@ impl Default for Settings {
             screen: (720, 1280),
             density: None,
             use_gpu: true,
+            files_folder: None,
+            screenshots_folder: None,
         }
     }
 }
@@ -57,6 +66,21 @@ impl Settings {
         self.density.unwrap_or(fitting)
     }
 
+    pub fn files_folder(&self) -> PathBuf {
+        self.files_folder.clone().unwrap_or_else(|| own_folder(&FOLDERID_Downloads))
+    }
+
+    pub fn screenshots_folder(&self) -> PathBuf {
+        self.screenshots_folder.clone().unwrap_or_else(|| own_folder(&FOLDERID_Pictures))
+    }
+
+    /// Whether Android has to start again for a change from `other` to these settings.
+    pub fn needs_restart(&self, other: &Self) -> bool {
+        let without_folders =
+            |settings: &Self| Self { files_folder: None, screenshots_folder: None, ..settings.clone() };
+        without_folders(self) != without_folders(other)
+    }
+
     fn parse(text: &str) -> Self {
         let mut settings = Self::default();
         for (key, value) in text.lines().filter_map(|line| line.split_once('=')) {
@@ -81,6 +105,14 @@ impl Settings {
                     settings.screen = valid.unwrap_or(settings.screen);
                 }
                 "density" => settings.density = number.filter(|n| DENSITY_LIMITS.contains(n)),
+                "files_folder" | "screenshots_folder" => {
+                    let folder = Some(PathBuf::from(value)).filter(|path| path.is_absolute());
+                    if key.trim() == "files_folder" {
+                        settings.files_folder = folder;
+                    } else {
+                        settings.screenshots_folder = folder;
+                    }
+                }
                 "graphics" => settings.use_gpu = value != "cpu",
                 _ => {}
             }
@@ -92,16 +124,36 @@ impl Settings {
         let (width, height) = self.screen;
         let density = self.density.map_or("auto".into(), |density| density.to_string());
         let graphics = if self.use_gpu { "gpu" } else { "cpu" };
-        format!(
+        let mut text = format!(
             "cores = {}\nmemory_gb = {}\nscreen = {width}x{height}\ndensity = {density}\n\
              graphics = {graphics}\n",
             self.cores, self.memory_gb
-        )
+        );
+        let folders =
+            [("files_folder", &self.files_folder), ("screenshots_folder", &self.screenshots_folder)];
+        for (key, folder) in folders {
+            if let Some(folder) = folder {
+                text.push_str(&format!("{key} = {}\n", folder.display()));
+            }
+        }
+        text
     }
 }
 
 pub fn host_threads() -> u32 {
     std::thread::available_parallelism().map_or(1, |n| n.get() as u32)
+}
+
+/// AetherVM's folder in one of the user's own folders.
+fn own_folder(parent: &GUID) -> PathBuf {
+    let parent = unsafe {
+        SHGetKnownFolderPath(parent, KF_FLAG_DEFAULT, None).ok().and_then(|path| {
+            let folder = path.to_string().ok();
+            CoTaskMemFree(Some(path.0.cast()));
+            folder
+        })
+    };
+    PathBuf::from(parent.unwrap_or_else(|| "C:\\".into())).join("AetherVM")
 }
 
 #[cfg(test)]
@@ -116,6 +168,8 @@ mod tests {
             screen: (1920, 1080),
             density: Some(240),
             use_gpu: false,
+            files_folder: Some("D:\\a = b".into()),
+            screenshots_folder: Some("D:\\c".into()),
         };
         assert_eq!(Settings::parse(&settings.to_text()), settings);
         let settings = Settings::default();
