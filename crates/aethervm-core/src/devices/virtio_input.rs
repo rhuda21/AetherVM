@@ -25,6 +25,8 @@ const INPUT_PROP_DIRECT: u16 = 1;
 const LAST_SLOT: u32 = 9;
 /// Highest code of an ordinary keyboard key.
 const KEY_LAST: u16 = 248;
+/// Shows the recent apps on Android.
+const KEY_APPSELECT: u16 = 0x244;
 
 // Configuration space: `select` and `subsel` choose what the 128-byte payload shows.
 const CONFIG_PAYLOAD: usize = 8;
@@ -106,8 +108,9 @@ pub struct VirtioInput {
 
 impl VirtioInput {
     pub fn keyboard(waker: Waker) -> (Self, Keyboard) {
+        let keys = (1..=KEY_LAST).chain([KEY_APPSELECT]);
         let (device, sender) =
-            Self::new("AetherVM Keyboard", (1..=KEY_LAST).collect(), Vec::new(), waker);
+            Self::new("AetherVM Keyboard", keys.collect(), Vec::new(), waker);
         (device, Keyboard(sender))
     }
 

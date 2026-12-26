@@ -4,26 +4,30 @@
 //! merged ramdisk, the partitioned disk and the `androidboot.*` settings below.
 
 use crate::avb::{self, VbmetaDigest};
+use crate::controls;
 use crate::disk_image::{self, Partition};
 use crate::gpu;
 use crate::installer;
 use crate::rotation::RotationLog;
 use crate::sensors;
+use crate::settings::{self, Settings};
 use crate::translator;
 use crate::window::Window;
 use aethervm_core::VirtualMachine;
 use aethervm_core::boot::with_bootconfig;
+use aethervm_core::devices::virtio_gpu::Display;
 use std::error::Error;
 use std::fs::{self, File};
 use std::io::{self, Write};
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
+use std::thread;
+use std::time::Duration;
 
 const MB: u64 = crate::MB as u64;
-const RAM_SIZE: usize = 3072 * crate::MB;
 /// Which of the image's disk layouts to use.
 const FSTAB_SUFFIX: &str = "cf.ext4.cts";
-const SCREEN_SIZE: (u32, u32) = (720, 1280);
 const VBMETA_SIZE: u64 = 64 * 1024;
 const METADATA_SIZE: u64 = 64 * MB;
 const USERDATA_SIZE: u64 = 8 * 1024 * MB;
@@ -39,16 +43,19 @@ const SENSORS_DATA_CONSOLE: usize = 19;
 /// but the image's security policy forbids that, so Android treats it as Ethernet.
 const NETWORK_CARDS: [bool; 3] = [false, false, true];
 
+/// What the command line can choose.
+#[derive(Clone, Copy, Default)]
+pub struct Options {
+    pub cores: Option<u32>,
+    pub no_gpu: bool,
+}
+
 pub fn is_image_dir(dir: &Path) -> bool {
     dir.join("super.img").exists() && dir.join("vendor_boot.img").exists()
 }
 
-pub fn boot(
-    image_dir: &Path,
-    data_dir: &Path,
-    cpu_count: u32,
-    use_gpu: bool,
-) -> Result<(), Box<dyn Error>> {
+/// Boots with the settings stored in `data_dir`. The options from the command line win over them.
+pub fn boot(image_dir: &Path, data_dir: &Path, options: Options) -> Result<(), Box<dyn Error>> {
     let read = |name: &str| {
         let path = image_dir.join(name);
         fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))
@@ -62,6 +69,11 @@ pub fn boot(
         VendorBoot::parse(&vendor_boot).ok_or("vendor_boot.img is not a v4 vendor boot image")?;
 
     fs::create_dir_all(data_dir)?;
+    let _lock = lock(data_dir)?;
+    let settings_file = data_dir.join(settings::FILE_NAME);
+    let mut settings = Settings::load(&settings_file);
+    settings.cores = options.cores.unwrap_or(settings.cores);
+    settings.use_gpu &= !options.no_gpu;
     let disk = data_dir.join("disk.img");
     if !disk.exists() {
         println!("[AetherVM] Creating {} (first boot only)", disk.display());
@@ -80,16 +92,19 @@ pub fn boot(
     let logcat = data_dir.join("logcat.txt");
     println!("[AetherVM] Android log: {}", logcat.display());
 
-    let mut vm = VirtualMachine::new(RAM_SIZE, cpu_count)?;
+    let mut vm = VirtualMachine::new(settings.memory_gb as usize * 1024 * crate::MB, settings.cores)?;
     crate::attach_disk(&mut vm, &disk, false)?;
-    let window = Window::open(SCREEN_SIZE.0, SCREEN_SIZE.1)?;
-    let touchscreen = vm.attach_touchscreen(SCREEN_SIZE.0, SCREEN_SIZE.1);
+    let (width, height) = settings.screen;
+    let window = Window::open(width, height, settings_file)?;
+    let touchscreen = vm.attach_touchscreen(width, height);
     window.connect_input(touchscreen, vm.attach_keyboard());
-    let notices = window.notices();
+    let [install_notices, control_notices] = [window.notices(), window.notices()];
     let (dropped, files) = mpsc::channel();
     window.connect_files(dropped);
+    let (asked, actions) = mpsc::channel();
+    window.connect_actions(asked);
     let turner = window.turner();
-    let accelerated = attach_display(&mut vm, window, use_gpu);
+    let accelerated = attach_display(&mut vm, window, settings.use_gpu);
     vm.attach_rng();
     let (sensor_output, sensor_requests) = sensors::requests();
     let mut sensor_output = Some(sensor_output);
@@ -109,7 +124,9 @@ pub fn boot(
         network = vm.attach_network_card(connected)?.or(network);
     }
     if let Some(network) = network {
-        installer::start(files, network, notices, runs_arm);
+        let network = Arc::new(network);
+        installer::start(files, Arc::clone(&network), install_notices, runs_arm);
+        controls::start(actions, network, control_notices);
     }
     vm.attach_sound_card()?;
     let sensor_data = inputs.swap_remove(SENSORS_DATA_CONSOLE);
@@ -117,21 +134,41 @@ pub fn boot(
     sensors::serve(sensor_requests, sensor_control, sensor_data);
 
     // Each ramdisk unpacks over the ones before.
-    let config = bootconfig(vendor.bootconfig, &avb::vbmeta_digest(image_dir)?, accelerated);
+    let vbmeta = avb::vbmeta_digest(image_dir)?;
+    let config = bootconfig(vendor.bootconfig, &vbmeta, &settings, accelerated);
     let initrd = with_bootconfig(&ramdisks.concat(), &config);
-    crate::run(vm, kernel, Some(&initrd), vendor.cmdline)
+    crate::run(vm, kernel, Some(&initrd), vendor.cmdline)?;
+    controls::leave()
+}
+
+/// Makes sure that no other instance uses the same data for as long as the file stays open. Two of
+/// them would destroy Android's disk.
+fn lock(data_dir: &Path) -> Result<File, String> {
+    const ATTEMPTS: u32 = 30;
+    let path = data_dir.join("lock");
+    for _ in 0..ATTEMPTS {
+        if let Ok(file) = File::options().write(true).create(true).share_mode(0).open(&path) {
+            return Ok(file);
+        }
+        // The previous instance may be about to end.
+        thread::sleep(Duration::from_millis(100));
+    }
+    Err(format!("Android is already running, or {} cannot be written.", data_dir.display()))
 }
 
 /// Attaches the window as the screen. Returns whether the host's GPU draws its contents.
 fn attach_display(vm: &mut VirtualMachine, window: Window, use_gpu: bool) -> bool {
+    let draw_on_cpu = |vm: &mut VirtualMachine, display: Box<dyn Display>| {
+        vm.attach_display(Box::new(SwappedColors { display, pixels: Vec::new() }));
+    };
     if !use_gpu {
-        vm.attach_display(Box::new(window));
+        draw_on_cpu(vm, Box::new(window));
         return false;
     }
     let Some(renderer) = gpu::find_renderer() else {
         println!("[AetherVM] Drawing on the CPU: no Android SDK with the emulator was found.");
         println!("[AetherVM] Set ANDROID_HOME to the SDK's directory to use the GPU.");
-        vm.attach_display(Box::new(window));
+        draw_on_cpu(vm, Box::new(window));
         return false;
     };
     match vm.attach_accelerated_display(Box::new(window), &renderer) {
@@ -141,9 +178,29 @@ fn attach_display(vm: &mut VirtualMachine, window: Window, use_gpu: bool) -> boo
         }
         Err((window, e)) => {
             println!("[AetherVM] Drawing on the CPU: cannot use {}: {e}", renderer.display());
-            vm.attach_display(window);
+            draw_on_cpu(vm, window);
             false
         }
+    }
+}
+
+/// Swaps red and blue. Without a GPU, Android draws red into the first byte of each pixel, whatever
+/// it is told, but Linux says that this byte is blue.
+struct SwappedColors {
+    display: Box<dyn Display>,
+    pixels: Vec<u8>,
+}
+
+impl Display for SwappedColors {
+    fn size(&self) -> (u32, u32) {
+        self.display.size()
+    }
+
+    fn present(&mut self, width: u32, height: u32, pixels: &[u8]) {
+        self.pixels.clear();
+        let (pixels, _) = pixels.as_chunks::<4>();
+        self.pixels.extend(pixels.iter().flat_map(|&[red, green, blue, x]| [blue, green, red, x]));
+        self.display.present(width, height, &self.pixels);
     }
 }
 
@@ -178,9 +235,16 @@ fn partitions(image_dir: &Path) -> Vec<Partition> {
     parts
 }
 
-fn bootconfig(vendor: &str, vbmeta: &VbmetaDigest, accelerated: bool) -> String {
+fn bootconfig(
+    vendor: &str,
+    vbmeta: &VbmetaDigest,
+    device: &Settings,
+    accelerated: bool,
+) -> String {
     let mut config = format!("{}\n", vendor.trim_end_matches(['\0', '\n']));
     let vbmeta_size = vbmeta.size.to_string();
+    let memory = format!("{}MB", device.memory_gb * 1024);
+    let density = device.density().to_string();
     let settings = [
         // Bootloader
         ("boot_devices", "pci0000:00/0000:00:03.0"),
@@ -195,8 +259,8 @@ fn bootconfig(vendor: &str, vbmeta: &VbmetaDigest, accelerated: bool) -> String 
         // Device
         ("serialno", "AETHERVM0"),
         ("serialconsole", "0"),
-        ("ddr_size", "3072MB"),
-        ("lcd_density", "320"),
+        ("ddr_size", &memory),
+        ("lcd_density", &density),
         ("fstab_suffix", FSTAB_SUFFIX),
         ("setupwizard_mode", "DISABLED"),
         ("enable_bootanimation", "1"),

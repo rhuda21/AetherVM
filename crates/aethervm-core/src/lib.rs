@@ -12,7 +12,7 @@ mod wake;
 pub type Result<T> = windows::core::Result<T>;
 
 use cpu::Vcpu;
-use devices::pci::{self, PciBus};
+use devices::pci::PciBus;
 use devices::virtio_blk::VirtioBlk;
 use devices::virtio_console::{ConsoleInput, VirtioConsole};
 use devices::gfxstream::Gfxstream;
@@ -52,13 +52,12 @@ pub struct VirtualMachine {
 impl VirtualMachine {
     /// The most CPUs a VM can have.
     pub const MAX_CPUS: u32 = acpi::MAX_CPUS;
+    /// The most RAM a VM can have, in bytes.
+    pub const MAX_RAM: usize = 8 << 30;
 
     pub fn new(ram_size: usize, cpu_count: u32) -> Result<Self> {
         assert!((1..=Self::MAX_CPUS).contains(&cpu_count));
-        assert!(
-            ram_size <= pci::MMIO_BASE as usize,
-            "Guest RAM would overlap the PCI MMIO window"
-        );
+        assert!(ram_size <= Self::MAX_RAM, "Guest RAM would overlap the shared memory window");
         unsafe {
             let partition = WHvCreatePartition()?;
 

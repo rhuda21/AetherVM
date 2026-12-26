@@ -1,10 +1,15 @@
 //! A Win32 window that shows the guest's screen and passes on mouse and keyboard input.
 //!
 //! The left button touches the screen, the right button goes back and the middle one goes home.
-//! Files can be dropped on the window. It turns along with Android's screen.
+//! Files can be dropped on the window. It turns along with Android's screen. A toolbar beside the
+//! screen has buttons for everything else.
 
+use crate::controls::Action;
+use crate::file_dialog;
 use crate::gpu_view::{Area, GpuView};
 use crate::rotation::Rotation;
+use crate::settings_window;
+use crate::toolbar::{self, Press, Tool, WM_TOOL};
 use aethervm_core::devices::virtio_gpu::{Display, GpuScreen};
 use aethervm_core::devices::virtio_input::{Keyboard, Touchscreen};
 use std::cell::{Cell, RefCell};
@@ -17,10 +22,12 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
-    AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
-    SetThreadDpiAwarenessContext,
+    AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem,
+    GetDpiForWindow, SetThreadDpiAwarenessContext,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetCapture, ReleaseCapture, SetCapture, VK_RETURN,
+};
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, Result, w};
@@ -30,6 +37,12 @@ const KEY_BACK: u16 = 158;
 const KEY_HOMEPAGE: u16 = 172;
 const KEY_VOLUMEDOWN: u16 = 114;
 const KEY_VOLUMEUP: u16 = 115;
+const KEY_APPSELECT: u16 = 0x244;
+
+const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_OVERLAPPEDWINDOW.0 | WS_CLIPCHILDREN.0);
+const FULL_SCREEN_STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_POPUP.0 | WS_CLIPCHILDREN.0);
+/// How close to the right edge the mouse shows the toolbar in full screen, in pixels.
+const EDGE: i32 = 2;
 
 /// Sent when the GPU screen becomes available.
 const WM_GPU_SCREEN: u32 = WM_APP;
@@ -48,6 +61,9 @@ struct Shared {
     input: OnceLock<Input>,
     /// Takes the files that are dropped on the window.
     files: OnceLock<mpsc::Sender<PathBuf>>,
+    /// Takes what the user wants to happen in Android.
+    actions: OnceLock<mpsc::Sender<Action>>,
+    settings_file: PathBuf,
     /// Handed over to the window's thread.
     gpu_screen: Mutex<Option<GpuScreen>>,
 }
@@ -61,6 +77,13 @@ thread_local! {
     // Used by the window's thread only.
     /// Where the window was before it last turned, and where it went.
     static LAST_TURN: Cell<Option<(RECT, RECT)>> = const { Cell::new(None) };
+    static TOOLBAR: Cell<HWND> = Cell::new(HWND::default());
+    /// How the window was before it filled the screen.
+    static FULL_SCREEN: Cell<Option<WINDOWPLACEMENT>> = const { Cell::new(None) };
+    /// Whether the toolbar is visible in full screen.
+    static BAR_SHOWN: Cell<bool> = const { Cell::new(false) };
+    /// Whether Android was told to shut down.
+    static CLOSING: Cell<bool> = const { Cell::new(false) };
     static ROTATION: Cell<Rotation> = const { Cell::new(Rotation::None) };
     /// Covers the picture's area of the window if the GPU shows frames itself.
     static GPU_VIEW: RefCell<Option<GpuView>> = const { RefCell::new(None) };
@@ -68,7 +91,8 @@ thread_local! {
     static KEYS_DOWN: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Handle to a window running on its own thread. Closing the window ends the program.
+/// Handle to a window running on its own thread. Closing the window shuts Android down if it can be
+/// reached, and ends the program.
 pub struct Window {
     size: (u32, u32),
     shared: Arc<Shared>,
@@ -76,13 +100,15 @@ pub struct Window {
 }
 
 impl Window {
-    pub fn open(width: u32, height: u32) -> Result<Self> {
+    pub fn open(width: u32, height: u32, settings_file: PathBuf) -> Result<Self> {
         let blank = vec![0; width as usize * height as usize * 4];
         let frame = Mutex::new(Frame { width, height, pixels: blank });
         let shared = Arc::new(Shared {
             frame,
             input: OnceLock::new(),
             files: OnceLock::new(),
+            actions: OnceLock::new(),
+            settings_file,
             gpu_screen: Mutex::default(),
         });
         let (sender, receiver) = mpsc::channel();
@@ -110,6 +136,11 @@ impl Window {
     pub fn connect_files(&self, files: mpsc::Sender<PathBuf>) {
         let _ = self.shared.files.set(files);
         unsafe { DragAcceptFiles(HWND(self.hwnd as *mut _), true) };
+    }
+
+    /// Reports what the user asks of Android from now on.
+    pub fn connect_actions(&self, actions: mpsc::Sender<Action>) {
+        let _ = self.shared.actions.set(actions);
     }
 
     pub fn turner(&self) -> Turner {
@@ -202,7 +233,7 @@ fn create(width: u32, height: u32, shared: Arc<Shared>) -> Result<HWND> {
         };
         RegisterClassW(&class);
 
-        // Shrink the window to 85% of the desktop height if the screen does not fit.
+        // Shrink the window to 85% of the desktop if the screen does not fit.
         let mut desktop = RECT::default();
         SystemParametersInfoW(
             SPI_GETWORKAREA,
@@ -210,17 +241,20 @@ fn create(width: u32, height: u32, shared: Arc<Shared>) -> Result<HWND> {
             Some(&mut desktop as *mut _ as *mut _),
             SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
         )?;
-        let max_height = (desktop.bottom - desktop.top) * 85 / 100;
-        let client_height = (height as i32).min(max_height);
-        let client_width = client_height * width as i32 / height as i32;
-        let mut outer = RECT { left: 0, top: 0, right: client_width, bottom: client_height };
-        AdjustWindowRect(&mut outer, WS_OVERLAPPEDWINDOW, false)?;
+        let dpi = GetDpiForSystem();
+        let bar = toolbar::width(dpi);
+        let screen = (width as i64, height as i64);
+        let max_width = ((desktop.right - desktop.left) * 85 / 100 - bar) as i64;
+        let max_height = ((desktop.bottom - desktop.top) * 85 / 100) as i64;
+        let (width, height) = fit(screen, (screen.0.min(max_width), screen.1.min(max_height)));
+        let mut outer = RECT { left: 0, top: 0, right: width as i32 + bar, bottom: height as i32 };
+        AdjustWindowRectExForDpi(&mut outer, STYLE, false, WINDOW_EX_STYLE(0), dpi)?;
 
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             w!("AetherVM"),
             w!("AetherVM"),
-            WS_OVERLAPPEDWINDOW,
+            STYLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             outer.right - outer.left,
@@ -230,7 +264,9 @@ fn create(width: u32, height: u32, shared: Arc<Shared>) -> Result<HWND> {
             instance,
             None,
         )?;
+        TOOLBAR.set(toolbar::create(hwnd)?);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Arc::into_raw(shared) as isize);
+        place_toolbar(hwnd);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         Ok(hwnd)
     }
@@ -240,8 +276,10 @@ fn run_message_loop() {
     unsafe {
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).0 > 0 {
-            let _ = TranslateMessage(&message);
-            DispatchMessageW(&message);
+            if !settings_window::handle_key(&message) {
+                let _ = TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
         }
     }
 }
@@ -250,6 +288,11 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam:
     unsafe {
         // Set right after creation and never freed: the window lives as long as the process.
         let shared = (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Shared).as_ref();
+        if let Some(shared) = shared
+            && message == WM_MOUSEMOVE
+        {
+            show_toolbar_at_edge(hwnd, shared, lparam);
+        }
         if let Some(shared) = shared
             && let Some(input) = shared.input.get()
             && handle_input(hwnd, shared, input, message, lparam)
@@ -272,8 +315,42 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam:
             }
             WM_SIZE => {
                 if let Some(shared) = shared {
-                    place_gpu_view(hwnd, shared);
+                    lay_out(hwnd, shared);
                 }
+                LRESULT(0)
+            }
+            WM_DPICHANGED => {
+                // Moved to a monitor with another scale. Windows suggests a fitting size.
+                if let Some(area) = (lparam.0 as *const RECT).as_ref()
+                    && FULL_SCREEN.get().is_none()
+                {
+                    let (width, height) = (area.right - area.left, area.bottom - area.top);
+                    let flags = SWP_NOZORDER | SWP_NOACTIVATE;
+                    let _ = SetWindowPos(hwnd, None, area.left, area.top, width, height, flags);
+                }
+                LRESULT(0)
+            }
+            WM_TOOL => {
+                if let Some(shared) = shared
+                    && let Some((tool, press)) = toolbar::decode(wparam, lparam)
+                {
+                    use_tool(hwnd, shared, tool, press);
+                }
+                LRESULT(0)
+            }
+            WM_SYSKEYDOWN if wparam.0 == VK_RETURN.0 as usize => {
+                let repeated = lparam.0 & (1 << 30) != 0;
+                if let Some(shared) = shared
+                    && !repeated
+                {
+                    toggle_full_screen(hwnd, shared);
+                }
+                LRESULT(0)
+            }
+            // Would beep
+            WM_SYSCHAR if wparam.0 == VK_RETURN.0 as usize => LRESULT(0),
+            WM_CLOSE => {
+                close(hwnd, false);
                 LRESULT(0)
             }
             WM_TURN => {
@@ -298,6 +375,152 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam:
             }
             _ => DefWindowProcW(hwnd, message, wparam, lparam),
         }
+    }
+}
+
+/// Shuts Android down, and then ends the program or starts it again. Does not wait for Android if
+/// this is the second attempt or Android cannot be told.
+fn close(hwnd: HWND, restart: bool) {
+    let shared = unsafe { (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Shared).as_ref() };
+    let actions = shared.and_then(|shared| shared.actions.get());
+    let told = !CLOSING.replace(true)
+        && actions.is_some_and(|actions| actions.send(Action::Close { restart }).is_ok());
+    unsafe {
+        if told {
+            let title = if restart {
+                w!("AetherVM - Restarting Android...")
+            } else {
+                w!("AetherVM - Shutting down Android... Close again to stop it at once")
+            };
+            let _ = SetWindowTextW(hwnd, title);
+        } else {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+}
+
+fn use_tool(hwnd: HWND, shared: &Shared, tool: Tool, press: Press) {
+    let input = shared.input.get();
+    let key = |code: u16, down: bool| {
+        if let Some(input) = input {
+            input.keyboard.key(code, down);
+        }
+    };
+    let ask = |action: Action| {
+        if let Some(actions) = shared.actions.get() {
+            let _ = actions.send(action);
+        }
+    };
+    match (tool, press) {
+        // Android keeps changing the volume while these are held.
+        (Tool::VolumeUp, _) => key(KEY_VOLUMEUP, press == Press::Down),
+        (Tool::VolumeDown, _) => key(KEY_VOLUMEDOWN, press == Press::Down),
+        (_, Press::Down | Press::Cancel) => {}
+        (Tool::Back | Tool::Home | Tool::Recent, Press::Up) => {
+            let code = match tool {
+                Tool::Back => KEY_BACK,
+                Tool::Home => KEY_HOMEPAGE,
+                _ => KEY_APPSELECT,
+            };
+            key(code, true);
+            key(code, false);
+        }
+        (Tool::FullScreen, Press::Up) => toggle_full_screen(hwnd, shared),
+        (Tool::Turn, Press::Up) => ask(Action::Turn { sideways: !is_sideways(ROTATION.get()) }),
+        (Tool::Screenshot, Press::Up) => ask(Action::Screenshot),
+        (Tool::Install, Press::Up) => {
+            let files = file_dialog::pick_apps(hwnd);
+            if let Some(sender) = shared.files.get() {
+                files.into_iter().for_each(|file| drop(sender.send(file)));
+            }
+        }
+        (Tool::Settings, Press::Up) => {
+            let path = shared.settings_file.clone();
+            if let Err(e) = settings_window::open(hwnd, path, |hwnd| close(hwnd, true)) {
+                eprintln!("[AetherVM] Cannot show the settings: {e}");
+            }
+        }
+    }
+}
+
+/// Whether this rotation swaps the screen's width and height.
+fn is_sideways(rotation: Rotation) -> bool {
+    rotation.turn_size((0, 1)) != (0, 1)
+}
+
+/// How much of the window's width the toolbar takes.
+fn toolbar_width(hwnd: HWND) -> i32 {
+    let hidden = FULL_SCREEN.get().is_some() && !BAR_SHOWN.get();
+    if hidden { 0 } else { toolbar::width(unsafe { GetDpiForWindow(hwnd) }) }
+}
+
+fn place_toolbar(hwnd: HWND) {
+    let mut client = RECT::default();
+    let width = toolbar_width(hwnd);
+    unsafe {
+        let _ = GetClientRect(hwnd, &mut client);
+        let flags = SWP_NOZORDER | SWP_NOACTIVATE;
+        let x = client.right - width;
+        let _ = SetWindowPos(TOOLBAR.get(), None, x, 0, width, client.bottom, flags);
+    }
+}
+
+/// Gives the toolbar and the picture their places in the window.
+fn lay_out(hwnd: HWND, shared: &Shared) {
+    place_toolbar(hwnd);
+    place_gpu_view(hwnd, shared);
+    let _ = unsafe { InvalidateRect(hwnd, None, false) };
+}
+
+fn toggle_full_screen(hwnd: HWND, shared: &Shared) {
+    BAR_SHOWN.set(false);
+    unsafe {
+        if let Some(before) = FULL_SCREEN.take() {
+            SetWindowLongPtrW(hwnd, GWL_STYLE, (STYLE | WS_VISIBLE).0 as isize);
+            let _ = SetWindowPlacement(hwnd, &before);
+            let flags = SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER;
+            let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, flags);
+        } else {
+            let mut before = WINDOWPLACEMENT {
+                length: size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            let mut info =
+                MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            if GetWindowPlacement(hwnd, &mut before).is_err()
+                || !GetMonitorInfoW(monitor, &mut info).as_bool()
+            {
+                return;
+            }
+            FULL_SCREEN.set(Some(before));
+            SetWindowLongPtrW(hwnd, GWL_STYLE, (FULL_SCREEN_STYLE | WS_VISIBLE).0 as isize);
+            let RECT { left, top, right, bottom } = info.rcMonitor;
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOP,
+                left,
+                top,
+                right - left,
+                bottom - top,
+                SWP_FRAMECHANGED,
+            );
+        }
+    }
+    lay_out(hwnd, shared);
+}
+
+/// In full screen the toolbar is only there while the mouse is at the right edge.
+fn show_toolbar_at_edge(hwnd: HWND, shared: &Shared, lparam: LPARAM) {
+    if FULL_SCREEN.get().is_none() || TOUCHING.get() {
+        return;
+    }
+    let mut client = RECT::default();
+    let _ = unsafe { GetClientRect(hwnd, &mut client) };
+    // Over the toolbar, the mouse's messages go to the toolbar instead.
+    let show = lparam.0 as i16 as i32 >= client.right - EDGE;
+    if BAR_SHOWN.replace(show) != show {
+        lay_out(hwnd, shared);
     }
 }
 
@@ -332,9 +555,8 @@ fn place_gpu_view(hwnd: HWND, shared: &Shared) {
 /// Turns the picture, and the window's shape with it.
 unsafe fn turn(hwnd: HWND, shared: &Shared, rotation: Rotation) {
     let old = ROTATION.replace(rotation);
-    let sideways = |rotation: Rotation| rotation.turn_size((0, 1)) != (0, 1);
     unsafe {
-        if sideways(old) != sideways(rotation) {
+        if is_sideways(old) != is_sideways(rotation) {
             let picture = {
                 let frame = shared.frame.lock().unwrap();
                 rotation.turn_size((frame.width as i64, frame.height as i64))
@@ -349,25 +571,32 @@ unsafe fn turn(hwnd: HWND, shared: &Shared, rotation: Rotation) {
 
 /// Gives the window the shape of a picture that has just been turned to this size, and which keeps
 /// its scale. The window keeps its centre, but stays on the desktop and shrinks if it would not fit
-/// there. Turning back undoes all of that. A maximized or minimized window changes once restored.
+/// there. Turning back undoes all of that. A maximized, minimized or full-screen window changes
+/// once restored.
 unsafe fn turn_window(hwnd: HWND, picture: (i64, i64)) -> Result<()> {
     unsafe {
         let mut placement =
             WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
-        GetWindowPlacement(hwnd, &mut placement)?;
+        let full_screen = FULL_SCREEN.get();
+        match full_screen {
+            Some(before) => placement = before,
+            None => GetWindowPlacement(hwnd, &mut placement)?,
+        }
         let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
         let mut info =
             MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
         GetMonitorInfoW(monitor, &mut info).ok()?;
         let desktop = info.rcWork;
 
-        let mut border = RECT::default();
+        // Including the toolbar
+        let dpi = GetDpiForWindow(hwnd);
+        let mut border = RECT { right: toolbar::width(dpi), ..Default::default() };
         AdjustWindowRectExForDpi(
             &mut border,
-            WS_OVERLAPPEDWINDOW,
+            STYLE,
             false,
             WINDOW_EX_STYLE(0),
-            GetDpiForWindow(hwnd),
+            dpi,
         )?;
         let (border_width, border_height) = (border.right - border.left, border.bottom - border.top);
         let inside = |outer: RECT| {
@@ -395,6 +624,10 @@ unsafe fn turn_window(hwnd: HWND, picture: (i64, i64)) -> Result<()> {
             _ => turned,
         };
         LAST_TURN.set(Some((outer, placement.rcNormalPosition)));
+        if full_screen.is_some() {
+            FULL_SCREEN.set(Some(placement));
+            return Ok(());
+        }
         let normal = placement.showCmd == SW_SHOWNORMAL.0 as u32;
         // Neither takes the focus from another window.
         placement.showCmd = if normal { SW_SHOWNOACTIVATE } else { SW_SHOWNA }.0 as u32;
@@ -541,10 +774,11 @@ fn fit(picture: (i64, i64), space: (i64, i64)) -> (i64, i64) {
     }
 }
 
-/// The window's client area, and the largest centred part of it with the picture's proportions.
+/// The window's client area without the toolbar, and the largest centred part of it with the picture's proportions.
 fn placement(hwnd: HWND, frame: &Frame) -> Option<(RECT, Area)> {
     let mut client = RECT::default();
     unsafe { GetClientRect(hwnd, &mut client).ok()? };
+    client.right = (client.right - toolbar_width(hwnd)).max(0);
     let picture = ROTATION.get().turn_size((frame.width as i64, frame.height as i64));
     let (max_width, max_height) = (client.right as i64, client.bottom as i64);
     let (width, height) = fit(picture, (max_width, max_height));

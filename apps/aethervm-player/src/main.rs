@@ -2,9 +2,11 @@ mod adb;
 mod android;
 mod apk;
 mod avb;
+mod controls;
 mod cuttlefish;
 mod disk_image;
 mod erofs;
+mod file_dialog;
 mod gpu;
 mod gpu_view;
 mod inflate;
@@ -12,22 +14,36 @@ mod installer;
 mod ramdisk;
 mod rotation;
 mod sensors;
+mod settings;
+mod settings_window;
+mod toolbar;
 mod translator;
 mod window;
 mod zip;
 
 use aethervm_core::VirtualMachine;
 use aethervm_core::boot::{load_linux_bzimage, with_shell_init};
+use cuttlefish::Options;
+use settings::Settings;
 use std::env;
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
+use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+use windows::core::{HSTRING, w};
 
 const MB: usize = 1024 * 1024;
 
+/// Where Android is, relative to the project's directory.
+const IMAGE_DIR: &str = "images/cuttlefish/image";
+
 const USAGE: &str = "Usage:
+  aethervm-player
   aethervm-player [--cpus <n>] <vmlinuz> [initramfs] [disk.img ...]
   aethervm-player [--cpus <n>] [--no-gpu] --android <system-image-dir> [data-dir]
+
+  Without anything else it starts the Cuttlefish image in images/cuttlefish/image, as the
+  toolbar's settings say. The options below win over those settings.
 
   --cpus sets how many CPU cores the guest gets. The default is half of the host's threads,
   but no more than 4.
@@ -44,24 +60,31 @@ const USAGE: &str = "Usage:
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let (cpu_count, args) = match args[..] {
+    if args.is_empty() {
+        return start_android().inspect_err(|e| show_error(&e.to_string()));
+    }
+    let (cores, args) = match args[..] {
         ["--cpus", count, ref rest @ ..] => {
             let valid = count.parse().ok().filter(|n| (1..=VirtualMachine::MAX_CPUS).contains(n));
             let max = VirtualMachine::MAX_CPUS;
-            (valid.ok_or_else(|| format!("--cpus needs a number from 1 to {max}"))?, rest)
+            let cores = valid.ok_or_else(|| format!("--cpus needs a number from 1 to {max}"))?;
+            (Some(cores), rest)
         }
-        ref rest => (default_cpu_count(), rest),
+        ref rest => (None, rest),
     };
-    let (use_gpu, args) = match *args {
-        ["--no-gpu", ref rest @ ..] => (false, rest),
-        ref rest => (true, rest),
+    let (no_gpu, args) = match *args {
+        ["--no-gpu", ref rest @ ..] => (true, rest),
+        ref rest => (false, rest),
     };
+    let options = Options { cores, no_gpu };
     match *args {
-        ["--android", image_dir] => boot_android(Path::new(image_dir), None, cpu_count, use_gpu),
+        ["--android", image_dir] => boot_android(Path::new(image_dir), None, options),
         ["--android", image_dir, data_dir] => {
-            boot_android(Path::new(image_dir), Some(data_dir.into()), cpu_count, use_gpu)
+            boot_android(Path::new(image_dir), Some(data_dir.into()), options)
         }
-        [kernel, ref rest @ ..] if !kernel.starts_with('-') => boot_linux(kernel, rest, cpu_count),
+        [kernel, ref rest @ ..] if !kernel.starts_with('-') => {
+            boot_linux(kernel, rest, cores.unwrap_or(Settings::default().cores))
+        }
         _ => {
             eprintln!("{USAGE}");
             std::process::exit(1);
@@ -69,24 +92,36 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 }
 
-/// Leaves the host enough CPU time to stay responsive.
-fn default_cpu_count() -> u32 {
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-    (threads / 2).clamp(1, 4) as u32
+/// Starts the Android that belongs to the project the program or the current directory is in.
+fn start_android() -> Result<(), Box<dyn Error>> {
+    let places = [env::current_exe(), env::current_dir()];
+    let image_dir = places
+        .iter()
+        .flatten()
+        .flat_map(|place| place.ancestors())
+        .map(|dir| dir.join(IMAGE_DIR))
+        .find(|dir| cuttlefish::is_image_dir(dir))
+        .ok_or_else(|| format!("There is no Android image in {IMAGE_DIR}."))?;
+    boot_android(&image_dir, None, Options::default())
+}
+
+/// There may be no console to print errors to.
+fn show_error(message: &str) {
+    let text = HSTRING::from(format!("Android cannot start.\n\n{message}"));
+    unsafe { MessageBoxW(None, &text, w!("AetherVM"), MB_OK | MB_ICONERROR) };
 }
 
 fn boot_android(
     image_dir: &Path,
     data_dir: Option<PathBuf>,
-    cpu_count: u32,
-    use_gpu: bool,
+    options: Options,
 ) -> Result<(), Box<dyn Error>> {
     if cuttlefish::is_image_dir(image_dir) {
         let data_dir = data_dir.unwrap_or_else(|| image_dir.with_file_name("data"));
-        cuttlefish::boot(image_dir, &data_dir, cpu_count, use_gpu)
+        cuttlefish::boot(image_dir, &data_dir, options)
     } else {
         let data_dir = data_dir.unwrap_or_else(|| "images/android".into());
-        android::boot(image_dir, &data_dir, cpu_count)
+        android::boot(image_dir, &data_dir, options.cores.unwrap_or(Settings::default().cores))
     }
 }
 

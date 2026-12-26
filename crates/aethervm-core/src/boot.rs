@@ -192,8 +192,7 @@ pub fn load_linux_bzimage(
     loadflags[0] &= !0x80; // Clear KEEP_SEGMENTS
     mem.write_bytes(BOOT_PARAMS_ADDR + 0x211, &loadflags);
 
-    let ram_size = mem.size() as u64;
-    let e820 = [
+    let mut e820 = vec![
         E820Entry {
             addr: 0x0000_0000,
             size: 0x0009_FC00,
@@ -204,12 +203,12 @@ pub fn load_linux_bzimage(
             size: 0x0006_0400,
             entry_type: 2, // Reserved BIOS / ACPI ROM area (0x9FC00 - 0xFFFFF)
         },
-        E820Entry {
-            addr: 0x0010_0000,
-            size: ram_size.saturating_sub(0x0010_0000),
-            entry_type: 1, // Usable Extended RAM
-        },
     ];
+    for (start, size) in mem.regions() {
+        let addr = start.max(0x0010_0000);
+        // Usable Extended RAM
+        e820.push(E820Entry { addr, size: start + size - addr, entry_type: 1 });
+    }
 
     mem.write_bytes(BOOT_PARAMS_ADDR + 0x1E8, &[e820.len() as u8]);
     for (i, entry) in e820.iter().enumerate() {

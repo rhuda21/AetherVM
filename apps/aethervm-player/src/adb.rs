@@ -61,15 +61,27 @@ impl<S: Read + Write> Adb<S> {
         Ok(adb)
     }
 
+    /// Like `run_raw`, for commands that print text.
+    pub fn run(
+        &mut self,
+        command: &str,
+        input: impl Read,
+        size: u64,
+        progress: impl FnMut(u64),
+    ) -> io::Result<String> {
+        let output = self.run_raw(command, input, size, progress)?;
+        Ok(String::from_utf8_lossy(&output).into_owned())
+    }
+
     /// Runs a command in the guest, with `size` bytes of `input`. Returns what it printed.
     /// `progress` learns how much of the input was sent.
-    pub fn run(
+    pub fn run_raw(
         &mut self,
         command: &str,
         mut input: impl Read,
         size: u64,
         mut progress: impl FnMut(u64),
-    ) -> io::Result<String> {
+    ) -> io::Result<Vec<u8>> {
         self.command_id += 1;
         self.send(OPEN, self.command_id, 0, format!("exec:{command}\0").as_bytes())?;
         let mut output = Vec::new();
@@ -87,7 +99,7 @@ impl<S: Read + Write> Adb<S> {
             sent += count as u64;
             progress(sent);
         }
-        Ok(String::from_utf8_lossy(&output).into_owned())
+        Ok(output)
     }
 
     /// Collects output until Android can take more input. Returns its number for the stream, or

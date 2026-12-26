@@ -9,6 +9,7 @@ use std::fs::File;
 use std::io::{self, Read, Seek};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -21,7 +22,7 @@ const NOTICE_TIME: Duration = Duration::from_secs(6);
 
 /// Installs all `files` one after the other on a new thread. `runs_arm` tells whether Android can
 /// run apps made for ARM processors.
-pub fn start(files: Receiver<PathBuf>, network: GuestNetwork, notices: Notices, runs_arm: bool) {
+pub fn start(files: Receiver<PathBuf>, network: Arc<GuestNetwork>, notices: Notices, runs_arm: bool) {
     thread::spawn(move || {
         loop {
             let file = match files.recv_timeout(NOTICE_TIME) {

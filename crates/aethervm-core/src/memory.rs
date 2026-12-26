@@ -1,12 +1,18 @@
-use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU16, Ordering};
 use windows::Win32::System::Hypervisor::*;
+use windows::Win32::System::Memory::*;
 
+/// RAM beyond this continues at `HIGH_START`, to leave room for the devices in between.
+const LOW_SIZE: usize = 3 << 30;
+const HIGH_START: usize = 4 << 30;
+
+/// The guest's RAM. It has the same layout in the host's address space as in the guest's.
 pub struct GuestMemory {
     partition: WHV_PARTITION_HANDLE,
     ptr: NonNull<u8>,
-    size: usize,
+    low_size: usize,
+    high_size: usize,
 }
 
 // The guest changes this memory behind Rust's back anyway, so access is only ever by copying
@@ -16,35 +22,38 @@ unsafe impl Sync for GuestMemory {}
 
 impl GuestMemory {
     pub fn new(partition: WHV_PARTITION_HANDLE, size: usize) -> windows::core::Result<Self> {
-        let layout = Layout::from_size_align(size, 0x1000).expect("Invalid memory layout");
-        let raw_ptr = unsafe { alloc_zeroed(layout) };
-        let ptr = NonNull::new(raw_ptr).expect("Failed to allocate host RAM for guest");
-
-        unsafe {
-            WHvMapGpaRange(
-                partition,
-                ptr.as_ptr() as *const _,
-                0,
-                size as u64,
-                WHvMapGpaRangeFlagRead | WHvMapGpaRangeFlagWrite | WHvMapGpaRangeFlagExecute,
-            )?;
+        let low_size = size.min(LOW_SIZE);
+        let high_size = size - low_size;
+        let span = if high_size > 0 { HIGH_START + high_size } else { low_size };
+        let start = unsafe { VirtualAlloc(None, span, MEM_RESERVE, PAGE_READWRITE) };
+        let ptr = NonNull::new(start.cast()).ok_or_else(windows::core::Error::from_win32)?;
+        let memory = Self { partition, ptr, low_size, high_size };
+        let access =
+            WHvMapGpaRangeFlagRead | WHvMapGpaRangeFlagWrite | WHvMapGpaRangeFlagExecute;
+        for (gpa, size) in memory.regions() {
+            unsafe {
+                let part = start.add(gpa as usize);
+                if VirtualAlloc(Some(part), size as usize, MEM_COMMIT, PAGE_READWRITE).is_null() {
+                    return Err(windows::core::Error::from_win32());
+                }
+                WHvMapGpaRange(partition, part, gpa, size, access)?;
+            }
         }
-
-        Ok(Self {
-            partition,
-            ptr,
-            size,
-        })
+        Ok(memory)
     }
 
-    pub fn size(&self) -> usize {
-        self.size
+    /// The start and size of each part of RAM.
+    pub fn regions(&self) -> impl Iterator<Item = (u64, u64)> + use<> {
+        [(0, self.low_size as u64), (HIGH_START as u64, self.high_size as u64)]
+            .into_iter()
+            .filter(|&(_, size)| size > 0)
     }
 
     /// Returns true if `[gpa, gpa + len)` lies entirely within guest RAM.
     pub fn contains(&self, gpa: u64, len: u64) -> bool {
-        gpa.checked_add(len)
-            .is_some_and(|end| end <= self.size as u64)
+        gpa.checked_add(len).is_some_and(|end| {
+            self.regions().any(|(start, size)| start <= gpa && end <= start + size)
+        })
     }
 
     /// The host address of `[gpa, gpa + len)`, if that lies entirely within guest RAM.
@@ -75,10 +84,9 @@ impl GuestMemory {
     pub fn write_bytes(&self, gpa: usize, data: &[u8]) {
         assert!(
             self.contains(gpa as u64, data.len() as u64),
-            "Guest memory write out of bounds: GPA 0x{:X} + {} > 0x{:X}",
+            "Guest memory write out of bounds: GPA 0x{:X} + {}",
             gpa,
-            data.len(),
-            self.size
+            data.len()
         );
         unsafe {
             std::ptr::copy_nonoverlapping(data.as_ptr(), self.ptr.as_ptr().add(gpa), data.len());
@@ -88,10 +96,9 @@ impl GuestMemory {
     pub fn read_bytes(&self, gpa: usize, buf: &mut [u8]) {
         assert!(
             self.contains(gpa as u64, buf.len() as u64),
-            "Guest memory read out of bounds: GPA 0x{:X} + {} > 0x{:X}",
+            "Guest memory read out of bounds: GPA 0x{:X} + {}",
             gpa,
-            buf.len(),
-            self.size
+            buf.len()
         );
         unsafe {
             std::ptr::copy_nonoverlapping(self.ptr.as_ptr().add(gpa), buf.as_mut_ptr(), buf.len());
@@ -190,7 +197,7 @@ impl GuestMemory {
         let mut read_count = 0;
         for (i, byte) in buf.iter_mut().enumerate() {
             if let Some(gpa) = self.gva_to_gpa(cr3, gva + i as u64) {
-                if gpa < self.size {
+                if self.contains(gpa as u64, 1) {
                     let mut single = [0u8; 1];
                     self.read_bytes(gpa, &mut single);
                     *byte = single[0];
@@ -209,9 +216,10 @@ impl GuestMemory {
 impl Drop for GuestMemory {
     fn drop(&mut self) {
         unsafe {
-            let _ = WHvUnmapGpaRange(self.partition, 0, self.size as u64);
-            let layout = Layout::from_size_align(self.size, 0x1000).unwrap();
-            dealloc(self.ptr.as_ptr(), layout);
+            for (gpa, size) in self.regions() {
+                let _ = WHvUnmapGpaRange(self.partition, gpa, size);
+            }
+            let _ = VirtualFree(self.ptr.as_ptr().cast(), 0, MEM_RELEASE);
         }
     }
 }

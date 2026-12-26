@@ -1,0 +1,137 @@
+//! What the user can choose about the virtual device, kept in a text file beside its disk.
+
+use aethervm_core::VirtualMachine;
+use std::fs;
+use std::io;
+use std::path::Path;
+
+pub const FILE_NAME: &str = "settings.txt";
+
+const MAX_MEMORY_GB: u32 = (VirtualMachine::MAX_RAM >> 30) as u32;
+const SCREEN_LIMITS: std::ops::RangeInclusive<u32> = 320..=4096;
+const DENSITY_LIMITS: std::ops::RangeInclusive<u32> = 100..=640;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Settings {
+    pub cores: u32,
+    pub memory_gb: u32,
+    /// Width and height
+    pub screen: (u32, u32),
+    /// Pixels per inch, which decides how large everything looks. `None` follows the screen.
+    pub density: Option<u32>,
+    pub use_gpu: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            // Leaves the host enough CPU time to stay responsive.
+            cores: (host_threads() / 2).clamp(1, 4),
+            memory_gb: 3,
+            screen: (720, 1280),
+            density: None,
+            use_gpu: true,
+        }
+    }
+}
+
+impl Settings {
+    /// Reads the settings. Whatever is missing or makes no sense gets its default.
+    pub fn load(path: &Path) -> Self {
+        Self::parse(&fs::read_to_string(path).unwrap_or_default())
+    }
+
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        // Never leaves half a file behind.
+        let partial = path.with_extension("partial");
+        fs::write(&partial, self.to_text())?;
+        fs::rename(partial, path)
+    }
+
+    /// The density to use: the chosen one, or one that makes the screen as wide as a phone's.
+    pub fn density(&self) -> u32 {
+        const PHONE_WIDTH: u32 = 360;
+        const BASE: u32 = 160;
+        let shorter = self.screen.0.min(self.screen.1);
+        let fitting = (shorter * BASE / PHONE_WIDTH).clamp(*DENSITY_LIMITS.start(), 640);
+        self.density.unwrap_or(fitting)
+    }
+
+    fn parse(text: &str) -> Self {
+        let mut settings = Self::default();
+        for (key, value) in text.lines().filter_map(|line| line.split_once('=')) {
+            let value = value.trim();
+            let number = value.parse::<u32>().ok();
+            match key.trim() {
+                "cores" => {
+                    let valid = number.filter(|n| (1..=VirtualMachine::MAX_CPUS).contains(n));
+                    settings.cores = valid.unwrap_or(settings.cores);
+                }
+                "memory_gb" => {
+                    let valid = number.filter(|n| (2..=MAX_MEMORY_GB).contains(n));
+                    settings.memory_gb = valid.unwrap_or(settings.memory_gb);
+                }
+                "screen" => {
+                    let size = value.split_once('x').and_then(|(width, height)| {
+                        Some((width.trim().parse().ok()?, height.trim().parse().ok()?))
+                    });
+                    let valid = size.filter(|(width, height)| {
+                        SCREEN_LIMITS.contains(width) && SCREEN_LIMITS.contains(height)
+                    });
+                    settings.screen = valid.unwrap_or(settings.screen);
+                }
+                "density" => settings.density = number.filter(|n| DENSITY_LIMITS.contains(n)),
+                "graphics" => settings.use_gpu = value != "cpu",
+                _ => {}
+            }
+        }
+        settings
+    }
+
+    fn to_text(&self) -> String {
+        let (width, height) = self.screen;
+        let density = self.density.map_or("auto".into(), |density| density.to_string());
+        let graphics = if self.use_gpu { "gpu" } else { "cpu" };
+        format!(
+            "cores = {}\nmemory_gb = {}\nscreen = {width}x{height}\ndensity = {density}\n\
+             graphics = {graphics}\n",
+            self.cores, self.memory_gb
+        )
+    }
+}
+
+pub fn host_threads() -> u32 {
+    std::thread::available_parallelism().map_or(1, |n| n.get() as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_settings_come_back() {
+        let settings = Settings {
+            cores: 2,
+            memory_gb: 6,
+            screen: (1920, 1080),
+            density: Some(240),
+            use_gpu: false,
+        };
+        assert_eq!(Settings::parse(&settings.to_text()), settings);
+        let settings = Settings::default();
+        assert_eq!(Settings::parse(&settings.to_text()), settings);
+    }
+
+    #[test]
+    fn nonsense_is_ignored() {
+        let text = "cores = 0\nmemory_gb=99\nscreen = 5x9\ndensity = -1\nhello\nwhat = ever\n";
+        assert_eq!(Settings::parse(text), Settings::default());
+    }
+
+    #[test]
+    fn density_follows_the_screen() {
+        let density = |screen| Settings { screen, ..Settings::default() }.density();
+        assert_eq!(density((720, 1280)), 320);
+        assert_eq!(density((1920, 1080)), 480);
+    }
+}
