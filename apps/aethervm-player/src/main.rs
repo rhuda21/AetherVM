@@ -7,6 +7,7 @@ mod cuttlefish;
 mod disk_image;
 mod erofs;
 mod file_dialog;
+mod fluent;
 mod gpu;
 mod gpu_view;
 mod inflate;

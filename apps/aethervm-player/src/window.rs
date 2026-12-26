@@ -6,6 +6,7 @@
 
 use crate::controls::Action;
 use crate::file_dialog;
+use crate::fluent;
 use crate::gpu_view::{Area, GpuView};
 use crate::rotation::Rotation;
 use crate::settings_window;
@@ -30,7 +31,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{HSTRING, Result, w};
+use windows::core::{HSTRING, PCWSTR, Result, w};
 
 // Linux key codes that Android treats as its navigation buttons.
 const KEY_BACK: u16 = 158;
@@ -227,6 +228,7 @@ fn create(width: u32, height: u32, shared: Arc<Shared>) -> Result<HWND> {
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(window_proc),
             hInstance: instance.into(),
+            hIcon: LoadIconW(instance, PCWSTR(1 as *const _))?, // See build.rs
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             lpszClassName: w!("AetherVM"),
             ..Default::default()
@@ -267,6 +269,7 @@ fn create(width: u32, height: u32, shared: Arc<Shared>) -> Result<HWND> {
         TOOLBAR.set(toolbar::create(hwnd)?);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Arc::into_raw(shared) as isize);
         place_toolbar(hwnd);
+        fluent::colour_title_bar(hwnd);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         Ok(hwnd)
     }
@@ -276,10 +279,8 @@ fn run_message_loop() {
     unsafe {
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).0 > 0 {
-            if !settings_window::handle_key(&message) {
-                let _ = TranslateMessage(&message);
-                DispatchMessageW(&message);
-            }
+            let _ = TranslateMessage(&message);
+            DispatchMessageW(&message);
         }
     }
 }
@@ -328,6 +329,12 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam:
                     let flags = SWP_NOZORDER | SWP_NOACTIVATE;
                     let _ = SetWindowPos(hwnd, None, area.left, area.top, width, height, flags);
                 }
+                LRESULT(0)
+            }
+            WM_SETTINGCHANGE => {
+                // Perhaps the theme. The settings window gets its own message.
+                fluent::colour_title_bar(hwnd);
+                let _ = InvalidateRect(TOOLBAR.get(), None, false);
                 LRESULT(0)
             }
             WM_TOOL => {

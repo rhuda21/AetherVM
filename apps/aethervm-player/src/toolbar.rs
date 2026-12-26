@@ -1,8 +1,9 @@
 //! The strip of buttons beside the screen.
 
-use std::cell::Cell;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::*;
+use crate::fluent::{self, Canvas, Font, RADIUS, Rect, Theme};
+use std::cell::{Cell, RefCell};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::InvalidateRect;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -39,37 +40,36 @@ pub enum Press {
 }
 
 /// The tools with their icons in Windows' own icon font.
-const TOOLS: [(Tool, u16, PCWSTR); 10] = [
-    (Tool::FullScreen, 0xE740, w!("Full screen (Alt+Enter)")),
-    (Tool::VolumeUp, 0xE995, w!("Volume up (F12)")),
-    (Tool::VolumeDown, 0xE993, w!("Volume down (F11)")),
-    (Tool::Turn, 0xE7AD, w!("Turn the screen")),
-    (Tool::Screenshot, 0xE722, w!("Take a screenshot")),
-    (Tool::Install, 0xE710, w!("Install apps (or drop them on the screen)")),
-    (Tool::Settings, 0xE713, w!("Settings")),
-    (Tool::Back, 0xE72B, w!("Back (Esc or right click)")),
-    (Tool::Home, 0xE80F, w!("Home (middle click)")),
-    (Tool::Recent, 0xE7C4, w!("Recent apps")),
+const TOOLS: [(Tool, char, PCWSTR); 10] = [
+    (Tool::FullScreen, '\u{E740}', w!("Full screen (Alt+Enter)")),
+    (Tool::VolumeUp, '\u{E995}', w!("Volume up (F12)")),
+    (Tool::VolumeDown, '\u{E993}', w!("Volume down (F11)")),
+    (Tool::Turn, '\u{E7AD}', w!("Turn the screen")),
+    (Tool::Screenshot, '\u{E722}', w!("Take a screenshot")),
+    (Tool::Install, '\u{E710}', w!("Install apps (or drop them on the screen)")),
+    (Tool::Settings, '\u{E713}', w!("Settings")),
+    (Tool::Back, '\u{E72B}', w!("Back (Esc or right click)")),
+    (Tool::Home, '\u{E80F}', w!("Home (middle click)")),
+    (Tool::Recent, '\u{E7C4}', w!("Recent apps")),
 ];
-const ICON_FONT: PCWSTR = w!("Segoe MDL2 Assets");
 /// These many tools are at the bottom, the others at the top.
 const BOTTOM_TOOLS: usize = 3;
 
-// In units of 1/96 inch
-const WIDTH: i32 = 44;
-const BUTTON_HEIGHT: i32 = 40;
-const ICON_SIZE: i32 = 16;
+/// Lines separate the groups that start with these tools.
+const GROUPS: [Tool; 3] = [Tool::Turn, Tool::Install, Tool::Settings];
 
-const BACKGROUND: COLORREF = COLORREF(0x20_20_20);
-const HOVERED: COLORREF = COLORREF(0x3A_3A_3A);
-const PRESSED: COLORREF = COLORREF(0x55_55_55);
-const ICON: COLORREF = COLORREF(0xE6_E6_E6);
+// In units of 1/96 inch
+const WIDTH: i32 = 48;
+const BUTTON_HEIGHT: i32 = 40;
+/// Between a button's visible part and its edge
+const GAP: f32 = 3.0;
 
 thread_local! {
     // Used by the window's thread only. The numbers are positions in `TOOLS`.
     static HOVER: Cell<Option<usize>> = const { Cell::new(None) };
     static PRESS: Cell<Option<usize>> = const { Cell::new(None) };
     static TIPS: Cell<HWND> = Cell::new(HWND::default());
+    static CANVAS: RefCell<Option<Canvas>> = const { RefCell::new(None) };
 }
 
 /// Decodes a WM_TOOL message.
@@ -128,6 +128,9 @@ pub fn create(parent: HWND) -> Result<HWND> {
         for i in 0..TOOLS.len() {
             SendMessageW(tips, TTM_ADDTOOLW, WPARAM(0), LPARAM(&tip(bar, i) as *const _ as isize));
         }
+        if Theme::current().dark {
+            let _ = SetWindowTheme(tips, w!("DarkMode_Explorer"), None);
+        }
         TIPS.set(tips);
         Ok(bar)
     }
@@ -179,10 +182,12 @@ extern "system" fn toolbar_proc(bar: HWND, message: u32, w: WPARAM, l: LPARAM) -
     unsafe {
         match message {
             WM_PAINT => {
-                let mut paint = PAINTSTRUCT::default();
-                let dc = BeginPaint(bar, &mut paint);
-                draw(bar, dc);
-                let _ = EndPaint(bar, &paint);
+                let theme = Theme::current();
+                CANVAS.with_borrow_mut(|canvas| {
+                    fluent::paint(bar, canvas, Some(theme.background), |canvas| {
+                        draw(bar, canvas, &theme)
+                    });
+                });
             }
             WM_ERASEBKGND => return LRESULT(1), // WM_PAINT covers everything
             WM_SIZE => {
@@ -234,49 +239,28 @@ extern "system" fn toolbar_proc(bar: HWND, message: u32, w: WPARAM, l: LPARAM) -
     LRESULT(0)
 }
 
-unsafe fn draw(bar: HWND, dc: HDC) {
-    unsafe {
-        let fill = |area: &RECT, colour: COLORREF| {
-            SetDCBrushColor(dc, colour);
-            FillRect(dc, area, HBRUSH(GetStockObject(DC_BRUSH).0));
-        };
-        let size = scale(ICON_SIZE, GetDpiForWindow(bar));
-        let font = CreateFontW(
-            -size,
-            0,
-            0,
-            0,
-            FW_NORMAL.0 as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET.0 as u32,
-            OUT_DEFAULT_PRECIS.0 as u32,
-            CLIP_DEFAULT_PRECIS.0 as u32,
-            ANTIALIASED_QUALITY.0 as u32,
-            DEFAULT_PITCH.0 as u32,
-            ICON_FONT,
-        );
-        let old = SelectObject(dc, font);
-        SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, ICON);
-        let mut client = RECT::default();
-        let _ = GetClientRect(bar, &mut client);
-        for (i, (_, icon, _)) in TOOLS.iter().enumerate() {
-            let mut area = button(bar, i);
-            let colour = match (PRESS.get(), HOVER.get()) {
-                (Some(pressed), _) if pressed == i => PRESSED,
-                (None, Some(hovered)) if hovered == i => HOVERED,
-                _ => BACKGROUND,
-            };
-            fill(&area, colour);
-            DrawTextW(dc, &mut [*icon], &mut area, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+fn draw(bar: HWND, canvas: &Canvas, theme: &Theme) {
+    let scale = 96.0 / unsafe { GetDpiForWindow(bar) } as f32;
+    for (i, &(tool, icon, _)) in TOOLS.iter().enumerate() {
+        let RECT { left, top, right, bottom } = button(bar, i);
+        let [x, y, width, height] =
+            [left, top, right - left, bottom - top].map(|length| length as f32 * scale);
+        let area = Rect::new(x, y, width, height);
+        let visible = area.grow(-GAP);
+        let mut colour = theme.text;
+        match (PRESS.get(), HOVER.get()) {
+            (Some(pressed), _) if pressed == i => {
+                canvas.fill(visible, RADIUS, theme.subtle_pressed);
+                colour = theme.text_secondary;
+            }
+            (None, Some(hovered)) if hovered == i => {
+                canvas.fill(visible, RADIUS, theme.subtle_hovered);
+            }
+            _ => {}
         }
-        let (above, below) = (TOOLS.len() - BOTTOM_TOOLS - 1, TOOLS.len() - BOTTOM_TOOLS);
-        let gap =
-            RECT { top: button(bar, above).bottom, bottom: button(bar, below).top, ..client };
-        fill(&gap, BACKGROUND);
-        SelectObject(dc, old);
-        let _ = DeleteObject(font);
+        if GROUPS.contains(&tool) {
+            canvas.fill(Rect::new(x + 12.0, y - 0.5, width - 24.0, 1.0), 0.0, theme.divider);
+        }
+        canvas.icon(icon, area, Font::Icon, colour);
     }
 }

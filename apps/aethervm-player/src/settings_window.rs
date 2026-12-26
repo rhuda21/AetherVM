@@ -1,226 +1,573 @@
 //! The window in which the user changes the settings.
 
+use crate::fluent::{self, Align, Canvas, Font, RADIUS, Rect, Theme};
 use crate::settings::{self, Settings};
+use aethervm_core::VirtualMachine;
 use std::cell::RefCell;
 use std::path::PathBuf;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-use windows::Win32::UI::HiDpi::{
-    AdjustWindowRectExForDpi, GetDpiForWindow, SystemParametersInfoForDpi,
-};
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{HSTRING, Result, w};
+use windows::core::{HSTRING, PCWSTR, Result, w};
 
 const SCREENS: [((u32, u32), &str); 6] = [
-    ((720, 1280), "phone"),
-    ((900, 1600), "phone"),
-    ((1080, 1920), "phone, sharper but slower"),
-    ((1280, 720), "tablet"),
-    ((1600, 900), "tablet"),
-    ((1920, 1080), "tablet, sharper but slower"),
+    ((720, 1280), "Phone"),
+    ((900, 1600), "Phone"),
+    ((1080, 1920), "Phone"),
+    ((1280, 720), "Tablet"),
+    ((1600, 900), "Tablet"),
+    ((1920, 1080), "Tablet"),
 ];
 const MEMORY_SIZES: [u32; 5] = [2, 3, 4, 6, 8];
-const DENSITIES: [u32; 6] = [160, 200, 240, 320, 400, 480];
+const DENSITIES: [(u32, &str); 5] =
+    [(160, "Smallest"), (240, "Small"), (320, "Medium"), (400, "Large"), (480, "Largest")];
 
 // In units of 1/96 inch
-const MARGIN: i32 = 16;
-const ROW: i32 = 36;
-const LABEL_WIDTH: i32 = 120;
-const BOX_WIDTH: i32 = 250;
-const CONTROL_HEIGHT: i32 = 26;
-const BUTTON_WIDTH: i32 = 90;
-
-const ROWS: [&str; 5] =
-    ["Processor cores", "Memory", "Screen", "Text and icon size", "Graphics"];
+const WIDTH: f32 = 760.0;
+const HEIGHT: f32 = 400.0;
+/// The width of the list of tabs
+const TABS_WIDTH: f32 = 188.0;
+const TAB_HEIGHT: f32 = 36.0;
+/// Where the cards start
+const LEFT: f32 = TABS_WIDTH + MARGIN;
+const MARGIN: f32 = 24.0;
+const CARD_HEIGHT: f32 = 64.0;
+/// How far a card's contents are from its sides
+const INSET: f32 = 16.0;
+const BOX: (f32, f32) = (188.0, 32.0);
+const SLIDER_WIDTH: f32 = 188.0;
+const THUMB: f32 = 10.0;
+const SWITCH: (f32, f32) = (40.0, 20.0);
+const OPTION_HEIGHT: f32 = 36.0;
+const FOOTER: f32 = HEIGHT - 48.0;
 
 /// Something to choose, with how it is shown.
 type Choices<T> = Vec<(T, String)>;
 
-struct State {
-    window: HWND,
-    boxes: [HWND; ROWS.len()],
-    cores: Choices<u32>,
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Tab {
+    Performance,
+    Display,
+}
+
+/// The tabs with their icon and title.
+const TABS: [(Tab, char, &str); 2] =
+    [(Tab::Performance, '\u{EC4A}', "Performance"), (Tab::Display, '\u{E7F4}', "Display")];
+
+/// What the user can operate, in the order of the Tab key.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Control {
+    Tab(Tab),
+    Cores,
+    Memory,
+    Graphics,
+    Screen,
+    Density,
+    Later,
+    Restart,
+}
+
+const CONTROLS: [Control; 9] = [
+    Control::Tab(Tab::Performance),
+    Control::Tab(Tab::Display),
+    Control::Cores,
+    Control::Memory,
+    Control::Graphics,
+    Control::Screen,
+    Control::Density,
+    Control::Later,
+    Control::Restart,
+];
+
+/// The cards with their tab, position, icon, title and explanation.
+/// The icons exist in the icon fonts of both Windows 10 and 11.
+const CARDS: [(Tab, Control, f32, char, &str, &str); 5] = [
+    (Tab::Performance, Control::Cores, 64.0, '\u{E950}', "Processor cores", "More cores help with heavy games"),
+    (Tab::Performance, Control::Memory, 132.0, '\u{E964}', "Memory", "Taken from Windows while Android runs"),
+    (Tab::Performance, Control::Graphics, 200.0, '\u{F211}', "Graphics card", "Turn off only if the picture is wrong"),
+    (Tab::Display, Control::Screen, 64.0, '\u{E8EA}', "Screen", "Larger is sharper but slower"),
+    (Tab::Display, Control::Density, 132.0, '\u{E8E9}', "Text and icon size", "How large everything looks"),
+];
+
+/// Something under the mouse.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Target {
+    Control(Control),
+    /// A line of the open list
+    Option(usize),
+}
+
+/// What an action asks of the window.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Outcome {
+    Nothing,
+    Close,
+    Save { restart: bool },
+}
+
+/// The window's contents, independent of Windows.
+struct Page {
+    saved: Settings,
+    now: Settings,
+    most_cores: u32,
     memory: Choices<u32>,
     screens: Choices<(u32, u32)>,
     densities: Choices<Option<u32>>,
-    graphics: Choices<bool>,
-    saved: Settings,
-    path: PathBuf,
-    /// Learns that Android should start again.
-    restart: fn(HWND),
-    font: HFONT,
+    tab: Tab,
+    /// The control whose list is open, and the line the keyboard is at.
+    open: Option<(Control, usize)>,
+    hovered: Option<Target>,
+    pressed: Option<Target>,
+    focus: Control,
+    /// Whether the user operates the window with the keyboard.
+    show_focus: bool,
 }
 
-thread_local! {
-    // Used by the window's thread only.
-    static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
-}
-
-/// Shows the settings stored at `path`. `restart` is called with `owner` if the user wants to use
-/// changed settings at once.
-pub fn open(owner: HWND, path: PathBuf, restart: fn(HWND)) -> Result<()> {
-    if let Some(window) = STATE.with_borrow(|state| state.as_ref().map(|state| state.window)) {
-        let _ = unsafe { SetForegroundWindow(window) };
-        return Ok(());
-    }
-    let saved = Settings::load(&path);
-    unsafe {
-        let instance = GetModuleHandleW(None)?;
-        let class = WNDCLASSW {
-            lpfnWndProc: Some(settings_proc),
-            hInstance: instance.into(),
-            hCursor: LoadCursorW(None, IDC_ARROW)?,
-            hbrBackground: HBRUSH((COLOR_BTNFACE.0 + 1) as isize as *mut _),
-            lpszClassName: w!("AetherVM settings"),
-            ..Default::default()
-        };
-        RegisterClassW(&class);
-
-        let dpi = GetDpiForWindow(owner);
-        let scale = |length: i32| length * dpi as i32 / 96;
-        let width = scale(3 * MARGIN + LABEL_WIDTH + BOX_WIDTH);
-        let height = scale(3 * MARGIN + (ROWS.len() as i32 + 1) * ROW + CONTROL_HEIGHT);
-        let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
-        let mut outer = RECT { left: 0, top: 0, right: width, bottom: height };
-        AdjustWindowRectExForDpi(&mut outer, style, false, WS_EX_DLGMODALFRAME, dpi)?;
-        let (outer_width, outer_height) = (outer.right - outer.left, outer.bottom - outer.top);
-        let (x, y) = centre(owner, outer_width, outer_height);
-        let window = CreateWindowExW(
-            WS_EX_DLGMODALFRAME,
-            w!("AetherVM settings"),
-            w!("AetherVM settings"),
-            style,
-            x,
-            y,
-            outer_width,
-            outer_height,
-            owner,
-            None,
-            instance,
-            None,
-        )?;
-
-        let mut metrics =
-            NONCLIENTMETRICSW { cbSize: size_of::<NONCLIENTMETRICSW>() as u32, ..Default::default() };
-        SystemParametersInfoForDpi(
-            SPI_GETNONCLIENTMETRICS.0,
-            metrics.cbSize,
-            Some(&mut metrics as *mut _ as *mut _),
-            0,
-            dpi,
-        )?;
-        let font = CreateFontIndirectW(&metrics.lfMessageFont);
-
-        let add = |class, text: &str, style: WINDOW_STYLE, id: i32, area: [i32; 4]| {
-            let [x, y, width, height] = area.map(scale);
-            let control = CreateWindowExW(
-                WINDOW_EX_STYLE(0),
-                class,
-                &HSTRING::from(text),
-                WS_CHILD | WS_VISIBLE | style,
-                x,
-                y,
-                width,
-                height,
-                window,
-                HMENU(id as isize as *mut _),
-                instance,
-                None,
-            )?;
-            SendMessageW(control, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
-            Result::Ok(control)
-        };
-        let mut boxes = [HWND::default(); ROWS.len()];
-        for (i, label) in ROWS.iter().enumerate() {
-            let y = MARGIN + i as i32 * ROW;
-            add(w!("STATIC"), label, WINDOW_STYLE(0), -1, [MARGIN, y + 4, LABEL_WIDTH, 20])?;
-            let style = WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWNLIST as u32);
-            let area = [2 * MARGIN + LABEL_WIDTH, y, BOX_WIDTH, 300]; // Includes the open list
-            boxes[i] = add(w!("COMBOBOX"), "", style, -1, area)?;
-        }
-        let y = MARGIN + ROWS.len() as i32 * ROW;
-        let note = "Changes take effect when Android starts again.";
-        let whole = LABEL_WIDTH + MARGIN + BOX_WIDTH;
-        add(w!("STATIC"), note, WINDOW_STYLE(0), -1, [MARGIN, y + 4, whole, 20])?;
-        let y = y + ROW + MARGIN;
-        let right = MARGIN + whole;
-        for (text, id, style, x) in [
-            ("Save", IDOK.0, BS_DEFPUSHBUTTON, right - 2 * BUTTON_WIDTH - 8),
-            ("Cancel", IDCANCEL.0, BS_PUSHBUTTON, right - BUTTON_WIDTH),
-        ] {
-            let style = WS_TABSTOP | WINDOW_STYLE(style as u32);
-            add(w!("BUTTON"), text, style, id, [x, y, BUTTON_WIDTH, CONTROL_HEIGHT])?;
-        }
-
-        let state = State {
-            window,
-            boxes,
-            cores: with_current(
-                (1..=settings::host_threads().min(aethervm_core::VirtualMachine::MAX_CPUS))
-                    .map(|cores| (cores, cores.to_string()))
-                    .collect(),
-                saved.cores,
-                |cores| cores.to_string(),
-            ),
+impl Page {
+    fn new(saved: Settings, host_threads: u32, host_memory: u32) -> Self {
+        let screen = |(w, h), kind| format!("{kind}, {w} × {h}");
+        Self {
+            most_cores: host_threads.min(VirtualMachine::MAX_CPUS).max(saved.cores),
             memory: with_current(
                 // Windows needs some memory too.
-                (MEMORY_SIZES.into_iter().filter(|&size| size == 2 || 2 * size <= host_memory()))
+                (MEMORY_SIZES.into_iter().filter(|&size| size == 2 || 2 * size <= host_memory))
                     .map(|size| (size, format!("{size} GB")))
                     .collect(),
                 saved.memory_gb,
                 |size| format!("{size} GB"),
             ),
             screens: with_current(
-                SCREENS
-                    .into_iter()
-                    .map(|((w, h), kind)| ((w, h), format!("{w} × {h} ({kind})")))
-                    .collect(),
+                SCREENS.map(|(size, kind)| (size, screen(size, kind))).into(),
                 saved.screen,
-                |(w, h)| format!("{w} × {h}"),
+                |size| screen(size, "Custom"),
             ),
             densities: with_current(
                 std::iter::once((None, "Automatic".into()))
-                    .chain(DENSITIES.map(|dpi| (Some(dpi), describe_density(dpi))))
+                    .chain(DENSITIES.map(|(density, name)| (Some(density), name.into())))
                     .collect(),
                 saved.density,
-                |dpi| dpi.map(describe_density).unwrap_or_default(),
+                |density| format!("{} dpi", density.unwrap_or_default()),
             ),
-            graphics: vec![
-                (true, "Graphics card (fast)".into()),
-                (false, "Processor (slow, if there are problems)".into()),
-            ],
+            now: saved.clone(),
             saved,
-            path,
-            restart,
-            font,
+            tab: Tab::Performance,
+            open: None,
+            hovered: None,
+            pressed: None,
+            focus: Control::Tab(Tab::Performance),
+            show_focus: false,
+        }
+    }
+
+    fn is_changed(&self) -> bool {
+        self.now != self.saved
+    }
+
+    /// Whether the user can operate a control now.
+    fn is_enabled(&self, control: Control) -> bool {
+        match control {
+            Control::Tab(_) => true,
+            Control::Later | Control::Restart => self.is_changed(),
+            _ => CARDS.iter().any(|card| card.0 == self.tab && card.1 == control),
+        }
+    }
+
+    /// The lines of a control's list and which one is selected.
+    fn list(&self, control: Control) -> Option<(Vec<&str>, usize)> {
+        fn lines<'a, T: PartialEq>(choices: &'a Choices<T>, now: &T) -> (Vec<&'a str>, usize) {
+            let selected = choices.iter().position(|(value, _)| value == now).unwrap_or(0);
+            (choices.iter().map(|(_, text)| text.as_str()).collect(), selected)
+        }
+        match control {
+            Control::Memory => Some(lines(&self.memory, &self.now.memory_gb)),
+            Control::Screen => Some(lines(&self.screens, &self.now.screen)),
+            Control::Density => Some(lines(&self.densities, &self.now.density)),
+            _ => None,
+        }
+    }
+
+    fn select(&mut self, control: Control, line: usize) {
+        match control {
+            Control::Memory => self.now.memory_gb = self.memory[line].0,
+            Control::Screen => self.now.screen = self.screens[line].0,
+            Control::Density => self.now.density = self.densities[line].0,
+            _ => {}
+        }
+    }
+
+    /// Where a control is.
+    fn area(control: Control) -> Rect {
+        let right = WIDTH - MARGIN - INSET;
+        let on_card = |width: f32, height: f32| {
+            let top = CARDS.iter().find(|card| card.1 == control).map_or(0.0, |card| card.2);
+            Rect::new(right - width, top + (CARD_HEIGHT - height) / 2.0, width, height)
         };
-        fill(boxes[0], &state.cores, state.saved.cores);
-        fill(boxes[1], &state.memory, state.saved.memory_gb);
-        fill(boxes[2], &state.screens, state.saved.screen);
-        fill(boxes[3], &state.densities, state.saved.density);
-        fill(boxes[4], &state.graphics, state.saved.use_gpu);
-        STATE.set(Some(state));
-        let _ = ShowWindow(window, SW_SHOW);
-        let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(boxes[0]);
-        Ok(())
+        match control {
+            Control::Tab(tab) => {
+                let y = 12.0 + tab as usize as f32 * (TAB_HEIGHT + 4.0);
+                Rect::new(8.0, y, TABS_WIDTH - 16.0, TAB_HEIGHT)
+            }
+            Control::Cores => on_card(SLIDER_WIDTH, BOX.1),
+            Control::Graphics => on_card(SWITCH.0, SWITCH.1),
+            Control::Memory | Control::Screen | Control::Density => on_card(BOX.0, BOX.1),
+            Control::Later => Rect::new(WIDTH - MARGIN - 296.0, FOOTER, 144.0, 32.0),
+            Control::Restart => Rect::new(WIDTH - MARGIN - 144.0, FOOTER, 144.0, 32.0),
+        }
+    }
+
+    /// Where the open list is: with the selected line over its control, if the window has room.
+    fn list_area(&self) -> Option<Rect> {
+        let (control, _) = self.open?;
+        let (lines, selected) = self.list(control)?;
+        let place = Self::area(control);
+        let height = lines.len() as f32 * OPTION_HEIGHT + 8.0;
+        let y = place.y - 6.0 - selected as f32 * OPTION_HEIGHT;
+        let y = y.min(HEIGHT - 8.0 - height).max(8.0);
+        Some(Rect::new(place.x - 4.0, y, place.width + 8.0, height))
+    }
+
+    fn option_area(list: Rect, line: usize) -> Rect {
+        let y = list.y + 4.0 + line as f32 * OPTION_HEIGHT;
+        Rect::new(list.x + 4.0, y + 1.0, list.width - 8.0, OPTION_HEIGHT - 2.0)
+    }
+
+    fn target_at(&self, point: (f32, f32)) -> Option<Target> {
+        if let Some((control, _)) = self.open {
+            let (list, count) = (self.list_area()?, self.list(control)?.0.len());
+            let line = (0..count).find(|&line| Self::option_area(list, line).contains(point));
+            return line.map(Target::Option);
+        }
+        CONTROLS
+            .into_iter()
+            .find(|&control| {
+                // Easier to hit than they look
+                let more = if control == Control::Graphics { 8.0 } else { 0.0 };
+                self.is_enabled(control) && Self::area(control).grow(more).contains(point)
+            })
+            .map(Target::Control)
+    }
+
+    /// Where the middle of the slider's thumb is.
+    fn thumb(&self) -> f32 {
+        let area = Self::area(Control::Cores);
+        let steps = (self.most_cores - 1).max(1) as f32;
+        area.x + THUMB + (self.now.cores - 1) as f32 / steps * (area.width - 2.0 * THUMB)
+    }
+
+    fn slide_to(&mut self, x: f32) {
+        let area = Self::area(Control::Cores);
+        let position = ((x - area.x - THUMB) / (area.width - 2.0 * THUMB)).clamp(0.0, 1.0);
+        self.now.cores = 1 + (position * (self.most_cores - 1) as f32).round() as u32;
+    }
+
+    fn move_mouse(&mut self, point: (f32, f32)) {
+        self.hovered = self.target_at(point);
+        if self.pressed == Some(Target::Control(Control::Cores)) {
+            self.slide_to(point.0);
+        }
+    }
+
+    fn press(&mut self, point: (f32, f32)) {
+        self.show_focus = false;
+        self.pressed = self.target_at(point);
+        match self.pressed {
+            Some(Target::Control(control)) => {
+                self.focus = control;
+                if control == Control::Cores {
+                    self.slide_to(point.0);
+                }
+            }
+            None if self.list_area().is_some_and(|list| !list.contains(point)) => self.open = None,
+            _ => {}
+        }
+    }
+
+    fn release(&mut self, point: (f32, f32)) -> Outcome {
+        let pressed = self.pressed.take();
+        self.hovered = self.target_at(point);
+        if pressed != self.hovered {
+            return Outcome::Nothing;
+        }
+        match pressed {
+            Some(Target::Control(control)) => self.activate(control),
+            Some(Target::Option(line)) => {
+                if let Some((control, _)) = self.open.take() {
+                    self.select(control, line);
+                }
+                Outcome::Nothing
+            }
+            None => Outcome::Nothing,
+        }
+    }
+
+    fn activate(&mut self, control: Control) -> Outcome {
+        match control {
+            _ if !self.is_enabled(control) => {}
+            Control::Tab(tab) => self.tab = tab,
+            Control::Cores => {}
+            Control::Graphics => self.now.use_gpu ^= true,
+            Control::Memory | Control::Screen | Control::Density => {
+                self.open = self.list(control).map(|(_, selected)| (control, selected));
+            }
+            Control::Later => return Outcome::Save { restart: false },
+            Control::Restart => return Outcome::Save { restart: true },
+        }
+        Outcome::Nothing
+    }
+
+    /// Handles a key. `back` tells whether Shift is held.
+    fn press_key(&mut self, key: VIRTUAL_KEY, back: bool) -> Outcome {
+        let step: isize = match key {
+            VK_UP | VK_LEFT => -1,
+            VK_DOWN | VK_RIGHT => 1,
+            _ => 0,
+        };
+        let activates = matches!(key, VK_RETURN | VK_SPACE);
+        if let Some((control, line)) = self.open {
+            let count = self.list(control).map_or(1, |(lines, _)| lines.len());
+            self.open = match key {
+                VK_ESCAPE | VK_TAB => None,
+                _ if activates => {
+                    self.select(control, line);
+                    None
+                }
+                _ => Some((control, line.saturating_add_signed(step).min(count - 1))),
+            };
+            return Outcome::Nothing;
+        }
+        match key {
+            VK_ESCAPE => return Outcome::Close,
+            VK_TAB => {
+                // Arrows move between the tabs, so only the current one counts.
+                let usable: Vec<_> = CONTROLS
+                    .into_iter()
+                    .filter(|&control| self.is_enabled(control))
+                    .filter(|control| !matches!(control, Control::Tab(tab) if *tab != self.tab))
+                    .collect();
+                let at = usable.iter().position(|&control| control == self.focus).unwrap_or(0);
+                // The first press only shows where the focus is.
+                let step = match (self.show_focus, back) {
+                    (false, _) => 0,
+                    (true, false) => 1,
+                    (true, true) => usable.len() - 1,
+                };
+                self.focus = usable[(at + step) % usable.len()];
+            }
+            _ if activates => {
+                self.show_focus = true;
+                return self.activate(self.focus);
+            }
+            _ if step != 0 && matches!(self.focus, Control::Tab(_)) => {
+                let line = (self.tab as usize).saturating_add_signed(step).min(TABS.len() - 1);
+                self.tab = TABS[line].0;
+                self.focus = Control::Tab(self.tab);
+            }
+            _ if step != 0 && self.focus == Control::Cores => {
+                // Up means more here.
+                let step = if key == VK_UP || key == VK_RIGHT { 1 } else { -1 };
+                let cores = self.now.cores.saturating_add_signed(step);
+                self.now.cores = cores.clamp(1, self.most_cores);
+            }
+            _ if step != 0 => {
+                if let Some((lines, selected)) = self.list(self.focus) {
+                    let line = selected.saturating_add_signed(step).min(lines.len() - 1);
+                    self.select(self.focus, line);
+                }
+            }
+            _ => return Outcome::Nothing,
+        }
+        self.show_focus = true;
+        Outcome::Nothing
+    }
+
+    fn draw(&self, canvas: &Canvas, theme: &Theme) {
+        let left = Align::Left;
+        // Its other corners are outside the window.
+        let layer = Rect::new(TABS_WIDTH, 0.0, WIDTH, HEIGHT + 10.0);
+        canvas.fill(layer, 8.0, theme.layer);
+        canvas.outline(layer, 8.0, 1.0, theme.card_edge);
+        for (tab, icon, title) in TABS {
+            self.draw_tab(tab, icon, title, canvas, theme);
+        }
+        let title = Rect::new(LEFT, 12.0, WIDTH - LEFT, 40.0);
+        canvas.text(TABS[self.tab as usize].2, title, Font::Title, left, theme.text);
+        for (_, control, y, icon, title, explanation) in
+            CARDS.into_iter().filter(|card| card.0 == self.tab)
+        {
+            let card = Rect::new(LEFT, y, WIDTH - LEFT - MARGIN, CARD_HEIGHT);
+            canvas.fill(card, RADIUS, theme.card);
+            canvas.outline(card, RADIUS, 1.0, theme.card_edge);
+            let icon_area = Rect::new(card.x + INSET, y, 20.0, CARD_HEIGHT);
+            canvas.icon(icon, icon_area, Font::LargeIcon, theme.text);
+            let text = Rect::new(card.x + 56.0, y + 12.0, 260.0, 20.0);
+            canvas.text(title, text, Font::Body, left, theme.text);
+            let text = Rect { y: y + 34.0, height: 16.0, ..text };
+            canvas.text(explanation, text, Font::Caption, left, theme.text_secondary);
+            match control {
+                Control::Cores => self.draw_slider(canvas, theme),
+                Control::Graphics => self.draw_switch(canvas, theme),
+                _ => self.draw_box(control, canvas, theme),
+            }
+        }
+        let note = if self.is_changed() { "Android has to restart" } else { "Everything is saved" };
+        let area = Rect::new(LEFT, FOOTER, 220.0, 32.0);
+        canvas.text(note, area, Font::Caption, left, theme.text_secondary);
+        self.draw_button(Control::Later, "Save for later", canvas, theme);
+        self.draw_button(Control::Restart, "Save and restart", canvas, theme);
+        if self.show_focus && self.open.is_none() {
+            let gap = if matches!(self.focus, Control::Tab(_)) { 2.0 } else { 4.0 };
+            canvas.outline(Self::area(self.focus).grow(gap), RADIUS + gap, 2.0, theme.text);
+        }
+        self.draw_list(canvas, theme);
+    }
+
+    fn fill_for(&self, control: Control, theme: &Theme) -> Colours {
+        let target = Some(Target::Control(control));
+        if self.pressed == target {
+            Colours { fill: theme.control_pressed, text: theme.text_secondary }
+        } else if self.hovered == target && self.pressed.is_none() {
+            Colours { fill: theme.control_hovered, text: theme.text }
+        } else {
+            Colours { fill: theme.control, text: theme.text }
+        }
+    }
+
+    fn draw_tab(&self, tab: Tab, icon: char, title: &str, canvas: &Canvas, theme: &Theme) {
+        let area = Self::area(Control::Tab(tab));
+        let target = Some(Target::Control(Control::Tab(tab)));
+        if self.pressed == target {
+            canvas.fill(area, RADIUS, theme.subtle_pressed);
+        } else if self.hovered == target || self.tab == tab {
+            canvas.fill(area, RADIUS, theme.subtle_hovered);
+        }
+        if self.tab == tab {
+            let mark = Rect::new(area.x, area.y + (area.height - 16.0) / 2.0, 3.0, 16.0);
+            canvas.fill(mark, 1.5, theme.accent);
+        }
+        canvas.icon(icon, Rect { width: 44.0, ..area }, Font::Icon, theme.text);
+        let text = Rect { x: area.x + 44.0, width: area.width - 48.0, ..area };
+        canvas.text(title, text, Font::Body, Align::Left, theme.text);
+    }
+
+    fn draw_box(&self, control: Control, canvas: &Canvas, theme: &Theme) {
+        let Some((lines, selected)) = self.list(control) else { return };
+        let area = Self::area(control);
+        let colours = self.fill_for(control, theme);
+        canvas.fill(area, RADIUS, colours.fill);
+        canvas.outline(area, RADIUS, 1.0, theme.control_edge);
+        let text = Rect { x: area.x + 11.0, width: area.width - 40.0, ..area };
+        canvas.text(lines[selected], text, Font::Body, Align::Left, colours.text);
+        let arrow = Rect { x: area.right() - 32.0, width: 32.0, ..area };
+        canvas.icon('\u{E70D}', arrow, Font::SmallIcon, theme.text_secondary);
+    }
+
+    fn draw_slider(&self, canvas: &Canvas, theme: &Theme) {
+        let area = Self::area(Control::Cores);
+        let (thumb, middle) = (self.thumb(), area.y + area.height / 2.0);
+        let rail = Rect::new(area.x, middle - 2.0, area.width, 4.0);
+        canvas.fill(rail, 2.0, theme.strong_edge);
+        canvas.fill(Rect { width: thumb - area.x, ..rail }, 2.0, theme.accent);
+        canvas.circle((thumb, middle), THUMB + 1.0, theme.control_edge);
+        canvas.circle((thumb, middle), THUMB, theme.thumb);
+        let target = Some(Target::Control(Control::Cores));
+        let dot = match () {
+            _ if self.pressed == target => 5.0,
+            _ if self.hovered == target => 7.0,
+            _ => 6.0,
+        };
+        canvas.circle((thumb, middle), dot, theme.accent);
+        let value = Rect { x: area.x - 52.0, width: 40.0, ..area };
+        let cores = self.now.cores.to_string();
+        canvas.text(&cores, value, Font::Body, Align::Right, theme.text);
+    }
+
+    fn draw_switch(&self, canvas: &Canvas, theme: &Theme) {
+        let area = Self::area(Control::Graphics);
+        let target = Some(Target::Control(Control::Graphics));
+        let knob = if self.hovered == target { 7.0 } else { 6.0 };
+        let middle = area.y + area.height / 2.0;
+        let (text, x, colour) = if self.now.use_gpu {
+            canvas.fill(area, area.height / 2.0, theme.accent);
+            ("On", area.right() - 10.0, theme.on_accent)
+        } else {
+            canvas.fill(area, area.height / 2.0, theme.control);
+            canvas.outline(area, area.height / 2.0 - 0.5, 1.0, theme.strong_edge);
+            ("Off", area.x + 10.0, theme.text_secondary)
+        };
+        canvas.circle((x, middle), knob, colour);
+        let label = Rect { x: area.x - 52.0, width: 40.0, ..area };
+        canvas.text(text, label, Font::Body, Align::Right, theme.text);
+    }
+
+    fn draw_button(&self, control: Control, text: &str, canvas: &Canvas, theme: &Theme) {
+        let area = Self::area(control);
+        let mut colours = self.fill_for(control, theme);
+        let (enabled, main) = (self.is_enabled(control), control == Control::Restart);
+        if main {
+            let opacity = match () {
+                _ if self.pressed == Some(Target::Control(control)) => 0xCC,
+                _ if self.hovered == Some(Target::Control(control)) => 0xE6,
+                _ => 0xFF,
+            };
+            let fill = theme.accent & 0x00FF_FFFF | opacity << 24;
+            colours = Colours { fill, text: theme.on_accent };
+        }
+        if !enabled {
+            colours = if main {
+                Colours { fill: theme.accent_disabled, text: theme.on_accent_disabled }
+            } else {
+                Colours { fill: theme.control_pressed, text: theme.text_disabled }
+            };
+        }
+        canvas.fill(area, RADIUS, colours.fill);
+        if !main {
+            canvas.outline(area, RADIUS, 1.0, theme.control_edge);
+        }
+        canvas.text(text, area, Font::Body, Align::Centre, colours.text);
+    }
+
+    fn draw_list(&self, canvas: &Canvas, theme: &Theme) {
+        let Some((control, at)) = self.open else { return };
+        let (Some(list), Some((lines, selected))) = (self.list_area(), self.list(control)) else {
+            return;
+        };
+        // A soft shadow
+        for i in 1..=8 {
+            let shadow = list.grow(i as f32);
+            let shadow = Rect { y: shadow.y + 3.0, ..shadow };
+            canvas.fill(shadow, 8.0 + i as f32, 0x0800_0000);
+        }
+        canvas.fill(list, 8.0, theme.flyout);
+        canvas.outline(list, 8.0, 1.0, theme.control_edge);
+        for (line, text) in lines.into_iter().enumerate() {
+            let area = Self::option_area(list, line);
+            let target = Some(Target::Option(line));
+            if self.pressed == target {
+                canvas.fill(area, RADIUS, theme.subtle_pressed);
+            } else if self.hovered == target || line == selected {
+                canvas.fill(area, RADIUS, theme.subtle_hovered);
+            }
+            if line == selected {
+                let mark = Rect::new(area.x, area.y + (area.height - 16.0) / 2.0, 3.0, 16.0);
+                canvas.fill(mark, 1.5, theme.accent);
+            }
+            if self.show_focus && line == at {
+                canvas.outline(area, RADIUS, 2.0, theme.text);
+            }
+            let text_area = Rect { x: area.x + 11.0, width: area.width - 16.0, ..area };
+            canvas.text(text, text_area, Font::Body, Align::Left, theme.text);
+        }
     }
 }
 
-/// Handles keys like Tab and Enter in the window. Returns whether the message was one of them.
-pub fn handle_key(message: &MSG) -> bool {
-    let window = STATE.with_borrow(|state| state.as_ref().map(|state| state.window));
-    window.is_some_and(|window| unsafe { IsDialogMessageW(window, message).as_bool() })
-}
-
-fn describe_density(dpi: u32) -> String {
-    let hint = match dpi {
-        160 => " (smallest)",
-        480 => " (largest)",
-        _ => "",
-    };
-    format!("{dpi} dpi{hint}")
+struct Colours {
+    fill: fluent::Colour,
+    text: fluent::Colour,
 }
 
 /// Adds the current value to the choices if the user has set an unusual one in the file.
@@ -235,20 +582,69 @@ fn with_current<T: PartialEq + Copy>(
     choices
 }
 
-fn fill<T: PartialEq>(list: HWND, choices: &Choices<T>, current: T) {
-    unsafe {
-        for (_, text) in choices {
-            let text = HSTRING::from(text);
-            SendMessageW(list, CB_ADDSTRING, WPARAM(0), LPARAM(text.as_ptr() as isize));
-        }
-        let selected = choices.iter().position(|(value, _)| *value == current).unwrap_or(0);
-        SendMessageW(list, CB_SETCURSEL, WPARAM(selected), LPARAM(0));
-    }
+struct State {
+    window: HWND,
+    owner: HWND,
+    page: Page,
+    path: PathBuf,
+    /// Learns that Android should start again.
+    restart: fn(HWND),
+    canvas: Option<Canvas>,
+    /// Whether Windows draws the background.
+    mica: bool,
 }
 
-fn chosen<T: Copy>(list: HWND, choices: &Choices<T>, otherwise: T) -> T {
-    let selected = unsafe { SendMessageW(list, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0 };
-    choices.get(selected as usize).map_or(otherwise, |(value, _)| *value)
+thread_local! {
+    // Used by the window's thread only.
+    static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
+}
+
+/// Shows the settings stored at `path`. `restart` is called with `owner` if the user wants to use
+/// changed settings at once.
+pub fn open(owner: HWND, path: PathBuf, restart: fn(HWND)) -> Result<()> {
+    if let Some(window) = STATE.with_borrow(|state| state.as_ref().map(|state| state.window)) {
+        let _ = unsafe { SetForegroundWindow(window) };
+        return Ok(());
+    }
+    let page = Page::new(Settings::load(&path), settings::host_threads(), host_memory());
+    unsafe {
+        let instance = GetModuleHandleW(None)?;
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(settings_proc),
+            hInstance: instance.into(),
+            hIcon: LoadIconW(instance, PCWSTR(1 as *const _))?, // See build.rs
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            lpszClassName: w!("AetherVM settings"),
+            ..Default::default()
+        };
+        RegisterClassW(&class);
+
+        let dpi = GetDpiForWindow(owner);
+        let [width, height] = [WIDTH, HEIGHT].map(|length| (length * dpi as f32 / 96.0) as i32);
+        let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
+        let mut outer = RECT { left: 0, top: 0, right: width, bottom: height };
+        AdjustWindowRectExForDpi(&mut outer, style, false, WINDOW_EX_STYLE(0), dpi)?;
+        let (width, height) = (outer.right - outer.left, outer.bottom - outer.top);
+        let (x, y) = centre(owner, width, height);
+        let window = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("AetherVM settings"),
+            w!("AetherVM settings"),
+            style,
+            x,
+            y,
+            width,
+            height,
+            owner,
+            None,
+            instance,
+            None,
+        )?;
+        let mica = fluent::use_mica(window);
+        STATE.set(Some(State { window, owner, page, path, restart, canvas: None, mica }));
+        let _ = ShowWindow(window, SW_SHOW);
+        Ok(())
+    }
 }
 
 /// The host's memory in GB.
@@ -279,58 +675,177 @@ unsafe fn centre(other: HWND, width: i32, height: i32) -> (i32, i32) {
     }
 }
 
-/// Stores the user's choices. Returns whether they differ from before, or `None` on failure.
-fn save() -> Option<bool> {
-    let (window, result) = STATE.with_borrow(|state| {
-        let state = state.as_ref()?;
-        let old = &state.saved;
-        let new = Settings {
-            cores: chosen(state.boxes[0], &state.cores, old.cores),
-            memory_gb: chosen(state.boxes[1], &state.memory, old.memory_gb),
-            screen: chosen(state.boxes[2], &state.screens, old.screen),
-            density: chosen(state.boxes[3], &state.densities, old.density),
-            use_gpu: chosen(state.boxes[4], &state.graphics, old.use_gpu),
-        };
-        Some((state.window, new.save(&state.path).map(|()| new != *old)))
-    })?;
-    match result {
-        Ok(changed) => Some(changed),
-        Err(e) => {
-            let text = HSTRING::from(format!("The settings cannot be saved: {e}"));
-            unsafe { MessageBoxW(window, &text, w!("AetherVM"), MB_OK | MB_ICONWARNING) };
-            None
+/// Lets `change` work on the page, and draws it again.
+fn with_page(change: impl FnOnce(&mut Page) -> Outcome) -> Outcome {
+    STATE.with_borrow_mut(|state| {
+        let Some(state) = state else { return Outcome::Nothing };
+        let _ = unsafe { InvalidateRect(state.window, None, false) };
+        change(&mut state.page)
+    })
+}
+
+/// Must not be called while the state is borrowed, as this sends messages to the window.
+fn carry_out(window: HWND, outcome: Outcome) {
+    let restart = match outcome {
+        Outcome::Nothing => return,
+        Outcome::Close => None,
+        Outcome::Save { restart } => {
+            let result = STATE.with_borrow(|state| {
+                let state = state.as_ref()?;
+                Some((state.page.now.save(&state.path), state.restart, state.owner))
+            });
+            let Some((result, action, owner)) = result else { return };
+            if let Err(e) = result {
+                let text = HSTRING::from(format!("The settings cannot be saved: {e}"));
+                unsafe { MessageBoxW(window, &text, w!("AetherVM"), MB_OK | MB_ICONWARNING) };
+                return;
+            }
+            restart.then_some((action, owner))
         }
+    };
+    let _ = unsafe { DestroyWindow(window) };
+    if let Some((action, owner)) = restart {
+        action(owner);
     }
 }
 
 extern "system" fn settings_proc(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    let point = || {
+        let scale = 96.0 / unsafe { GetDpiForWindow(window) } as f32;
+        (l.0 as i16 as f32 * scale, (l.0 >> 16) as i16 as f32 * scale)
+    };
     unsafe {
         match message {
-            WM_COMMAND if w.0 as i32 & 0xFFFF == IDOK.0 => {
-                let Some(changed) = save() else { return LRESULT(0) };
-                let target = STATE.with_borrow(|state| {
-                    let state = state.as_ref()?;
-                    Some((GetWindow(window, GW_OWNER).ok()?, state.restart))
+            WM_PAINT => STATE.with_borrow_mut(|state| {
+                let Some(state) = state else { return };
+                let theme = Theme::current();
+                let background = (!state.mica).then_some(theme.background);
+                fluent::paint(window, &mut state.canvas, background, |canvas| {
+                    state.page.draw(canvas, &theme)
                 });
-                if changed && let Some((owner, restart)) = target {
-                    let text = w!("The settings are saved. Restart Android now to use them?");
-                    let style = MB_YESNO | MB_ICONQUESTION;
-                    if MessageBoxW(window, text, w!("AetherVM"), style) == IDYES {
-                        restart(owner);
+            }),
+            WM_ERASEBKGND => return LRESULT(1), // WM_PAINT covers everything
+            WM_SETTINGCHANGE => {
+                // Perhaps the theme
+                fluent::use_mica(window);
+                let _ = InvalidateRect(window, None, false);
+            }
+            WM_MOUSEMOVE => {
+                with_page(|page| {
+                    page.move_mouse(point());
+                    Outcome::Nothing
+                });
+                let mut track = TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: window,
+                    dwHoverTime: 0,
+                };
+                let _ = TrackMouseEvent(&mut track);
+            }
+            WM_MOUSELEAVE | WM_CAPTURECHANGED => {
+                with_page(|page| {
+                    page.hovered = None;
+                    if message == WM_CAPTURECHANGED {
+                        page.pressed = None;
                     }
-                }
-                let _ = DestroyWindow(window);
+                    Outcome::Nothing
+                });
             }
-            WM_COMMAND if w.0 as i32 & 0xFFFF == IDCANCEL.0 => {
-                let _ = DestroyWindow(window);
+            WM_LBUTTONDOWN => {
+                SetCapture(window);
+                with_page(|page| {
+                    page.press(point());
+                    Outcome::Nothing
+                });
             }
-            WM_DESTROY => {
-                if let Some(state) = STATE.take() {
-                    let _ = DeleteObject(state.font);
-                }
+            WM_LBUTTONUP => {
+                let outcome = with_page(|page| page.release(point()));
+                let _ = ReleaseCapture();
+                carry_out(window, outcome);
             }
+            WM_KEYDOWN => {
+                let back = GetKeyState(VK_SHIFT.0 as i32) < 0;
+                carry_out(window, with_page(|page| page.press_key(VIRTUAL_KEY(w.0 as u16), back)));
+            }
+            WM_DESTROY => drop(STATE.take()),
             _ => return DefWindowProcW(window, message, w, l),
         }
     }
     LRESULT(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn page() -> Page {
+        Page::new(Settings { cores: 4, ..Settings::default() }, 8, 16)
+    }
+
+    fn click(page: &mut Page, area: Rect) -> Outcome {
+        let point = (area.x + area.width / 2.0, area.y + area.height / 2.0);
+        page.move_mouse(point);
+        page.press(point);
+        page.release(point)
+    }
+
+    #[test]
+    fn mouse_changes_settings() {
+        let mut page = page();
+        // There is nothing to save yet.
+        assert_eq!(click(&mut page, Page::area(Control::Restart)), Outcome::Nothing);
+        click(&mut page, Page::area(Control::Graphics));
+        let slider = Page::area(Control::Cores);
+        page.press((slider.x, slider.y + 5.0));
+        page.move_mouse((slider.right() + 50.0, 0.0));
+        page.release((slider.right() + 50.0, 0.0));
+        for control in [Control::Memory, Control::Screen, Control::Density] {
+            if control == Control::Screen {
+                click(&mut page, Page::area(Control::Tab(Tab::Display)));
+            }
+            click(&mut page, Page::area(control));
+            let list = page.list_area().unwrap();
+            assert!(list.y >= 0.0 && list.bottom() <= HEIGHT);
+            click(&mut page, Page::option_area(list, 3));
+            assert_eq!(page.open, None);
+        }
+        let expected = Settings {
+            cores: 8,
+            memory_gb: 6,
+            screen: (1280, 720),
+            density: Some(320),
+            use_gpu: false,
+        };
+        assert_eq!(page.now, expected);
+        let outcome = click(&mut page, Page::area(Control::Restart));
+        assert_eq!(outcome, Outcome::Save { restart: true });
+    }
+
+    #[test]
+    fn clicking_beside_a_list_closes_it() {
+        let mut page = page();
+        click(&mut page, Page::area(Control::Memory));
+        click(&mut page, Page::area(Control::Tab(Tab::Display)));
+        assert_eq!((page.open, page.tab), (None, Tab::Performance));
+    }
+
+    #[test]
+    fn keyboard_changes_settings() {
+        let mut page = page();
+        // The first key only shows the focus, which starts at the tabs.
+        for key in [VK_TAB, VK_TAB, VK_RIGHT, VK_TAB, VK_RETURN, VK_DOWN, VK_RETURN, VK_TAB, VK_SPACE] {
+            assert_eq!(page.press_key(key, false), Outcome::Nothing);
+        }
+        assert_eq!((page.now.cores, page.now.memory_gb, page.now.use_gpu), (5, 4, false));
+        page.press_key(VK_TAB, true);
+        assert_eq!(page.focus, Control::Memory);
+        page.press_key(VK_TAB, true);
+        page.press_key(VK_TAB, true);
+        page.press_key(VK_DOWN, false);
+        assert_eq!((page.tab, page.focus), (Tab::Display, Control::Tab(Tab::Display)));
+        page.press_key(VK_TAB, false);
+        assert_eq!(page.focus, Control::Screen);
+        assert_eq!(page.press_key(VK_ESCAPE, false), Outcome::Close);
+    }
 }
