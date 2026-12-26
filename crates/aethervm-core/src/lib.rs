@@ -5,6 +5,7 @@ pub mod devices;
 pub mod memory;
 mod machine;
 mod mmio;
+mod network;
 mod wake;
 
 pub type Result<T> = windows::core::Result<T>;
@@ -17,6 +18,7 @@ use devices::gfxstream::Gfxstream;
 use devices::virtio_gpu::{Display, VirtioGpu};
 use devices::virtio_gpu_3d::VirtioGpu3d;
 use devices::virtio_input::{Keyboard, Touchscreen, VirtioInput};
+use devices::virtio_net::{Cable, VirtioNet};
 use devices::virtio_pci::{VirtioDevice, VirtioPci};
 use devices::virtio_rng::VirtioRng;
 use devices::vmware::HostClocks;
@@ -194,6 +196,21 @@ impl VirtualMachine {
     /// Attaches a hardware random number generator.
     pub fn attach_rng(&mut self) {
         self.attach(VirtioRng);
+    }
+
+    /// Attaches an Ethernet card. If it is `connected`, the guest can use the host's internet
+    /// connection through it; otherwise its cable is unplugged.
+    pub fn attach_network_card(&mut self, connected: bool) -> std::io::Result<()> {
+        let index = self.pci.device_count();
+        let queue = Arc::new(WakeQueue::default());
+        let cable = Cable::new(Waker::new(&queue, index));
+        let network =
+            if connected { Some(network::start_router(Arc::clone(&cable))?) } else { None };
+        let mac = [0x02, 0x41, 0x56, 0x4D, 0x00, index as u8]; // Locally administered
+        let device = VirtioPci::new(Box::new(VirtioNet::new(mac, cable, network)));
+        self.pci.attach(device, Some(Waker::new(&queue, index)));
+        self.device_queues.push(queue);
+        Ok(())
     }
 
     /// The waker for the device that is attached next.

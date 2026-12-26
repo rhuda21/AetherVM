@@ -88,6 +88,7 @@ fn boot_linux(kernel: &str, rest: &[&str], cpu_count: u32) -> Result<(), Box<dyn
     for disk in rest.iter().skip(1) {
         attach_disk(&mut vm, Path::new(disk), false)?;
     }
+    vm.attach_network_card(true)?;
     run(vm, &kernel, initrd.as_deref(), "")
 }
 

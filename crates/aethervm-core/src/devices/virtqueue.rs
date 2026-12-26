@@ -1,6 +1,9 @@
 use crate::memory::GuestMemory;
+use std::sync::atomic::{fence, Ordering};
 
 pub const QUEUE_SIZE_MAX: u16 = 256;
+
+const AVAIL_F_NO_INTERRUPT: u16 = 1;
 
 const DESC_F_NEXT: u16 = 1;
 const DESC_F_WRITE: u16 = 2;
@@ -74,6 +77,14 @@ impl Virtqueue {
         mem.write_u32(elem + 4, bytes_written);
         // Release: the driver may be watching this index from another CPU.
         mem.store_u16(used + 2, idx.wrapping_add(1));
+    }
+
+    /// Whether the driver wants to be interrupted about returned chains.
+    pub fn wants_interrupt(&self, mem: &GuestMemory) -> bool {
+        // The driver allows interrupts and then looks for returned chains once more. Without the
+        // fence, both sides could miss each other.
+        fence(Ordering::SeqCst);
+        (mem.load_u16(self.avail as usize) & AVAIL_F_NO_INTERRUPT) == 0
     }
 
     fn read_chain(&self, mem: &GuestMemory, head: u16) -> Option<Vec<Descriptor>> {

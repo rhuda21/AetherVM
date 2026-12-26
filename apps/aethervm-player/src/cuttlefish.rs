@@ -28,6 +28,11 @@ const LOGCAT_CONSOLE: usize = 2;
 const SENSORS_CONTROL_CONSOLE: usize = 18;
 const SENSORS_DATA_CONSOLE: usize = 19;
 
+/// Whether each network card is connected. The image reserves the first for mobile data and waits
+/// for it while booting. Ordinary apps may not use the second. The third was meant to carry Wi-Fi,
+/// but the image's security policy forbids that, so Android treats it as Ethernet.
+const NETWORK_CARDS: [bool; 3] = [false, false, true];
+
 pub fn is_image_dir(dir: &Path) -> bool {
     dir.join("super.img").exists() && dir.join("vendor_boot.img").exists()
 }
@@ -76,6 +81,9 @@ pub fn boot(
             _ => Box::new(io::sink()),
         };
         inputs.push(vm.attach_console(output));
+    }
+    for connected in NETWORK_CARDS {
+        vm.attach_network_card(connected)?;
     }
     let sensor_data = inputs.swap_remove(SENSORS_DATA_CONSOLE);
     let sensor_control = inputs.swap_remove(SENSORS_CONTROL_CONSOLE);

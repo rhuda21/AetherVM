@@ -34,6 +34,8 @@ pub trait VirtioDevice: Send {
     fn pci_class(&self) -> u32;
     /// Device-specific feature bits.
     fn features(&self) -> u64;
+    /// Tells which of the offered features the driver uses.
+    fn accept_features(&mut self, _features: u64) {}
     /// Device-specific configuration space.
     fn config(&self) -> &[u8];
     /// Handles a driver write to the device-specific configuration space.
@@ -360,6 +362,8 @@ impl VirtioPci {
             && (self.driver_features & VIRTIO_F_VERSION_1) != 0;
         if !acceptable {
             self.status &= !STATUS_FEATURES_OK;
+        } else if (val & STATUS_FEATURES_OK) != 0 {
+            self.device.accept_features(self.driver_features);
         }
     }
 
@@ -408,7 +412,7 @@ impl VirtioPci {
                 Err(reason) => break Err(reason),
             }
         };
-        if completed {
+        if completed && queue.ring.wants_interrupt(mem) {
             self.raise(ISR_QUEUE, vector);
         }
         if let Err(reason) = result {
