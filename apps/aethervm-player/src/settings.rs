@@ -23,6 +23,8 @@ pub struct Settings {
     /// Pixels per inch, which decides how large everything looks. `None` follows the screen.
     pub density: Option<u32>,
     pub use_gpu: bool,
+    /// Whether keys and gamepads touch the screen where the user has put them.
+    pub map_keys: bool,
     /// Whether text copied on one side can be pasted on the other.
     pub share_clipboard: bool,
     /// Where files from Android go, if not to the usual folder.
@@ -40,6 +42,7 @@ impl Default for Settings {
             screen: (720, 1280),
             density: None,
             use_gpu: true,
+            map_keys: true,
             share_clipboard: true,
             files_folder: None,
             screenshots_folder: None,
@@ -80,6 +83,7 @@ impl Settings {
     /// Whether Android has to start again for a change from `other` to these settings.
     pub fn needs_restart(&self, other: &Self) -> bool {
         let essential = |settings: &Self| Self {
+            map_keys: true,
             share_clipboard: true,
             files_folder: None,
             screenshots_folder: None,
@@ -120,6 +124,7 @@ impl Settings {
                         settings.screenshots_folder = folder;
                     }
                 }
+                "key_mapping" => settings.map_keys = value != "off",
                 "clipboard" => settings.share_clipboard = value != "off",
                 "graphics" => settings.use_gpu = value != "cpu",
                 _ => {}
@@ -132,10 +137,12 @@ impl Settings {
         let (width, height) = self.screen;
         let density = self.density.map_or("auto".into(), |density| density.to_string());
         let graphics = if self.use_gpu { "gpu" } else { "cpu" };
-        let clipboard = if self.share_clipboard { "on" } else { "off" };
+        let [clipboard, map_keys] =
+            [self.share_clipboard, self.map_keys].map(|on| if on { "on" } else { "off" });
         let mut text = format!(
             "cores = {}\nmemory_gb = {}\nscreen = {width}x{height}\ndensity = {density}\n\
-             graphics = {graphics}\nclipboard = {clipboard}\n",
+             graphics = {graphics}\nclipboard = {clipboard}\n\
+             key_mapping = {map_keys}\n",
             self.cores, self.memory_gb
         );
         let folders =
@@ -177,6 +184,7 @@ mod tests {
             screen: (1920, 1080),
             density: Some(240),
             use_gpu: false,
+            map_keys: false,
             share_clipboard: false,
             files_folder: Some("D:\\a = b".into()),
             screenshots_folder: Some("D:\\c".into()),

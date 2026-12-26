@@ -7,8 +7,15 @@
 use crate::controls::Action;
 use crate::file_dialog;
 use crate::fluent;
+use crate::gamepad::{self, WM_PAD_BUTTON, WM_PAD_STICK};
 use crate::gpu_view::{Area, GpuView};
+use crate::key_editor::{self, WM_KEYS_SAVED};
+use crate::key_map::{
+    Button, FIRST_STEP_TIME, KEY_BACK, KEY_F9, KEY_VOLUMEDOWN, KEY_VOLUMEUP, KeyMap, Mapper, Touch,
+    linux_key,
+};
 use crate::rotation::Rotation;
+use crate::settings::Settings;
 use crate::settings_window;
 use crate::toolbar::{self, Press, Tool, WM_TOOL};
 use aethervm_core::devices::virtio_gpu::{Display, GpuScreen};
@@ -19,7 +26,8 @@ use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use std::time::Instant;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
@@ -29,15 +37,16 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetCapture, ReleaseCapture, SetCapture, VK_RETURN,
 };
+use windows::Win32::UI::Input::{
+    GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
+    RID_INPUT, RIDEV_REMOVE, RIM_TYPEMOUSE, RegisterRawInputDevices,
+};
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, Result, w};
 
 // Linux key codes that Android treats as its navigation buttons.
-const KEY_BACK: u16 = 158;
 const KEY_HOMEPAGE: u16 = 172;
-const KEY_VOLUMEDOWN: u16 = 114;
-const KEY_VOLUMEUP: u16 = 115;
 const KEY_APPSELECT: u16 = 0x244;
 
 const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_OVERLAPPEDWINDOW.0 | WS_CLIPCHILDREN.0);
@@ -49,6 +58,13 @@ const EDGE: i32 = 2;
 const WM_GPU_SCREEN: u32 = WM_APP;
 /// Sent when Android has turned its screen, with the rotation's number.
 const WM_TURN: u32 = WM_APP + 1;
+/// Sent when another app is in front.
+const WM_APP_SWITCHED: u32 = WM_APP + 5;
+
+/// The finger that the mouse moves. The mapper has the others.
+const MOUSE: usize = 0;
+/// The folder with the apps' key maps, beside the settings
+const KEYS_FOLDER: &str = "keys";
 
 struct Frame {
     width: u32,
@@ -67,6 +83,8 @@ struct Shared {
     /// Learns when the user comes to the window and leaves it.
     visits: OnceLock<mpsc::Sender<bool>>,
     settings_file: PathBuf,
+    /// The name of the app in front
+    app: Mutex<String>,
     /// Handed over to the window's thread.
     gpu_screen: Mutex<Option<GpuScreen>>,
 }
@@ -75,6 +93,8 @@ struct Input {
     touchscreen: Touchscreen,
     keyboard: Keyboard,
 }
+
+const TOUCH_TIMER: usize = 1;
 
 thread_local! {
     // Used by the window's thread only.
@@ -91,6 +111,13 @@ thread_local! {
     /// Covers the picture's area of the window if the GPU shows frames itself.
     static GPU_VIEW: RefCell<Option<GpuView>> = const { RefCell::new(None) };
     static TOUCHING: Cell<bool> = const { Cell::new(false) };
+    /// Lets keys and the gamepad touch the screen in the app in front.
+    static MAPPER: RefCell<Mapper> = RefCell::default();
+    /// Where the mouse was before it was captured to aim.
+    static AIMING: Cell<Option<POINT>> = const { Cell::new(None) };
+    /// Whether a timer runs for fingers that still have to go on.
+    static TOUCHING_LATER: Cell<bool> = const { Cell::new(false) };
+    static MAPPER_PAUSED: Cell<bool> = const { Cell::new(false) };
     static KEYS_DOWN: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -113,6 +140,7 @@ impl Window {
             actions: OnceLock::new(),
             visits: OnceLock::new(),
             settings_file,
+            app: Mutex::default(),
             gpu_screen: Mutex::default(),
         });
         let (sender, receiver) = mpsc::channel();
@@ -160,8 +188,8 @@ impl Window {
         self.hwnd
     }
 
-    pub fn turner(&self) -> Turner {
-        Turner { hwnd: self.hwnd }
+    pub fn follower(&self) -> Follower {
+        Follower { shared: Arc::clone(&self.shared), hwnd: self.hwnd }
     }
 
     pub fn notices(&self) -> Notices {
@@ -169,12 +197,23 @@ impl Window {
     }
 }
 
-/// Turns the window's picture.
-pub struct Turner {
+/// Keeps the window up to date with what happens on Android's screen.
+pub struct Follower {
+    shared: Arc<Shared>,
     hwnd: isize,
 }
 
-impl Turner {
+impl Follower {
+    /// Uses the keys for this app from now on.
+    pub fn switch_app(&self, name: String) {
+        // The app may only have moved on to its next page.
+        let before = std::mem::replace(&mut *self.shared.app.lock().unwrap(), name.clone());
+        if before != name {
+            let window = HWND(self.hwnd as *mut _);
+            let _ = unsafe { PostMessageW(window, WM_APP_SWITCHED, WPARAM(0), LPARAM(0)) };
+        }
+    }
+
     /// Undoes this rotation from now on.
     pub fn turn(&self, rotation: Rotation) {
         let number = WPARAM(rotation.number() as usize);
@@ -382,6 +421,39 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam:
                 close(hwnd, false);
                 LRESULT(0)
             }
+            WM_TIMER if wparam.0 == TOUCH_TIMER => {
+                let _ = KillTimer(hwnd, TOUCH_TIMER);
+                TOUCHING_LATER.set(false);
+                if let Some(shared) = shared {
+                    touch(hwnd, shared);
+                }
+                LRESULT(0)
+            }
+            WM_APP_SWITCHED | WM_KEYS_SAVED | WM_SETFOCUS => {
+                if let Some(shared) = shared {
+                    load_keys(hwnd, shared);
+                }
+                LRESULT(0)
+            }
+            WM_PAD_BUTTON | WM_PAD_STICK => {
+                if let Some(shared) = shared {
+                    use_gamepad(hwnd, shared, message, wparam.0 as u8, lparam);
+                }
+                LRESULT(0)
+            }
+            WM_INPUT => {
+                if let Some(shared) = shared {
+                    aim(hwnd, shared, lparam);
+                }
+                DefWindowProcW(hwnd, message, wparam, lparam) // Cleans up
+            }
+            WM_MOVE => {
+                if let Some(shared) = shared {
+                    move_key_editor(hwnd, shared);
+                    hold_mouse(hwnd, shared);
+                }
+                LRESULT(0)
+            }
             WM_TURN => {
                 if let Some(shared) = shared
                     && let Some(rotation) = Rotation::from_number(wparam.0 as u32)
@@ -464,6 +536,7 @@ fn use_tool(hwnd: HWND, shared: &Shared, tool: Tool, press: Press) {
                 files.into_iter().for_each(|file| drop(sender.send(file)));
             }
         }
+        (Tool::Keys, Press::Up) => edit_keys(hwnd, shared),
         (Tool::Settings, Press::Up) => {
             let path = shared.settings_file.clone();
             if let Err(e) = settings_window::open(hwnd, path, |hwnd| close(hwnd, true)) {
@@ -471,6 +544,216 @@ fn use_tool(hwnd: HWND, shared: &Shared, tool: Tool, press: Press) {
             }
         }
     }
+}
+
+/// The file with the keys for the app in front.
+fn keys_file(shared: &Shared) -> Option<PathBuf> {
+    let folder = shared.settings_file.with_file_name(KEYS_FOLDER);
+    KeyMap::file(&folder, &shared.app.lock().unwrap())
+}
+
+/// Reads the keys for the app in front.
+fn load_keys(hwnd: HWND, shared: &Shared) {
+    let on = Settings::load(&shared.settings_file).map_keys;
+    let map = keys_file(shared).filter(|_| on).map(|file| KeyMap::load(&file));
+    release_mapper(hwnd, shared);
+    MAPPER.set(Mapper::new(map.unwrap_or_default()));
+}
+
+fn release_mapper(hwnd: HWND, shared: &Shared) {
+    stop_aiming(hwnd, shared);
+    MAPPER.with_borrow_mut(Mapper::release_all);
+    touch(hwnd, shared);
+}
+
+/// Captures the mouse, so that its movements turn the camera.
+fn start_aiming(hwnd: HWND, shared: &Shared) {
+    let mut before = POINT::default();
+    let device = raw_mouse(hwnd);
+    unsafe {
+        // Never takes the mouse away from another program.
+        if AIMING.get().is_some()
+            || GetForegroundWindow() != hwnd
+            || GetCursorPos(&mut before).is_err()
+            || RegisterRawInputDevices(&[device], size_of_val(&device) as u32).is_err()
+        {
+            return;
+        }
+        // Ends a touch of the mouse, too.
+        let _ = ReleaseCapture();
+        ShowCursor(false);
+        AIMING.set(Some(before));
+        hold_mouse(hwnd, shared);
+        MAPPER.with_borrow_mut(|mapper| mapper.set_aiming(true));
+        let _ = SetWindowTextW(hwnd, w!("AetherVM - Aiming (Esc gives the mouse back)"));
+    }
+}
+
+fn stop_aiming(hwnd: HWND, shared: &Shared) {
+    let Some(before) = AIMING.take() else { return };
+    let device = RAWINPUTDEVICE {
+        dwFlags: RIDEV_REMOVE,
+        hwndTarget: HWND::default(),
+        ..raw_mouse(hwnd)
+    };
+    MAPPER.with_borrow_mut(|mapper| mapper.set_aiming(false));
+    touch(hwnd, shared);
+    unsafe {
+        let _ = RegisterRawInputDevices(&[device], size_of_val(&device) as u32);
+        let _ = ClipCursor(None);
+        let _ = SetCursorPos(before.x, before.y);
+        ShowCursor(true);
+        let _ = SetWindowTextW(hwnd, w!("AetherVM"));
+    }
+}
+
+/// Asks for the movements of all mice as they are, without Windows' acceleration.
+fn raw_mouse(hwnd: HWND) -> RAWINPUTDEVICE {
+    RAWINPUTDEVICE { usUsagePage: 1, usUsage: 2, hwndTarget: hwnd, ..Default::default() }
+}
+
+/// Keeps the invisible pointer in the middle of the picture while aiming.
+fn hold_mouse(hwnd: HWND, shared: &Shared) {
+    if AIMING.get().is_some()
+        && let Some(area) = picture_on_desktop(hwnd, shared)
+    {
+        let (x, y) = ((area.left + area.right) / 2, (area.top + area.bottom) / 2);
+        let _ = unsafe { ClipCursor(Some(&RECT { left: x, top: y, right: x + 1, bottom: y + 1 })) };
+    }
+}
+
+/// The size of the upright picture in Android's pixels.
+fn picture_size(shared: &Shared) -> (u32, u32) {
+    let frame = shared.frame.lock().unwrap();
+    ROTATION.get().turn_size((frame.width, frame.height))
+}
+
+fn aim(hwnd: HWND, shared: &Shared, lparam: LPARAM) {
+    let mut input = RAWINPUT::default();
+    let mut size = size_of::<RAWINPUT>() as u32;
+    let header = size_of::<RAWINPUTHEADER>() as u32;
+    let data = Some(&mut input as *mut _ as *mut _);
+    let mouse = unsafe {
+        let count =
+            GetRawInputData(HRAWINPUT(lparam.0 as *mut _), RID_INPUT, data, &mut size, header);
+        if count == u32::MAX || input.header.dwType != RIM_TYPEMOUSE.0 {
+            return;
+        }
+        input.data.mouse
+    };
+    // Pens and remote desktops send places, which do not tell how to turn.
+    if AIMING.get().is_none() || mouse.usFlags.0 & MOUSE_MOVE_ABSOLUTE.0 != 0 {
+        return;
+    }
+    if (mouse.lLastX, mouse.lLastY) != (0, 0) {
+        let picture = picture_size(shared);
+        let by = (mouse.lLastX, mouse.lLastY);
+        MAPPER.with_borrow_mut(|mapper| mapper.aim(by, picture, Instant::now()));
+        touch(hwnd, shared);
+    }
+}
+
+/// Lets the mapper's fingers do what they have to.
+fn touch(hwnd: HWND, shared: &Shared) {
+    let Some(input) = shared.input.get() else { return };
+    let screen = {
+        let frame = shared.frame.lock().unwrap();
+        (frame.width, frame.height)
+    };
+    let rotation = ROTATION.get();
+    let picture = rotation.turn_size(screen);
+    let (touches, waiting) = MAPPER.with_borrow_mut(|mapper| {
+        (mapper.touches(picture, Instant::now()), mapper.is_waiting())
+    });
+    if waiting {
+        // Starting it again would put it off.
+        if !TOUCHING_LATER.replace(true) {
+            let time = FIRST_STEP_TIME.as_millis() as u32;
+            unsafe { SetTimer(hwnd, TOUCH_TIMER, time, None) };
+        }
+    }
+    for touch in touches {
+        match touch {
+            Touch::Press(finger, at) => {
+                let (x, y) = rotation.to_screen(at, screen);
+                input.touchscreen.press(finger, x, y);
+            }
+            Touch::Drag(finger, at) => {
+                let (x, y) = rotation.to_screen(at, screen);
+                input.touchscreen.drag(finger, x, y);
+            }
+            Touch::Release(finger) => input.touchscreen.release(finger),
+        }
+    }
+}
+
+/// Gives a button to the mapper. Returns whether it means something there.
+fn map_button(hwnd: HWND, shared: &Shared, button: Button, down: bool) -> bool {
+    let taken = MAPPER.with_borrow_mut(|mapper| {
+        !(down && MAPPER_PAUSED.get()) && mapper.button(button, down)
+    });
+    if taken {
+        touch(hwnd, shared);
+    }
+    taken
+}
+
+fn pause_mapper(hwnd: HWND, shared: &Shared) {
+    let paused = !MAPPER_PAUSED.get();
+    MAPPER_PAUSED.set(paused);
+    release_mapper(hwnd, shared);
+    let title = if paused { w!("AetherVM - Key mapping is paused (F9)") } else { w!("AetherVM") };
+    let _ = unsafe { SetWindowTextW(hwnd, title) };
+}
+
+fn use_gamepad(hwnd: HWND, shared: &Shared, message: u32, what: u8, lparam: LPARAM) {
+    // Games keep nothing held while the user does something else.
+    let front = unsafe { GetForegroundWindow() };
+    let position = gamepad::decode_stick(lparam);
+    if key_editor::window() == Some(front) {
+        match message {
+            WM_PAD_BUTTON if lparam.0 != 0 => key_editor::press_pad(what),
+            WM_PAD_STICK => key_editor::push_pad_stick(what, position),
+            _ => {}
+        }
+    } else if message == WM_PAD_BUTTON {
+        map_button(hwnd, shared, Button::Pad(what), front == hwnd && lparam.0 != 0);
+    } else if front == hwnd && !MAPPER_PAUSED.get() {
+        let picture = picture_size(shared);
+        MAPPER.with_borrow_mut(|mapper| {
+            mapper.pad_stick(what as usize, position, picture, Instant::now())
+        });
+        touch(hwnd, shared);
+    }
+}
+
+/// Lets the user change the keys for the app in front.
+fn edit_keys(hwnd: HWND, shared: &Shared) {
+    let (Some(file), Some(area)) = (keys_file(shared), picture_on_desktop(hwnd, shared)) else {
+        let text = w!("Open an app in Android first. Every app has its own keys.");
+        unsafe { MessageBoxW(hwnd, text, w!("AetherVM"), MB_OK | MB_ICONINFORMATION) };
+        return;
+    };
+    let app = shared.app.lock().unwrap().clone();
+    if let Err(e) = key_editor::open(hwnd, app, file, area) {
+        eprintln!("[AetherVM] Cannot show the keys: {e}");
+    }
+}
+
+fn move_key_editor(hwnd: HWND, shared: &Shared) {
+    if key_editor::window().is_some()
+        && let Some(area) = picture_on_desktop(hwnd, shared)
+    {
+        key_editor::follow(area);
+    }
+}
+
+fn picture_on_desktop(hwnd: HWND, shared: &Shared) -> Option<RECT> {
+    let (_, area) = placement(hwnd, &shared.frame.lock().unwrap())?;
+    let mut corner = POINT { x: area.x, y: area.y };
+    unsafe { ClientToScreen(hwnd, &mut corner).ok().ok()? };
+    let (left, top) = (corner.x, corner.y);
+    Some(RECT { left, top, right: left + area.width, bottom: top + area.height })
 }
 
 /// Whether this rotation swaps the screen's width and height.
@@ -572,6 +855,8 @@ fn create_gpu_view(hwnd: HWND, shared: &Shared) -> bool {
 }
 
 fn place_gpu_view(hwnd: HWND, shared: &Shared) {
+    move_key_editor(hwnd, shared);
+    hold_mouse(hwnd, shared);
     let area = placement(hwnd, &shared.frame.lock().unwrap()).map(|(_, area)| area);
     GPU_VIEW.with_borrow(|view| {
         if let (Some(view), Some(area)) = (view, area)
@@ -691,22 +976,28 @@ fn handle_input(
 ) -> bool {
     let key = |code: u16, down: bool| input.keyboard.key(code, down);
     match message {
+        // Two quick clicks are nothing special to a game, and this window does not ask for them.
+        WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP if AIMING.get().is_some() => {
+            let button = Button::Mouse(matches!(message, WM_RBUTTONDOWN | WM_RBUTTONUP) as u8);
+            map_button(hwnd, shared, button, matches!(message, WM_LBUTTONDOWN | WM_RBUTTONDOWN));
+        }
+        WM_MBUTTONDOWN | WM_MBUTTONUP if AIMING.get().is_some() => {}
         WM_LBUTTONDOWN => {
             if let Some((x, y, true)) = guest_position(hwnd, shared, lparam) {
                 TOUCHING.set(true);
-                input.touchscreen.press(x, y);
+                input.touchscreen.press(MOUSE, x, y);
                 unsafe { SetCapture(hwnd) }; // Keep following the drag outside the window
             }
         }
         WM_MOUSEMOVE if TOUCHING.get() => {
             if let Some((x, y, _)) = guest_position(hwnd, shared, lparam) {
-                input.touchscreen.drag(x, y);
+                input.touchscreen.drag(MOUSE, x, y);
             }
         }
         WM_LBUTTONUP | WM_CAPTURECHANGED => {
             // Releasing the capture sends WM_CAPTURECHANGED, so clear the flag first.
             if TOUCHING.replace(false) {
-                input.touchscreen.release();
+                input.touchscreen.release(MOUSE);
                 unsafe {
                     if GetCapture() == hwnd {
                         let _ = ReleaseCapture();
@@ -723,6 +1014,24 @@ fn handle_input(
                 return false;
             };
             let down = message == WM_KEYDOWN;
+            if code == KEY_F9 && !MAPPER.with_borrow(Mapper::is_empty) {
+                if down && lparam.0 & (1 << 30) == 0 {
+                    pause_mapper(hwnd, shared);
+                }
+                return true;
+            }
+            let first = down && lparam.0 & (1 << 30) == 0;
+            let is_aim_key = MAPPER.with_borrow(Mapper::aim_key) == Some(code);
+            if AIMING.get().is_some() && first && (is_aim_key || code == KEY_BACK) {
+                stop_aiming(hwnd, shared);
+                return true;
+            }
+            if is_aim_key && !MAPPER_PAUSED.get() {
+                if first {
+                    start_aiming(hwnd, shared);
+                }
+                return true;
+            }
             KEYS_DOWN.with_borrow_mut(|keys| {
                 // Android repeats held keys itself, so only changes are sent.
                 if down != keys.contains(&code) {
@@ -731,49 +1040,21 @@ fn handle_input(
                     } else {
                         keys.retain(|&k| k != code);
                     }
-                    key(code, down);
+                    if !map_button(hwnd, shared, Button::Key(code), down) {
+                        key(code, down);
+                    }
                 }
             });
         }
         WM_KILLFOCUS => {
             // The matching WM_KEYUP messages will go to another window.
             KEYS_DOWN.take().into_iter().for_each(|code| key(code, false));
+            release_mapper(hwnd, shared);
             return false;
         }
         _ => return false,
     }
     true
-}
-
-/// Translates a WM_KEYDOWN or WM_KEYUP parameter to a Linux key code.
-fn linux_key(lparam: LPARAM) -> Option<u16> {
-    let scancode = (lparam.0 >> 16) as u16 & 0xFF;
-    let extended = lparam.0 & (1 << 24) != 0;
-    if !extended {
-        return match scancode {
-            0x01 => Some(KEY_BACK),              // Escape
-            0x57 => Some(KEY_VOLUMEDOWN),        // F11
-            0x58 => Some(KEY_VOLUMEUP),          // F12
-            0x02..=0x56 => Some(scancode), // Linux numbers these like the original PC keyboard
-            _ => None,
-        };
-    }
-    Some(match scancode {
-        0x1C => 96,  // Keypad Enter
-        0x1D => 97,  // Right Ctrl
-        0x35 => 98,  // Keypad /
-        0x47 => 102, // Home
-        0x48 => 103, // Up
-        0x49 => 104, // Page Up
-        0x4B => 105, // Left
-        0x4D => 106, // Right
-        0x4F => 107, // End
-        0x50 => 108, // Down
-        0x51 => 109, // Page Down
-        0x52 => 110, // Insert
-        0x53 => 111, // Delete
-        _ => return None,
-    })
 }
 
 /// Converts a mouse message's position to guest pixels, limited to the screen. The last value

@@ -3,13 +3,14 @@
 //! This stands in for both the bootloader and Google's `cvd` launcher, which normally supply the
 //! merged ramdisk, the partitioned disk and the `androidboot.*` settings below.
 
+use crate::android_log::{Event, LogWatcher};
 use crate::avb::{self, VbmetaDigest};
 use crate::clipboard;
 use crate::controls;
 use crate::disk_image::{self, Partition};
+use crate::gamepad;
 use crate::gpu;
 use crate::installer;
-use crate::rotation::RotationLog;
 use crate::sensors;
 use crate::settings::{self, Settings};
 use crate::translator;
@@ -107,12 +108,16 @@ pub fn boot(image_dir: &Path, data_dir: &Path, options: Options) -> Result<(), B
     let (visited, visits) = mpsc::channel();
     window.connect_visits(visited);
     let handle = window.handle();
-    let turner = window.turner();
+    gamepad::start(handle);
+    let follower = window.follower();
     let accelerated = attach_display(&mut vm, window, settings.use_gpu);
     vm.attach_rng();
     let (sensor_output, sensor_requests) = sensors::requests();
     let mut sensor_output = Some(sensor_output);
-    let log = RotationLog::new(File::create(&logcat)?, move |rotation| turner.turn(rotation));
+    let log = LogWatcher::new(File::create(&logcat)?, move |event| match event {
+        Event::Turned(rotation) => follower.turn(rotation),
+        Event::App(name) => follower.switch_app(name),
+    });
     let mut log = Some(log);
     let mut inputs = Vec::new();
     for console in 0..CONSOLE_COUNT {

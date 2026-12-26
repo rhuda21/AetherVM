@@ -3,6 +3,7 @@
 use crate::file_dialog;
 use crate::fluent::{self, Align, Canvas, Font, RADIUS, Rect, Theme};
 use crate::settings::{self, Settings};
+use crate::toolbar::{self, Tool};
 use aethervm_core::VirtualMachine;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -54,13 +55,15 @@ type Choices<T> = Vec<(T, String)>;
 enum Tab {
     Performance,
     Display,
+    Controls,
     Integration,
 }
 
 /// The tabs with their icon and title.
-const TABS: [(Tab, char, &str); 3] = [
+const TABS: [(Tab, char, &str); 4] = [
     (Tab::Performance, '\u{EC4A}', "Performance"),
     (Tab::Display, '\u{E7F4}', "Display"),
+    (Tab::Controls, '\u{E7FC}', "Controls"),
     (Tab::Integration, '\u{E71B}', "Integration"),
 ];
 
@@ -73,6 +76,8 @@ enum Control {
     Graphics,
     Screen,
     Density,
+    MapKeys,
+    EditKeys,
     Files,
     Screenshots,
     Clipboard,
@@ -80,15 +85,18 @@ enum Control {
     Restart,
 }
 
-const CONTROLS: [Control; 13] = [
+const CONTROLS: [Control; 16] = [
     Control::Tab(Tab::Performance),
     Control::Tab(Tab::Display),
+    Control::Tab(Tab::Controls),
     Control::Tab(Tab::Integration),
     Control::Cores,
     Control::Memory,
     Control::Graphics,
     Control::Screen,
     Control::Density,
+    Control::MapKeys,
+    Control::EditKeys,
     Control::Files,
     Control::Screenshots,
     Control::Clipboard,
@@ -98,12 +106,14 @@ const CONTROLS: [Control; 13] = [
 
 /// The cards with their tab, position, icon, title and explanation.
 /// The icons exist in the icon fonts of both Windows 10 and 11.
-const CARDS: [(Tab, Control, f32, char, &str, &str); 8] = [
+const CARDS: [(Tab, Control, f32, char, &str, &str); 10] = [
     (Tab::Performance, Control::Cores, 64.0, '\u{E950}', "Processor cores", "More cores help with heavy games"),
     (Tab::Performance, Control::Memory, 132.0, '\u{E964}', "Memory", "Taken from Windows while Android runs"),
     (Tab::Performance, Control::Graphics, 200.0, '\u{F211}', "Graphics card", "Turn off only if the picture is wrong"),
     (Tab::Display, Control::Screen, 64.0, '\u{E8EA}', "Screen", "Larger is sharper but slower"),
     (Tab::Display, Control::Density, 132.0, '\u{E8E9}', "Text and icon size", "How large everything looks"),
+    (Tab::Controls, Control::MapKeys, 64.0, '\u{E765}', "Key mapping", "Play touch games with keys. F9 pauses it"),
+    (Tab::Controls, Control::EditKeys, 132.0, '\u{E7FC}', "Keys and gamepad", "Place them on the app that is open"),
     // These show the folder instead of an explanation.
     (Tab::Integration, Control::Files, 64.0, '\u{E8B7}', "Files from Android", ""),
     (Tab::Integration, Control::Screenshots, 132.0, '\u{E722}', "Screenshots", ""),
@@ -125,6 +135,7 @@ enum Outcome {
     Close,
     Save { restart: bool },
     PickFolder(Control),
+    EditKeys,
 }
 
 /// The window's contents, independent of Windows.
@@ -193,6 +204,7 @@ impl Page {
     fn is_on(&self, control: Control) -> Option<bool> {
         match control {
             Control::Graphics => Some(self.now.use_gpu),
+            Control::MapKeys => Some(self.now.map_keys),
             Control::Clipboard => Some(self.now.share_clipboard),
             _ => None,
         }
@@ -265,9 +277,11 @@ impl Page {
                 Rect::new(8.0, y, TABS_WIDTH - 16.0, TAB_HEIGHT)
             }
             Control::Cores => on_card(SLIDER_WIDTH, BOX.1),
-            Control::Graphics | Control::Clipboard => on_card(SWITCH.0, SWITCH.1),
+            Control::Graphics | Control::MapKeys | Control::Clipboard => {
+                on_card(SWITCH.0, SWITCH.1)
+            }
             Control::Memory | Control::Screen | Control::Density => on_card(BOX.0, BOX.1),
-            Control::Files | Control::Screenshots => on_card(96.0, BOX.1),
+            Control::EditKeys | Control::Files | Control::Screenshots => on_card(96.0, BOX.1),
             Control::Later => Rect::new(WIDTH - MARGIN - 296.0, FOOTER, 144.0, 32.0),
             Control::Restart => Rect::new(WIDTH - MARGIN - 144.0, FOOTER, 144.0, 32.0),
         }
@@ -364,10 +378,12 @@ impl Page {
             Control::Tab(tab) => self.tab = tab,
             Control::Cores => {}
             Control::Graphics => self.now.use_gpu ^= true,
+            Control::MapKeys => self.now.map_keys ^= true,
             Control::Clipboard => self.now.share_clipboard ^= true,
             Control::Memory | Control::Screen | Control::Density => {
                 self.open = self.list(control).map(|(_, selected)| (control, selected));
             }
+            Control::EditKeys => return Outcome::EditKeys,
             Control::Files | Control::Screenshots => return Outcome::PickFolder(control),
             Control::Later => return Outcome::Save { restart: false },
             Control::Restart => return Outcome::Save { restart: true },
@@ -469,7 +485,10 @@ impl Page {
             canvas.text(explanation, text, Font::Caption, left, theme.text_secondary);
             match control {
                 Control::Cores => self.draw_slider(canvas, theme),
-                Control::Graphics | Control::Clipboard => self.draw_switch(control, canvas, theme),
+                Control::Graphics | Control::MapKeys | Control::Clipboard => {
+                    self.draw_switch(control, canvas, theme)
+                }
+                Control::EditKeys => self.draw_button(control, "Edit", false, canvas, theme),
                 Control::Files | Control::Screenshots => {
                     self.draw_button(control, "Change", false, canvas, theme)
                 }
@@ -772,6 +791,19 @@ fn carry_out(window: HWND, outcome: Outcome) {
                     page.set_folder(control, &folder);
                     Outcome::Nothing
                 });
+            }
+            return;
+        }
+        Outcome::EditKeys => {
+            let state = STATE.with_borrow(|state| {
+                state.as_ref().map(|state| (state.owner, state.page.is_changed()))
+            });
+            if let Some((owner, changed)) = state {
+                // Would lose the changes
+                if !changed {
+                    let _ = unsafe { DestroyWindow(window) };
+                }
+                toolbar::click(owner, Tool::Keys);
             }
             return;
         }

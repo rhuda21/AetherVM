@@ -25,6 +25,7 @@ pub enum Tool {
     Screenshot,
     Install,
     Fetch,
+    Keys,
     Settings,
     Back,
     Home,
@@ -41,7 +42,7 @@ pub enum Press {
 }
 
 /// The tools with their icons in Windows' own icon font.
-const TOOLS: [(Tool, char, PCWSTR); 11] = [
+const TOOLS: [(Tool, char, PCWSTR); 12] = [
     (Tool::FullScreen, '\u{E740}', w!("Full screen (Alt+Enter)")),
     (Tool::VolumeUp, '\u{E995}', w!("Volume up (F12)")),
     (Tool::VolumeDown, '\u{E993}', w!("Volume down (F11)")),
@@ -49,6 +50,7 @@ const TOOLS: [(Tool, char, PCWSTR); 11] = [
     (Tool::Screenshot, '\u{E722}', w!("Take a screenshot")),
     (Tool::Install, '\u{E710}', w!("Install apps or send files (or drop them on the screen)")),
     (Tool::Fetch, '\u{E896}', w!("Copy Android's Downloads to Windows")),
+    (Tool::Keys, '\u{E765}', w!("Keys and gamepad for this app")),
     (Tool::Settings, '\u{E713}', w!("Settings")),
     (Tool::Back, '\u{E72B}', w!("Back (Esc or right click)")),
     (Tool::Home, '\u{E80F}', w!("Home (middle click)")),
@@ -58,7 +60,7 @@ const TOOLS: [(Tool, char, PCWSTR); 11] = [
 const BOTTOM_TOOLS: usize = 3;
 
 /// Lines separate the groups that start with these tools.
-const GROUPS: [Tool; 3] = [Tool::Turn, Tool::Install, Tool::Settings];
+const GROUPS: [Tool; 3] = [Tool::Turn, Tool::Install, Tool::Keys];
 
 // In units of 1/96 inch
 const WIDTH: i32 = 48;
@@ -78,6 +80,13 @@ thread_local! {
 pub fn decode(wparam: WPARAM, lparam: LPARAM) -> Option<(Tool, Press)> {
     let press = [Press::Down, Press::Up, Press::Cancel];
     Some((TOOLS.get(wparam.0)?.0, *press.get(lparam.0 as usize)?))
+}
+
+/// Does the same as a click on a tool of the toolbar in `parent`.
+pub fn click(parent: HWND, tool: Tool) {
+    if let Some(i) = TOOLS.iter().position(|known| known.0 == tool) {
+        let _ = unsafe { PostMessageW(parent, WM_TOOL, WPARAM(i), LPARAM(Press::Up as isize)) };
+    }
 }
 
 /// How wide the toolbar is at this many pixels per inch.

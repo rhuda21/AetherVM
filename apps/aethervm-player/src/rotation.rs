@@ -1,6 +1,4 @@
-//! Follows how Android turns its screen.
-
-use std::io::{self, Write};
+//! How Android turns its screen.
 
 /// How far Android has turned its picture clockwise on the screen, which itself never changes.
 /// The window turns it back.
@@ -41,70 +39,9 @@ impl Rotation {
     }
 }
 
-/// Passes Android's log on and calls `turned` for each rotation it mentions.
-pub struct RotationLog<W, F> {
-    log: W,
-    turned: F,
-    line: Vec<u8>,
-}
-
-/// Longer lines are of no interest.
-const MAX_LINE: usize = 256;
-
-impl<W: Write, F: FnMut(Rotation)> RotationLog<W, F> {
-    pub fn new(log: W, turned: F) -> Self {
-        Self { log, turned, line: Vec::new() }
-    }
-
-    fn read_line(&mut self) {
-        const MARK: &str = " WindowManager: Display id=0 rotation changed to ";
-        let line = String::from_utf8_lossy(&self.line);
-        let rotation = line
-            .split_once(MARK)
-            .and_then(|(_, rest)| rest.chars().next()?.to_digit(10))
-            .and_then(Rotation::from_number);
-        if let Some(rotation) = rotation {
-            (self.turned)(rotation);
-        }
-    }
-}
-
-impl<W: Write, F: FnMut(Rotation)> Write for RotationLog<W, F> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        for part in bytes.split_inclusive(|&byte| byte == b'\n') {
-            let space = MAX_LINE.saturating_sub(self.line.len());
-            self.line.extend(&part[..part.len().min(space)]);
-            if part.ends_with(b"\n") {
-                self.read_line();
-                self.line.clear();
-            }
-        }
-        self.log.write_all(bytes)?;
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.log.flush()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn finds_rotations_in_the_log() {
-        let mut found = Vec::new();
-        let mut log = RotationLog::new(Vec::new(), |rotation| found.push(rotation));
-        let text = "12-26 13:25:02.064   888  2921 I WindowManager: Display id=0 rotation changed \
-            to 1 from 0, lastOrientation=6\nI WindowManager: Display id=2 rotation changed to 3 \
-            from 0\nI WindowManager: Display id=0 rotation changed to 0 from 1\n";
-        for part in text.as_bytes().chunks(50) {
-            log.write_all(part).unwrap();
-        }
-        assert_eq!(log.log, text.as_bytes());
-        assert_eq!(found, [Rotation::Quarter, Rotation::None]);
-    }
 
     #[test]
     fn corners_map_to_the_screen() {

@@ -10,7 +10,7 @@ use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
+use windows::Win32::Graphics::Gdi::{BeginPaint, CreateRectRgn, DeleteObject, EndPaint, PAINTSTRUCT};
 use windows::Win32::System::Registry::*;
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -167,6 +167,22 @@ pub fn use_mica(window: HWND) -> bool {
         set_attribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE, dark);
         set_attribute(window, DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_MAINWINDOW)
             && DwmExtendFrameIntoClientArea(window, &everything).is_ok()
+    }
+}
+
+/// Lets what is behind a window without a frame shine through, wherever it is drawn transparent.
+pub fn make_transparent(window: HWND) {
+    unsafe {
+        // Blurs an area without any size, which leaves the rest just transparent.
+        let nothing = CreateRectRgn(0, 0, -1, -1);
+        let blur = DWM_BLURBEHIND {
+            dwFlags: DWM_BB_ENABLE | DWM_BB_BLURREGION,
+            fEnable: true.into(),
+            hRgnBlur: nothing,
+            ..Default::default()
+        };
+        let _ = DwmEnableBlurBehindWindow(window, &blur);
+        let _ = DeleteObject(nothing);
     }
 }
 

@@ -20,9 +20,8 @@ const ABS_MT_POSITION_X: u16 = 0x35;
 const ABS_MT_POSITION_Y: u16 = 0x36;
 const ABS_MT_TRACKING_ID: u16 = 0x39;
 const INPUT_PROP_DIRECT: u16 = 1;
-/// Highest finger number. Only finger 0 is used, but Android ignores an axis whose range is 0 to
-/// 0, and then forgets each coordinate that stays the same from one update to the next.
-const LAST_SLOT: u32 = 9;
+/// Highest finger number
+const LAST_SLOT: u32 = Touchscreen::FINGERS as u32 - 1;
 /// Highest code of an ordinary keyboard key.
 const KEY_LAST: u16 = 248;
 /// Shows the recent apps on Android.
@@ -72,26 +71,46 @@ impl Keyboard {
     }
 }
 
-/// Touches the guest's screen with one finger.
-pub struct Touchscreen(Sender);
+/// Touches the guest's screen.
+pub struct Touchscreen {
+    sender: Sender,
+    /// One bit for each finger on the screen
+    down: Mutex<u32>,
+}
 
 impl Touchscreen {
-    pub fn press(&self, x: u32, y: u32) {
-        self.0.send(&[
-            (EV_ABS, ABS_MT_SLOT, 0),
-            (EV_ABS, ABS_MT_TRACKING_ID, 1),
+    /// How many fingers there are. Their numbers start at 0.
+    pub const FINGERS: usize = 10;
+
+    pub fn press(&self, finger: usize, x: u32, y: u32) {
+        let mut down = self.down.lock().unwrap();
+        *down |= 1 << finger;
+        self.sender.send(&[
+            (EV_ABS, ABS_MT_SLOT, finger as u32),
+            (EV_ABS, ABS_MT_TRACKING_ID, finger as u32 + 1),
             (EV_ABS, ABS_MT_POSITION_X, x),
             (EV_ABS, ABS_MT_POSITION_Y, y),
             (EV_KEY, BTN_TOUCH, 1),
         ]);
     }
 
-    pub fn drag(&self, x: u32, y: u32) {
-        self.0.send(&[(EV_ABS, ABS_MT_POSITION_X, x), (EV_ABS, ABS_MT_POSITION_Y, y)]);
+    pub fn drag(&self, finger: usize, x: u32, y: u32) {
+        let _down = self.down.lock().unwrap();
+        self.sender.send(&[
+            (EV_ABS, ABS_MT_SLOT, finger as u32),
+            (EV_ABS, ABS_MT_POSITION_X, x),
+            (EV_ABS, ABS_MT_POSITION_Y, y),
+        ]);
     }
 
-    pub fn release(&self) {
-        self.0.send(&[(EV_ABS, ABS_MT_TRACKING_ID, u32::MAX), (EV_KEY, BTN_TOUCH, 0)]);
+    pub fn release(&self, finger: usize) {
+        let mut down = self.down.lock().unwrap();
+        *down &= !(1 << finger);
+        self.sender.send(&[
+            (EV_ABS, ABS_MT_SLOT, finger as u32),
+            (EV_ABS, ABS_MT_TRACKING_ID, u32::MAX),
+            (EV_KEY, BTN_TOUCH, (*down != 0) as u32),
+        ]);
     }
 }
 
@@ -122,7 +141,7 @@ impl VirtioInput {
             (ABS_MT_POSITION_Y, height - 1),
         ];
         let (device, sender) = Self::new("AetherVM Touchscreen", vec![BTN_TOUCH], axes, waker);
-        (device, Touchscreen(sender))
+        (device, Touchscreen { sender, down: Mutex::default() })
     }
 
     fn new(
@@ -225,6 +244,23 @@ impl VirtioDevice for VirtioInput {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_last_finger_ends_the_touch() {
+        let waker = Waker::new(&Arc::default(), 0);
+        let (device, touch) = VirtioInput::touchscreen(720, 1280, waker);
+        touch.press(0, 1, 2);
+        touch.press(3, 4, 5);
+        touch.release(0);
+        touch.release(3);
+        let events = device.pending.lock().unwrap();
+        let values = |code: u16| -> Vec<u32> {
+            let wanted = events.iter().filter(|event| event[2..4] == code.to_le_bytes());
+            wanted.map(|event| u32::from_le_bytes(event[4..].try_into().unwrap())).collect()
+        };
+        assert_eq!(values(BTN_TOUCH), [1, 1, 1, 0]);
+        assert_eq!(values(ABS_MT_SLOT), [0, 3, 0, 3]);
+    }
 
     #[test]
     fn touchscreen_describes_itself() {
