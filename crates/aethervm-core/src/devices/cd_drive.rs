@@ -4,7 +4,7 @@
 use std::fs::File;
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub const COMMAND_SIZE: usize = 16;
 const SECTOR_SIZE: usize = 2048;
@@ -46,20 +46,25 @@ impl Disc {
     }
 }
 
+const NEW_DISC: u8 = 2;
+const DISC_GONE: u8 = 3;
+
 #[derive(Default)]
 struct Tray {
     disc: Option<Disc>,
     /// The next command is told that there is another disc.
     is_new: bool,
-    /// The same for those who ask what happened
-    has_event: bool,
+    /// The same for those who ask what happened: `NEW_DISC`, `DISC_GONE` or nothing
+    event: u8,
     /// Whether the system has locked the tray, as it uses the disc
     is_locked: bool,
 }
 
 /// Changes the disc of a drive while the machine runs.
 #[derive(Clone, Default)]
-pub struct DiscTray(Arc<Mutex<Tray>>);
+pub struct DiscTray(Arc<Mutex<Tray>>, Arc<OnceLock<EjectHandler>>);
+
+type EjectHandler = Box<dyn Fn() + Send + Sync>;
 
 impl DiscTray {
     /// The image of the disc in the drive.
@@ -70,7 +75,7 @@ impl DiscTray {
     /// Puts a disc in, instead of the one that may be there.
     pub fn insert(&self, image: &Path) -> io::Result<()> {
         let disc = Some(Disc::open(image)?);
-        *self.0.lock().unwrap() = Tray { disc, is_new: true, has_event: true, is_locked: false };
+        *self.0.lock().unwrap() = Tray { disc, is_new: true, event: NEW_DISC, is_locked: false };
         Ok(())
     }
 
@@ -81,7 +86,14 @@ impl DiscTray {
     }
 
     pub fn eject(&self) {
-        *self.0.lock().unwrap() = Tray::default();
+        let mut tray = self.0.lock().unwrap();
+        let event = if tray.disc.is_some() { DISC_GONE } else { tray.event };
+        *tray = Tray { event, ..Tray::default() };
+    }
+
+    /// Calls this whenever the system itself has ejected a disc. Only the first one is used.
+    pub fn on_eject(&self, handler: EjectHandler) {
+        let _ = self.1.set(handler);
     }
 }
 
@@ -95,7 +107,8 @@ impl CdDrive {
     /// Makes a drive. Without an image it is empty.
     pub fn new(image: Option<&Path>) -> io::Result<Self> {
         let disc = image.map(Disc::open).transpose()?;
-        let tray = DiscTray(Arc::new(Mutex::new(Tray { disc, ..Tray::default() })));
+        let tray = Arc::new(Mutex::new(Tray { disc, ..Tray::default() }));
+        let tray = DiscTray(tray, Arc::default());
         Ok(Self { tray, sense: Sense::default() })
     }
 
@@ -113,7 +126,14 @@ impl CdDrive {
             data.truncate(command[4] as usize);
             return Ok(data);
         }
-        let result = self.tray.0.lock().unwrap().run(command);
+        let mut tray = self.tray.0.lock().unwrap();
+        let had_disc = tray.disc.is_some();
+        let result = tray.run(command);
+        let is_ejected = had_disc && tray.disc.is_none();
+        drop(tray);
+        if let Some(handler) = self.tray.1.get().filter(|_| is_ejected) {
+            handler();
+        }
         self.sense = result.as_ref().err().copied().unwrap_or_default();
         result
     }
@@ -242,8 +262,8 @@ impl Tray {
             return vec![0, 2, 0x80, MEDIA_MASK]; // Nothing of that
         }
         let has_disc = if self.disc.is_some() { 2 } else { 0 };
-        let new_disc = if std::mem::take(&mut self.has_event) { 2 } else { 0 };
-        vec![0, 6, MEDIA, MEDIA_MASK, new_disc, has_disc, 0, 0]
+        let event = std::mem::take(&mut self.event);
+        vec![0, 6, MEDIA, MEDIA_MASK, event, has_disc, 0, 0]
     }
 }
 
@@ -300,7 +320,13 @@ mod tests {
         assert_eq!((sense[2], sense[12]), (5, 0x21));
         let contents = drive.execute(&command(&[0x43, 0, 0, 0, 0, 0, 0, 0, 12])).unwrap();
         assert_eq!(contents, [0, 18, 1, 1, 0, 0x14, 1, 0, 0, 0, 0, 0]);
-        drive.execute(&command(&[0x1B, 0, 0, 0, 2])).unwrap();
+        let ejected = Arc::new(Mutex::new(0));
+        let count = Arc::clone(&ejected);
+        drive.tray().on_eject(Box::new(move || *count.lock().unwrap() += 1));
+        for _ in 0..2 {
+            drive.execute(&command(&[0x1B, 0, 0, 0, 2])).unwrap();
+        }
+        assert_eq!(*ejected.lock().unwrap(), 1);
         assert_eq!(drive.execute(&command(&[0])), Err(NO_DISC));
         // Another disc is announced once.
         let tray = drive.tray();
@@ -315,6 +341,10 @@ mod tests {
         assert!(tray.is_in_use());
         tray.eject();
         assert!(!tray.is_in_use());
+        // The system is told, but did not do it.
+        assert_eq!(drive.execute(&ask_events).unwrap()[4..6], [3, 0]);
+        assert_eq!(drive.execute(&ask_events).unwrap()[4..6], [0, 0]);
+        assert_eq!(*ejected.lock().unwrap(), 1);
         assert_eq!(drive.execute(&command(&[0])), Err(NO_DISC));
         drop(drive);
         std::fs::remove_file(image).unwrap();

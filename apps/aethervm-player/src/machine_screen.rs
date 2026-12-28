@@ -51,6 +51,10 @@ const WM_GPU_SCREEN: u32 = WM_APP + 2;
 const WM_CROP: u32 = WM_APP + 3;
 /// The machine may have changed the size of its screen.
 const WM_NEW_SIZE: u32 = WM_APP + 4;
+/// The disc in the settings has changed, which belongs in the drive now.
+pub const WM_NEW_DISC: u32 = WM_APP + 5;
+/// The system has ejected the disc.
+const WM_DISC_EJECTED: u32 = WM_APP + 6;
 const KEY_POWER: u16 = 116;
 
 /// The smallest and largest screen a machine is asked for, in pixels. Its monitor's description has
@@ -191,6 +195,12 @@ impl Screen {
             Err(e) => drop(sender.send(Err(e))),
         });
         let window = receiver.recv().expect("window thread ended early")?;
+        if let Some(tray) = &shared.tray {
+            tray.on_eject(Box::new(move || {
+                let window = HWND(window as *mut _);
+                let _ = unsafe { PostMessageW(window, WM_DISC_EJECTED, WPARAM(0), LPARAM(0)) };
+            }));
+        }
         Ok(Self { shared, window })
     }
 
@@ -585,7 +595,43 @@ fn insert_disc(shared: &Shared, disc: PathBuf) -> std::result::Result<(), String
         let inserted = tray.insert(&disc);
         inserted.map_err(|e| format!("{} cannot be used: {e}", disc.display()))?;
     }
+    machines::remember_disc(&shared.folder, &disc);
     change_config(shared, |config| config.disc = Some(disc))
+}
+
+/// Puts the disc of the settings into the drive, or takes the old one out. If that does not work or
+/// the user does not want it after all, the settings get the old one back.
+fn use_new_disc(window: HWND, shared: &Shared) {
+    let Some(tray) = &shared.tray else {
+        return tell(window, shared, "The disc changes at the next start");
+    };
+    let (new, old) = (Config::load(&shared.folder).disc, tray.disc());
+    if new == old {
+        return;
+    }
+    if tray.is_in_use() {
+        manager::bring_to_front(window);
+    }
+    let result = match new {
+        _ if !may_take_disc(window, shared, &androids::title(&shared.folder)) => {
+            change_config(shared, |config| config.disc = old)
+        }
+        Some(disc) => {
+            let inserted = insert_disc(shared, disc);
+            if inserted.is_err() {
+                let _ = change_config(shared, |config| config.disc = old);
+            }
+            inserted
+        }
+        None => {
+            tray.eject();
+            Ok(())
+        }
+    };
+    if let Err(text) = result {
+        let text = HSTRING::from(text);
+        unsafe { MessageBoxW(window, &text, w!("AetherVM"), MB_OK | MB_ICONWARNING) };
+    }
 }
 
 /// Changes the machine's settings for the next start.
@@ -785,6 +831,12 @@ extern "system" fn screen_proc(window: HWND, message: u32, w: WPARAM, l: LPARAM)
                 if FIT_LATER.get() && w.0 as u32 == SIZE_RESTORED {
                     announce_size(window);
                 }
+            }
+            WM_NEW_DISC => use_new_disc(window, &shared),
+            // Unless another disc is in the drive already. Its settings are not worth a message.
+            WM_DISC_EJECTED if shared.tray.as_ref().is_some_and(|tray| tray.disc().is_none()) => {
+                let _ = change_config(&shared, |config| config.disc = None);
+                tell(window, &shared, "The disc was ejected");
             }
             WM_NEW_SIZE => follow_machine(window, &shared),
             WM_ENTERSIZEMOVE => IN_USERS_HAND.set(true),

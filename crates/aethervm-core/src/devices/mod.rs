@@ -13,6 +13,7 @@ pub(crate) mod ps2;
 pub mod rtc;
 pub mod serial;
 pub(crate) mod svga;
+pub(crate) mod svga3d;
 pub(crate) mod usb_mouse;
 pub(crate) mod usb_sound;
 pub mod virtio_blk;

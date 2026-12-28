@@ -38,6 +38,12 @@ pub fn create_blank(path: &Path, size: u64) -> io::Result<File> {
     Ok(file)
 }
 
+/// Makes a disk larger. The new part is empty, and a system has to be told to use it.
+pub fn enlarge(path: &Path, size: u64) -> io::Result<()> {
+    let file = File::options().write(true).open(path)?;
+    if size > file.metadata()?.len() { file.set_len(size) } else { Ok(()) }
+}
+
 /// Writes a GPT disk holding `partitions`. An interrupted build never leaves `path` behind.
 pub fn build_gpt_disk(path: &Path, partitions: &[Partition]) -> io::Result<()> {
     let mut start = ALIGNMENT;

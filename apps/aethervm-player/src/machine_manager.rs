@@ -153,7 +153,9 @@ impl Machine {
             }
             Section::Storage => {
                 let mut disk = machine_settings::disk_text(config.disk_gb, self.disk);
-                if config.disk_type == DiskType::Sata {
+                if !config.has_disk {
+                    disk = machine_settings::NO_DISK.into();
+                } else if config.disk_type == DiskType::Sata {
                     disk += ", SATA";
                 }
                 vec![

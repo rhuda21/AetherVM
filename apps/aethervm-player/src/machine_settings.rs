@@ -2,9 +2,11 @@
 //! is changed before the user confirms.
 
 use crate::androids;
+use crate::disk_image;
 use crate::file_dialog;
 use crate::fluent::{self, Align, Canvas, Font, Look, RADIUS, Rect, Theme};
 use crate::gpu;
+use crate::machine_screen::WM_NEW_DISC;
 use crate::machines::{
     self, Config, Connection, DISK_SIZES, DiskType, Graphics, MEMORY_SIZES, SCREENS, SoundCard,
     Start,
@@ -78,6 +80,8 @@ enum Control {
     Gpu,
     OpenGl,
     Disc,
+    /// The button beside the disc that takes it out
+    Eject,
     Disk,
     DiskType,
     Network,
@@ -139,7 +143,7 @@ const CARDS: [(Section, Control, char, &str, &str); 18] = [
         "Accelerate OpenGL and the desktop",
         "Needs Mesa 25.2 or newer in Linux, or the screen stays black",
     ),
-    (Section::Storage, Control::Disc, '\u{E958}', "Disc", "Taken out once it has installed a system"),
+    (Section::Storage, Control::Disc, '\u{E958}', "Disc", "An ISO file, like a CD or DVD"),
     (Section::Storage, Control::Disk, '\u{EDA2}', "Disk", "Its file grows as it fills up"),
     (Section::Storage, Control::DiskType, '\u{E950}', "Disk type", "Windows needs SATA"),
     (Section::Network, Control::Network, '\u{E774}', "Connection", ""), // See `about_network`
@@ -170,8 +174,10 @@ struct Page {
     /// How large the disk's file is and what it takes, in bytes, once there is one
     disk: Option<(u64, u64)>,
     is_new: bool,
-    /// While a machine runs, only its name can change.
+    /// While a machine runs, only its name and disc can change.
     running: bool,
+    /// Disc images that were used last
+    recent_discs: Vec<PathBuf>,
     /// Whether the driver for bridged networks is there
     can_bridge: bool,
     /// The network cards of the computer
@@ -223,7 +229,7 @@ const DISK_TYPES: [(DiskType, &str); 2] =
 const GRAPHICS: [(Graphics, &str); 3] = [
     (Graphics::Virtio, "Virtio (fastest)"),
     (Graphics::Basic, "Basic"),
-    (Graphics::VmWare, "VMware (new, 2D)"),
+    (Graphics::VmWare, "VMware (new)"),
 ];
 
 const SOUND_CARDS: [(SoundCard, &str); 3] = [
@@ -332,12 +338,18 @@ pub fn disc_text(disc: Option<&Path>) -> String {
 }
 
 /// Describes a disk: its size, and what its file takes once it exists.
+pub const NO_DISK: &str = "No disk";
+
 pub fn disk_text(planned_gb: u32, disk: Option<(u64, u64)>) -> String {
     let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
     match disk {
         Some((size, taken)) => format!("{:.0} GB, {:.1} GB used", gb(size), gb(taken)),
         None => format!("{planned_gb} GB"),
     }
+}
+
+fn whole_gb(bytes: u64) -> u32 {
+    (bytes >> 30) as u32
 }
 
 /// The usual choices, and the current one if the user has set an unusual one in the file.
@@ -439,6 +451,26 @@ impl Page {
         choices
     }
 
+    /// No disk, or its size. The size of one that is there already can only grow.
+    fn disk_choices(&self) -> Vec<Option<u32>> {
+        let sizes = match self.disk {
+            Some((size, _)) => {
+                let now = whole_gb(size);
+                let larger = DISK_SIZES.into_iter().filter(|&gb| gb > now);
+                [now].into_iter().chain(larger).collect()
+            }
+            None => with_current(&DISK_SIZES, self.config.disk_gb),
+        };
+        [None].into_iter().chain(sizes.into_iter().map(Some)).collect()
+    }
+
+    /// No disc, the one in the drive, and others that were used last.
+    fn discs(&self) -> Vec<Option<PathBuf>> {
+        let now = &self.config.disc;
+        let others = self.recent_discs.iter().cloned().map(Some).filter(|disc| disc != now);
+        [None].into_iter().chain(now.is_some().then(|| now.clone())).chain(others).collect()
+    }
+
     /// The lines of a control's list, and which one is selected.
     fn lines(&self, control: Control) -> (Vec<String>, usize) {
         fn list<T: PartialEq>(
@@ -477,17 +509,22 @@ impl Page {
                 list(with_current(&SCREENS, config.screen), config.screen, screen_text)
             }
             Control::Disk => {
-                let sizes = with_current(&DISK_SIZES, config.disk_gb);
-                list(sizes, config.disk_gb, |size| disk_text(size, None))
+                let now = config.has_disk.then_some(config.disk_gb);
+                let used = self.disk.map(|(size, _)| whole_gb(size));
+                list(self.disk_choices(), now, |size| match size {
+                    None => NO_DISK.into(),
+                    Some(gb) if used == Some(gb) => disk_text(gb, self.disk),
+                    Some(gb) if used.is_some() => format!("Enlarge to {gb} GB"),
+                    Some(gb) => disk_text(gb, None),
+                })
             }
             Control::Network => list(self.connections(), config.network, connection_text),
             Control::Adapter => {
                 list(self.adapter_choices(), config.adapter.clone(), adapter_text)
             }
             Control::Disc => {
-                let mut lines = vec![disc_text(None)];
-                lines.extend(config.disc.as_ref().map(|disc| disc_text(Some(disc))));
-                let selected = lines.len() - 1;
+                let (mut lines, selected) =
+                    list(self.discs(), config.disc.clone(), |disc| disc_text(disc.as_deref()));
                 lines.push("Choose a file...".into());
                 (lines, selected)
             }
@@ -512,12 +549,15 @@ impl Page {
                 self.config.screen = with_current(&SCREENS, self.config.screen)[line];
             }
             Control::Disk => {
-                self.config.disk_gb = with_current(&DISK_SIZES, self.config.disk_gb)[line];
+                let size = self.disk_choices()[line];
+                self.config.has_disk = size.is_some();
+                let own_size = self.disk.map(|(size, _)| whole_gb(size));
+                self.config.disk_gb = size.or(own_size).unwrap_or(self.config.disk_gb);
             }
             Control::Network => self.config.network = self.connections()[line],
             Control::Adapter => self.config.adapter = self.adapter_choices()[line].clone(),
             Control::Disc if line == count - 1 => return Outcome::PickDisc,
-            Control::Disc if line == 0 => self.config.disc = None,
+            Control::Disc => self.config.disc = self.discs().swap_remove(line),
             _ => {}
         }
         Outcome::Nothing
@@ -527,13 +567,23 @@ impl Page {
     fn is_on(&self, control: Control) -> Option<bool> {
         match control {
             Control::Follow => Some(self.has_virtio_graphics() && self.config.follow_window),
-            Control::Gpu => Some(self.has_virtio_graphics() && self.config.gpu),
+            Control::Gpu => Some(self.knows_3d() && self.config.gpu),
             Control::OpenGl => Some(self.can_use_opengl() && self.config.opengl),
             _ => None,
         }
     }
 
-    /// The other graphics cards can do neither 3D nor follow the window.
+    /// Only one graphics card can do no 3D at all.
+    fn knows_3d(&self) -> bool {
+        self.config.graphics != Graphics::Basic
+    }
+
+    /// Whether everything for 3D is there. Only one graphics card needs a program for it.
+    fn can_do_3d(&self) -> bool {
+        self.knows_3d() && (self.has_renderer || !self.has_virtio_graphics())
+    }
+
+    /// The other graphics cards cannot follow the window.
     fn has_virtio_graphics(&self) -> bool {
         self.config.graphics == Graphics::Virtio
     }
@@ -547,12 +597,13 @@ impl Page {
         match control {
             Control::Section(_) | Control::Name | Control::Ok | Control::Cancel => true,
             Control::Line(_) => self.open.is_some(),
+            Control::Eject => self.config.disc.is_some(),
+            Control::Disc => true,
             _ if self.running => false,
-            // What is on the disk needs its size.
-            Control::Disk => self.disk.is_none(),
+            Control::DiskType => self.config.has_disk,
             Control::Follow => self.has_virtio_graphics(),
             // Can always be turned off.
-            Control::Gpu => self.has_virtio_graphics() && (self.has_renderer || self.config.gpu),
+            Control::Gpu => self.can_do_3d() || (self.knows_3d() && self.config.gpu),
             Control::OpenGl => self.can_use_opengl(),
             Control::NetworkCard => self.config.network != Connection::Off,
             Control::Adapter => self.config.network == Connection::Bridged,
@@ -576,6 +627,10 @@ impl Page {
             }
             Control::Ok => Rect::new(RIGHT - 216.0, FOOTER, 104.0, 32.0),
             Control::Cancel => Rect::new(RIGHT - 104.0, FOOTER, 104.0, 32.0),
+            Control::Eject => {
+                let disc = self.area(Control::Disc);
+                Rect { x: disc.x - disc.height - 8.0, width: disc.height, ..disc }
+            }
             Control::Line(line) => {
                 let list = self.list_area().unwrap_or_default();
                 let y = list.y + 4.0 + line as f32 * LINE_HEIGHT;
@@ -603,7 +658,11 @@ impl Page {
     /// Everything that can be operated while no list is open.
     fn controls(&self) -> Vec<Control> {
         let sections = SECTIONS.into_iter().map(|section| Control::Section(section.0));
-        let cards = self.cards().map(|card| card.1);
+        let cards = self.cards().flat_map(|card| {
+            // From left to right
+            let button = (card.1 == Control::Disc).then_some(Control::Eject);
+            button.into_iter().chain([card.1])
+        });
         let all = sections.chain(cards).chain([Control::Ok, Control::Cancel]);
         all.filter(|&control| self.is_enabled(control)).collect()
     }
@@ -648,6 +707,7 @@ impl Page {
                 self.config.opengl = false;
             }
             Control::OpenGl => self.config.opengl ^= true,
+            Control::Eject => self.config.disc = None,
             Control::Follow => self.config.follow_window ^= true,
             Control::Ok => return Outcome::Save,
             Control::Cancel => return Outcome::Close,
@@ -702,7 +762,7 @@ impl Page {
 
     fn note(&self) -> &'static str {
         match () {
-            _ if self.running => "It is running, so only its name can change",
+            _ if self.running => "It is running, so only its name and disc can change",
             _ if self.is_new && self.config.disc.is_none() => {
                 "Choose the disc image of a system under Storage"
             }
@@ -725,11 +785,23 @@ impl Page {
         canvas.text(text, title, Font::Title, Align::Left, theme.text);
         for (card, control, icon, title, mut explanation) in self.cards() {
             match control {
-                Control::Follow | Control::Gpu | Control::OpenGl if !self.has_virtio_graphics() => {
+                Control::Follow | Control::OpenGl if !self.has_virtio_graphics() => {
                     explanation = "Needs the Virtio graphics card";
                 }
-                Control::Gpu if !self.has_renderer => {
+                Control::Gpu if !self.knows_3d() => {
+                    explanation = "Needs the Virtio or VMware graphics card";
+                }
+                Control::Gpu if !self.can_do_3d() => {
                     explanation = "Needs the emulator of the Android SDK";
+                }
+                Control::Disk if !self.config.has_disk && self.disk.is_some() => {
+                    explanation = "Taken out, but nothing on it is lost";
+                }
+                Control::Disk if !self.config.has_disk => {
+                    explanation = "It runs from a disc or the network";
+                }
+                Control::Disk if self.disk.is_some() => {
+                    explanation = "Can get larger, but not smaller again";
                 }
                 Control::Network => {
                     explanation = about_network(self.config.network, self.can_bridge);
@@ -744,19 +816,24 @@ impl Page {
             let icon_area = Rect::new(card.x + 16.0, card.y, 20.0, card.height);
             canvas.icon(icon, icon_area, Font::LargeIcon, theme.text);
             let area = self.area(control);
-            let text = Rect::new(card.x + 56.0, card.y + 12.0, area.x - card.x - 64.0, 20.0);
+            let mut end = area.x;
+            if control == Control::Disc {
+                let (area, look) = (self.area(Control::Eject), self.look(Control::Eject));
+                canvas.button(area, "", false, look, theme);
+                let is_off = look == Look::Disabled;
+                let colour = if is_off { theme.text_disabled } else { theme.text };
+                canvas.icon('\u{F847}', area, Font::Icon, colour);
+                end = area.x;
+            }
+            let text = Rect::new(card.x + 56.0, card.y + 12.0, end - card.x - 64.0, 20.0);
             canvas.text(title, text, Font::Body, Align::Left, theme.text);
             // The words beside a switch are higher than the explanation.
             let text = Rect { y: card.y + 34.0, height: 16.0, ..text };
             canvas.text(explanation, text, Font::Caption, Align::Left, theme.text_secondary);
             let look = self.look(control);
-            match (control, self.is_on(control), self.disk) {
-                (Control::Name, ..) => {}
-                (_, Some(on), _) => canvas.switch(area, on, look, theme),
-                (Control::Disk, _, Some(_)) => {
-                    let text = disk_text(0, self.disk);
-                    canvas.text(&text, area, Font::Body, Align::Right, theme.text);
-                }
+            match (control, self.is_on(control)) {
+                (Control::Name, _) => {}
+                (_, Some(on)) => canvas.switch(area, on, look, theme),
                 _ => {
                     let (lines, selected) = self.lines(control);
                     canvas.drop_down(area, &lines[selected], look, theme);
@@ -825,11 +902,21 @@ pub fn open(owner: HWND, subject: Subject, section: Section, done: fn(&Path)) ->
         Subject::Existing { folder, disk, running } => {
             let name = androids::title(folder);
             let title = format!("{name} settings");
-            (Config::load(folder), name, title, *disk, *running)
+            let mut config = Config::load(folder);
+            if let Some((size, _)) = disk {
+                // The setting was for making it.
+                config.disk_gb = whole_gb(*size);
+            }
+            (config, name, title, *disk, *running)
         }
+    };
+    let home = match &subject {
+        Subject::New { home } => home.as_path(),
+        Subject::Existing { folder, .. } => folder.parent().unwrap_or(folder),
     };
     let page = Page {
         section,
+        recent_discs: machines::recent_discs(home),
         config: config.clone(),
         disk,
         is_new: matches!(subject, Subject::New { .. }),
@@ -996,11 +1083,27 @@ fn save() -> std::result::Result<PathBuf, String> {
             Subject::Existing { folder, .. } => {
                 if config != old_config {
                     // It may have been started elsewhere meanwhile.
-                    if androids::is_locked(folder) {
+                    let is_running = androids::is_locked(folder);
+                    let only_disc = Config { disc: old_config.disc.clone(), ..config.clone() };
+                    if is_running && only_disc != *old_config {
                         return Err(format!("Shut {old_name} down before you change it."));
+                    }
+                    let config = match is_running {
+                        // Its own window may have changed something else meanwhile.
+                        true => Config { disc: config.disc.clone(), ..Config::load(folder) },
+                        false => config.clone(),
+                    };
+                    if config.disk_gb > old_config.disk_gb && state.page.disk.is_some() {
+                        let size = (config.disk_gb as u64) << 30;
+                        let enlarged = disk_image::enlarge(&folder.join(androids::DISK), size);
+                        enlarged.map_err(|e| format!("The disk cannot be enlarged: {e}"))?;
                     }
                     let saved = config.save(folder);
                     saved.map_err(|e| format!("The settings cannot be saved: {e}"))?;
+                    if let Some(screen) = window_of(folder).filter(|_| is_running) {
+                        let (w, l) = (WPARAM(0), LPARAM(0));
+                        let _ = unsafe { PostMessageW(screen, WM_NEW_DISC, w, l) };
+                    }
                 }
                 if name != old_name {
                     let renamed = androids::rename(folder, name);
@@ -1108,6 +1211,7 @@ mod tests {
             disk: None,
             is_new: false,
             running: false,
+            recent_discs: vec!["C:\\a\\old.iso".into(), "C:\\a\\linux.iso".into()],
             can_bridge: true,
             adapters: (1..20).map(|number| format!("Ethernet {number}")).collect(),
             has_renderer: true,
@@ -1168,6 +1272,7 @@ mod tests {
             boot_order: vec![BootDevice::Network, BootDevice::Disc, BootDevice::Disk],
             cores: 1,
             memory_mb: 4096,
+            has_disk: true,
             disk_gb: 40,
             disk_type: DiskType::Sata,
             graphics: Graphics::Basic,
@@ -1185,6 +1290,10 @@ mod tests {
         assert_eq!(page.config, config);
         pick(&mut page, Control::Disc, "No disc");
         assert_eq!(page.config.disc, None);
+        pick(&mut page, Control::Disc, "old.iso");
+        assert_eq!(page.config.disc, Some("C:\\a\\old.iso".into()));
+        let lines = ["No disc", "old.iso", "linux.iso", "Choose a file..."].map(String::from);
+        assert_eq!(page.lines(Control::Disc), (lines.to_vec(), 1));
         assert_eq!(click(&mut page, Control::Ok), Outcome::Save);
         assert_eq!(click(&mut page, Control::Cancel), Outcome::Close);
     }
@@ -1205,7 +1314,7 @@ mod tests {
         // The other Intel card is fine too, but the fast start is only for Linux.
         pick(&mut page, Control::NetworkCard, "Intel 82540EM (older)");
         assert_eq!(page.guest(), Guest::Windows);
-        pick(&mut page, Control::Graphics, "VMware (new, 2D)");
+        pick(&mut page, Control::Graphics, "VMware (new)");
         assert_eq!(page.guest(), Guest::Windows);
         pick(&mut page, Control::Start, "Fast start");
         assert_eq!(page.lines(Control::Guest).0, ["Linux", "Windows", "Own choice"]);
@@ -1253,17 +1362,39 @@ mod tests {
     }
 
     #[test]
-    fn a_running_machine_and_a_used_disk_stay_as_they_are() {
+    fn a_disk_can_be_taken_out_put_back_and_enlarged() {
         let mut page = page();
-        page.disk = Some((1, 1));
-        visit(&mut page, Control::Disk);
-        assert_eq!(page.open, None);
+        pick(&mut page, Control::Disk, "No disk");
+        assert!(!page.config.has_disk && !page.is_enabled(Control::DiskType));
+        page.disk = Some((40 << 30, 3 << 30));
+        page.config.disk_gb = 40;
+        let (lines, selected) = page.lines(Control::Disk);
+        assert_eq!((lines[1].as_str(), selected), ("40 GB, 3.0 GB used", 0));
+        assert!(lines.contains(&"Enlarge to 60 GB".into()) && lines.len() == 5);
+        pick(&mut page, Control::Disk, "Enlarge to 60 GB");
+        assert_eq!((page.config.has_disk, page.config.disk_gb), (true, 60));
+        // Taking it out does not enlarge it.
+        pick(&mut page, Control::Disk, "No disk");
+        assert_eq!((page.config.has_disk, page.config.disk_gb), (false, 40));
+        pick(&mut page, Control::Disk, "40 GB, 3.0 GB used");
+        assert!(page.config.has_disk);
+    }
+
+    #[test]
+    fn a_running_machine_stays_as_it_is() {
+        let mut page = page();
         page.running = true;
-        for (_, control, ..) in CARDS {
+        for (_, control, ..) in CARDS.into_iter().filter(|card| card.1 != Control::Disc) {
             visit(&mut page, control);
             assert_eq!((page.open, &page.config), (None, &Config::default()));
         }
         assert_eq!(click(&mut page, Control::Ok), Outcome::Save);
+        // Only the disc can be changed, or taken out with its button.
+        pick(&mut page, Control::Disc, "linux.iso");
+        assert!(page.config.disc.is_some());
+        click(&mut page, Control::Eject);
+        assert_eq!(page.config, Config::default());
+        assert!(!page.is_enabled(Control::Eject));
     }
 
     #[test]

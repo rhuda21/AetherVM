@@ -1,10 +1,11 @@
-//! A graphics card like the one of VMware's machines (SVGA II), without 3D. Linux has a driver for
-//! it. The guest puts commands into a ring in the card's memory, and the card copies pictures from
-//! its own memory or the guest's to the screen.
+//! A graphics card like the one of VMware's machines (SVGA II). Linux has a driver for it. The guest
+//! puts commands into a ring in the card's memory, and the card copies pictures from its own memory
+//! or the guest's to the screen. `svga3d` runs the commands for 3D.
 //!
 //! Until the driver takes over, the firmware uses the registers of `basic_display`.
 
 use super::basic_display::{Clock, Layout, MappedBar, Picture, SizeRegisters};
+use super::svga3d::{Regions, Renderer, Shown};
 use super::pci::{ConfigSpace, FIXED_PORTS, Msi, PORT_COUNT, PciDevice};
 use super::virtio_gpu::Display;
 use crate::memory::{GuestMemory, Mapper};
@@ -92,11 +93,20 @@ const FENCE: usize = 6;
 const RING_LOCKED_LINE: usize = 8;
 const FENCE_GOAL: usize = 289;
 const RING_BUSY: usize = 290;
+/// The version of the commands for 3D is in both, since old drivers know only the first.
+const RING_3D_VERSION: usize = 7;
+const RING_3D_VERSION_AGAIN: usize = 17;
+const RING_3D_ABILITIES: Range<usize> = 32..288;
 const NUMBER_COUNT: u32 = 291;
 
 /// Fences, a chosen length of lines, messages, reserving room, regions of guest memory, and screens
 /// as objects
 const RING_ABILITY_BITS: u32 = 1 << 0 | 1 << 2 | 1 << 5 | 1 << 6 | 1 << 8 | 1 << 9;
+
+/// What there is only with 3D: commands for it, and their version in two places
+const ABILITY_3D: u32 = 1 << 14;
+const RING_ABILITY_3D: u32 = 1 << 10;
+const VERSION_3D: u32 = 0x2_0001;
 
 // Events
 const ANY_FENCE: u32 = 1 << 0;
@@ -167,16 +177,23 @@ pub struct Svga {
     /// Whether commands may be waiting
     is_rung: bool,
     has_complained: bool,
+    /// What the guest is told about 3D, or nothing if there is none
+    abilities_3d: Vec<u32>,
+    /// Started when the guest uses 3D for the first time
+    renderer: Option<Renderer>,
+    complaints_3d: usize,
     waker: Waker,
     _clock: Clock,
 }
 
 impl Svga {
-    /// `waker` has the device handle commands and look at the picture.
+    /// `waker` has the device handle commands and look at the picture. `abilities_3d` comes from
+    /// `svga3d::abilities`, and is empty for a card without 3D.
     pub fn new(
         display: Box<dyn Display>,
         [for_picture, for_ring]: [Mapper; 2],
         waker: Waker,
+        abilities_3d: Vec<u32>,
     ) -> windows::core::Result<Self> {
         let mut config = ConfigSpace::new(0x15AD, 0x0405, 0x03_0000);
         // Ports, memory, bus master, no interrupt line
@@ -213,10 +230,13 @@ impl Svga {
             has_driver: false,
             is_rung: false,
             has_complained: false,
+            abilities_3d,
+            renderer: None,
+            complaints_3d: 0,
             _clock: Clock::start(waker.clone()),
             waker,
         };
-        card.set_number(RING_ABILITIES, RING_ABILITY_BITS);
+        card.tell_abilities();
         Ok(card)
     }
 
@@ -226,6 +246,20 @@ impl Svga {
 
     fn set_number(&self, index: usize, val: u32) {
         self.ring.memory.number(index).store(val, Ordering::SeqCst);
+    }
+
+    /// Fills in what the ring's memory tells about the card.
+    fn tell_abilities(&self) {
+        let has_3d = !self.abilities_3d.is_empty();
+        let more = if has_3d { RING_ABILITY_3D } else { 0 };
+        self.set_number(RING_ABILITIES, RING_ABILITY_BITS | more);
+        if has_3d {
+            self.set_number(RING_3D_VERSION, VERSION_3D);
+            self.set_number(RING_3D_VERSION_AGAIN, VERSION_3D);
+            for (place, &val) in RING_3D_ABILITIES.zip(&self.abilities_3d) {
+                self.set_number(place, val);
+            }
+        }
     }
 
     /// The size the guest has chosen, or the one the user wants.
@@ -258,7 +292,8 @@ impl Svga {
             PICTURE_START => self.memory.address(&self.config),
             PICTURE_MEMORY => PICTURE_SIZE,
             PICTURE_BYTES => self.line().saturating_mul(self.size().1).min(PICTURE_SIZE),
-            ABILITIES => ABILITY_BITS,
+            ABILITIES if self.abilities_3d.is_empty() => ABILITY_BITS,
+            ABILITIES => ABILITY_BITS | ABILITY_3D,
             RING_START => self.ring.address(&self.config),
             RING_BYTES => RING_SIZE,
             BUSY => self.is_rung as u32,
@@ -280,7 +315,7 @@ impl Svga {
                 self.waker.wake();
                 return;
             }
-            RING_READY => self.set_number(RING_ABILITIES, RING_ABILITY_BITS),
+            RING_READY => self.tell_abilities(),
             ENABLE if val & ENABLED == 0 => self.has_screen = false,
             _ => {}
         }
@@ -318,11 +353,71 @@ impl Svga {
             self.announce(PROGRESS);
         }
         self.is_rung = false;
+        if let Some(mut renderer) = self.renderer.take() {
+            renderer.answer(false, &Reach { card: self, mem });
+            self.renderer = Some(renderer);
+        }
+    }
+
+    /// Runs a command for 3D.
+    fn run_3d(&mut self, words: &[u32], mem: &GuestMemory) {
+        let mut renderer = match self.renderer.take() {
+            Some(renderer) => renderer,
+            None => match Renderer::new() {
+                Ok(renderer) => {
+                    println!("[AetherVM] The guest uses 3D on the graphics card.");
+                    renderer
+                }
+                Err(e) => return self.complain(&format!("cannot start 3D: {e}")),
+            },
+        };
+        // The number, and how many bytes follow
+        let args = words.get(2..).unwrap_or(&[]);
+        let shown = renderer.run(words[0], args, &Reach { card: self, mem });
+        for complaint in renderer.take_complaints() {
+            self.complain_about_3d(&complaint);
+        }
+        self.renderer = Some(renderer);
+        if let Some(shown) = shown.filter(|_| self.has_screen) {
+            self.show(&shown);
+        }
+    }
+
+    fn show(&mut self, shown: &Shown) {
+        let size = self.picture.size();
+        let (width, height) = (size.0 as i64, size.1 as i64);
+        for &[left, top, right, bottom] in &shown.parts {
+            let start = (left as i64).max(-shown.left);
+            let end = (right as i64).min(width - shown.left);
+            if start >= end {
+                continue;
+            }
+            let (start, count) = (start as usize, (end - start) as usize);
+            for y in top..bottom {
+                let to = y as i64 + shown.top;
+                if !(0..height).contains(&to) {
+                    continue;
+                }
+                let from = (y * shown.width + start) * 4;
+                let x = (start as i64 + shown.left) as usize;
+                let line = self.picture.line_mut(x, to as usize, count);
+                line.copy_from_slice(&shown.pixels[from..from + count * 4]);
+            }
+        }
     }
 
     /// Tells the log once what the guest wanted in vain.
     fn complain(&mut self, text: &str) {
         if !std::mem::replace(&mut self.has_complained, true) {
+            eprintln!("[AetherVM] The graphics card {text}.");
+        }
+    }
+
+    /// Tells the log what went wrong with 3D, but not forever.
+    fn complain_about_3d(&mut self, text: &str) {
+        const MOST: usize = 20;
+        if self.complaints_3d < MOST {
+            self.complaints_3d += 1;
             eprintln!("[AetherVM] The graphics card {text}.");
         }
     }
@@ -373,6 +468,9 @@ impl Svga {
                 }
             }
             FILL_REGION => self.fill_region(&words[1..], mem),
+            _ if COMMANDS_3D.contains(&words[0]) && !self.abilities_3d.is_empty() => {
+                self.run_3d(words, mem);
+            }
             // Nothing else can be seen: Windows shows its own pointer.
             _ => {}
         }
@@ -457,7 +555,7 @@ impl Svga {
         mem: &GuestMemory,
     ) -> bool {
         if region == OWN_MEMORY {
-            let fits = start + bytes.len() <= PICTURE_SIZE as usize;
+            let fits = start.saturating_add(bytes.len()) <= PICTURE_SIZE as usize;
             match fits {
                 true if is_write => self.memory.memory.write(start, bytes),
                 true => self.memory.memory.read(start, bytes),
@@ -518,6 +616,22 @@ impl Svga {
                 if fill.single { numbers.first().map(|n| n + i as u64) } else { numbers.get(i).copied() };
             *page = number.unwrap_or(0);
         }
+    }
+}
+
+/// How 3D reaches the guest's regions.
+struct Reach<'a> {
+    card: &'a Svga,
+    mem: &'a GuestMemory,
+}
+
+impl Regions for Reach<'_> {
+    fn read(&self, region: u32, start: usize, bytes: &mut [u8]) -> bool {
+        self.card.move_bytes(region, start, bytes, false, self.mem)
+    }
+
+    fn write(&self, region: u32, start: usize, bytes: &[u8]) -> bool {
+        self.card.move_bytes(region, start, &mut bytes.to_vec(), true, self.mem)
     }
 }
 
@@ -740,10 +854,15 @@ mod tests {
     const END: u32 = START + 128;
 
     fn card() -> (Svga, Seen) {
+        card_with(Vec::new())
+    }
+
+    fn card_with(abilities_3d: Vec<u32>) -> (Svga, Seen) {
         let seen = Seen::default();
         let waker = Waker::new(&Arc::default(), 0);
         let mappers = [Mapper::for_tests(), Mapper::for_tests()];
-        let mut card = Svga::new(Box::new(Screen(Arc::clone(&seen))), mappers, waker).unwrap();
+        let display = Box::new(Screen(Arc::clone(&seen)));
+        let mut card = Svga::new(display, mappers, waker, abilities_3d).unwrap();
         for (number, val) in [(MIN, START), (MAX, END), (NEXT, START), (STOP, START)] {
             card.set_number(number, val);
         }

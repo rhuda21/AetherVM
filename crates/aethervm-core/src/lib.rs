@@ -23,6 +23,7 @@ use devices::cd_drive::CdDrive;
 use devices::e1000e::{E1000e, Model};
 use devices::ps2::Ps2Keyboard;
 use devices::svga::Svga;
+use devices::svga3d;
 use devices::usb_sound::UsbSound;
 use devices::xhci::Xhci;
 use devices::virtio_blk::VirtioBlk;
@@ -322,13 +323,19 @@ impl VirtualMachine {
         Ok(())
     }
 
-    /// Attaches a screen with a graphics card like the one of VMware's machines, without 3D. Linux
-    /// has a driver for it, and Windows can get one.
-    pub fn attach_svga_display(&mut self, display: Box<dyn Display>) -> Result<()> {
+    /// Attaches a screen with a graphics card like the one of VMware's machines. Linux has a driver
+    /// for it, and Windows can get one. With `has_3d`, the guest can draw with the host's graphics
+    /// card, if that is good enough.
+    pub fn attach_svga_display(&mut self, display: Box<dyn Display>, has_3d: bool) -> Result<()> {
+        let abilities = if has_3d { svga3d::abilities() } else { Ok(Vec::new()) };
+        let abilities = abilities.unwrap_or_else(|e| {
+            eprintln!("[AetherVM] No 3D: {e}");
+            Vec::new()
+        });
         let queue = Arc::new(WakeQueue::default());
         let waker = Waker::new(&queue, self.pci.device_count());
         let mappers = [self.memory.mapper(), self.memory.mapper()];
-        self.pci.attach(Svga::new(display, mappers, waker)?, None);
+        self.pci.attach(Svga::new(display, mappers, waker, abilities)?, None);
         self.device_queues.push(queue);
         Ok(())
     }

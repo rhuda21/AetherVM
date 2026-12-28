@@ -34,6 +34,11 @@ const INTEL_ROMS: [(NetworkCard, &str); 2] =
     [(NetworkCard::Intel82574, "efi-e1000e.rom"), (NetworkCard::Intel82540, "efi-e1000.rom")];
 /// The settings of a machine's own firmware
 const OWN_FIRMWARE_SETTINGS: &str = "firmware settings.fd";
+/// Lists the discs that were used last, beside the machines.
+const DISCS_FILE: &str = "discs.txt";
+const MOST_DISCS: usize = 6;
+const NOTHING_TO_START: &str = "This machine has neither a disk nor a disc to start from. Add one in \
+                                its settings, under Storage.";
 const NO_SYSTEM: &str = "There is no system on the disk yet. Choose the disc image (ISO) of a Linux, \
                          and install it from there.";
 /// Makes systemd tell all programs to draw OpenGL with Vulkan, the desktop's own included. Mesa does
@@ -82,7 +87,7 @@ pub enum Graphics {
     Virtio,
     /// Known to every system, as the firmware sets it up
     Basic,
-    /// Like the one of VMware's machines, but without 3D
+    /// Like the one of VMware's machines
     VmWare,
 }
 
@@ -154,6 +159,8 @@ pub struct Config {
     pub boot_order: Vec<BootDevice>,
     pub cores: u32,
     pub memory_mb: u32,
+    /// Whether its disk is connected. The file of one that was taken out is kept.
+    pub has_disk: bool,
     /// How large the disk is made at the first start
     pub disk_gb: u32,
     pub disk_type: DiskType,
@@ -185,6 +192,7 @@ impl Default for Config {
             boot_order: vec![BootDevice::Disc, BootDevice::Disk],
             cores: 2,
             memory_mb: 2048,
+            has_disk: true,
             disk_gb: 20,
             disk_type: DiskType::Virtio,
             graphics: Graphics::Virtio,
@@ -241,6 +249,7 @@ impl Config {
                     set(&mut config.memory_mb, value, |n| (256..=most).contains(n));
                 }
                 "disk_gb" => set(&mut config.disk_gb, value, |n| (1..=2000).contains(n)),
+                "disk" => config.has_disk = value != "off",
                 "graphics" => config.graphics = named(&GRAPHICS, value).unwrap_or(config.graphics),
                 "disk_type" => {
                     config.disk_type = named(&DISK_TYPES, value).unwrap_or(config.disk_type);
@@ -290,11 +299,11 @@ impl Config {
         let network = name_of(&Connection::NAMES, self.network);
         let adapter = self.adapter.as_deref().unwrap_or_default();
         let sound = name_of(&SOUND_CARDS, self.sound);
-        let switches = [self.follow_window, self.stretch, self.gpu, self.opengl];
-        let [follow, stretch, gpu, opengl] = switches.map(|on| if on { "on" } else { "off" });
+        let switches = [self.has_disk, self.follow_window, self.stretch, self.gpu, self.opengl];
+        let [has_disk, follow, stretch, gpu, opengl] = switches.map(|on| if on { "on" } else { "off" });
         format!(
             "start = {start}\nboot_order = {order}\ncores = {cores}\nmemory_mb = {memory_mb}\n\
-             disk_gb = {disk_gb}\ndisk_type = {disk_type}\ngraphics = {graphics}\n\
+             disk = {has_disk}\ndisk_gb = {disk_gb}\ndisk_type = {disk_type}\ngraphics = {graphics}\n\
              screen = {width}x{height}\nfollow_window = {follow}\nstretch = {stretch}\ndisc = {disc}\n\
              network = {network}\nnetwork_card = {card}\nadapter = {adapter}\n\
              sound = {sound}\ngpu = {gpu}\nopengl = {opengl}\n"
@@ -328,6 +337,25 @@ pub fn disk_usage(folder: &Path) -> Option<(u64, u64)> {
     Some((disk.len(), androids::size(folder)))
 }
 
+/// The disc images that were used last in any machine, the newest first. Those that are gone are
+/// left out.
+pub fn recent_discs(home: &Path) -> Vec<PathBuf> {
+    let text = fs::read_to_string(home.join(DISCS_FILE)).unwrap_or_default();
+    text.lines().map(PathBuf::from).filter(|disc| disc.is_file()).take(MOST_DISCS).collect()
+}
+
+/// Puts a disc image of the machine in this folder at the top of the recent ones.
+pub fn remember_disc(folder: &Path, disc: &Path) {
+    let Some(home) = folder.parent() else { return };
+    let mut discs = recent_discs(home);
+    discs.retain(|known| known != disc);
+    discs.insert(0, disc.into());
+    discs.truncate(MOST_DISCS);
+    let lines: String = discs.iter().map(|disc| format!("{}\n", disc.display())).collect();
+    // Only a convenience, so it may fail.
+    let _ = fs::write(home.join(DISCS_FILE), lines);
+}
+
 /// Adds a machine that nobody has started yet.
 pub fn create(home: &Path, name: &str, config: &Config) -> io::Result<PathBuf> {
     let folder = androids::create_folder(home)?;
@@ -358,7 +386,7 @@ pub fn run(folder: &Path) -> Result<(), Box<dyn Error>> {
     let _lock = androids::lock_soon(folder).map_err(|_| "It is already running.")?;
     let mut config = Config::load(folder);
     let disk = folder.join(androids::DISK);
-    let was_installed = linux_boot::has_system(&disk);
+    let was_installed = config.has_disk && linux_boot::has_system(&disk);
     let linux = match config.start {
         Start::Firmware => None,
         _ => match fast_source(&config, &disk, was_installed) {
@@ -370,9 +398,9 @@ pub fn run(folder: &Path) -> Result<(), Box<dyn Error>> {
     let can_use_network = config.start == Start::Automatic
         && config.network != Connection::Off
         && config.boot_order.contains(&BootDevice::Network);
-    let is_empty = config.disc.is_none() && !disk.exists();
+    let is_empty = config.disc.is_none() && !(config.has_disk && disk.exists());
     if config.start != Start::Firmware && is_empty && !can_use_network {
-        return Err(NO_SYSTEM.into());
+        return Err(if config.has_disk { NO_SYSTEM } else { NOTHING_TO_START }.into());
     }
     if linux.is_none() && config.start == Start::Fast {
         let missing = "There is no Linux that AetherVM can start by itself. In the settings, under \
@@ -380,7 +408,7 @@ pub fn run(folder: &Path) -> Result<(), Box<dyn Error>> {
         return Err(missing.into());
     }
     // Only now, as its size is final.
-    if !disk.exists() {
+    if config.has_disk && !disk.exists() {
         disk_image::create_blank(&disk, config.disk_gb as u64 * GB)?;
     }
 
@@ -389,8 +417,9 @@ pub fn run(folder: &Path) -> Result<(), Box<dyn Error>> {
     if has_firmware {
         install_firmware(&mut vm, folder)?;
     }
-    let sata_disk = (config.disk_type == DiskType::Sata).then_some(disk.as_path());
-    if sata_disk.is_none() {
+    let is_sata = config.disk_type == DiskType::Sata;
+    let sata_disk = (config.has_disk && is_sata).then_some(disk.as_path());
+    if config.has_disk && !is_sata {
         crate::attach_disk(&mut vm, &disk, false)?;
     }
     let mut drive = None;
@@ -398,6 +427,9 @@ pub fn run(folder: &Path) -> Result<(), Box<dyn Error>> {
         let name = || config.disc.clone().unwrap_or_default();
         let new = CdDrive::new(config.disc.as_deref());
         drive = Some(new.map_err(|e| format!("{} cannot be read: {e}", name().display()))?);
+    }
+    if let Some(disc) = &config.disc {
+        remember_disc(folder, disc);
     }
     let tray = drive.as_ref().map(CdDrive::tray);
     vm.attach_sata(drive, sata_disk)
@@ -413,7 +445,7 @@ pub fn run(folder: &Path) -> Result<(), Box<dyn Error>> {
     let has_gpu = match config.graphics {
         Graphics::Virtio => attach_screen(&mut vm, screen, config.gpu, folder),
         Graphics::VmWare => {
-            vm.attach_svga_display(Box::new(screen))?;
+            vm.attach_svga_display(Box::new(screen), config.gpu)?;
             false
         }
         Graphics::Basic => {
@@ -461,7 +493,8 @@ pub fn run(folder: &Path) -> Result<(), Box<dyn Error>> {
             // The user may have changed it meanwhile.
             config = Config::load(folder);
             // The disc has installed a system, so its work is done.
-            if config.disc.is_some() && !was_installed && linux_boot::has_system(&disk) {
+            let is_new = config.has_disk && !was_installed;
+            if config.disc.is_some() && is_new && linux_boot::has_system(&disk) {
                 config.disc = None;
                 config.save(folder)?;
             }
@@ -571,12 +604,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn remembers_the_last_discs() {
+        let home = env::temp_dir().join(format!("aethervm discs {}", std::process::id()));
+        fs::create_dir_all(&home).unwrap();
+        let machine = home.join("1");
+        let discs: Vec<_> = (0..9).map(|i| home.join(format!("{i}.iso"))).collect();
+        for disc in &discs {
+            fs::write(disc, "x").unwrap();
+            remember_disc(&machine, disc);
+        }
+        remember_disc(&machine, &discs[5]);
+        let expected = [5, 8, 7, 6, 4, 3].map(|i: usize| discs[i].clone());
+        assert_eq!(recent_discs(&home), expected);
+        fs::remove_file(&discs[8]).unwrap();
+        assert!(!recent_discs(&home).contains(&discs[8]));
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
     fn settings_survive_saving() {
         let config = Config {
             start: Start::Firmware,
             boot_order: vec![BootDevice::Network, BootDevice::Disk],
             cores: 3,
             memory_mb: 4096,
+            has_disk: false,
             disk_gb: 40,
             disk_type: DiskType::Sata,
             graphics: Graphics::Basic,
