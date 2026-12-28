@@ -12,6 +12,7 @@ pub mod pci;
 pub(crate) mod ps2;
 pub mod rtc;
 pub mod serial;
+pub(crate) mod svga;
 pub(crate) mod usb_mouse;
 pub mod virtio_blk;
 pub mod virtio_console;

@@ -82,9 +82,12 @@ pub enum Graphics {
     Virtio,
     /// Known to every system, as the firmware sets it up
     Basic,
+    /// Like the one of VMware's machines, but without 3D
+    VmWare,
 }
 
-const GRAPHICS: [(Graphics, &str); 2] = [(Graphics::Virtio, "virtio"), (Graphics::Basic, "basic")];
+const GRAPHICS: [(Graphics, &str); 3] =
+    [(Graphics::Virtio, "virtio"), (Graphics::Basic, "basic"), (Graphics::VmWare, "vmware")];
 const DISK_TYPES: [(DiskType, &str); 2] = [(DiskType::Virtio, "virtio"), (DiskType::Sata, "sata")];
 const NETWORK_CARDS: [(NetworkCard, &str); 3] = [
     (NetworkCard::Virtio, "virtio"),
@@ -388,6 +391,10 @@ pub fn run(folder: &Path) -> Result<(), Box<dyn Error>> {
     let input = screen.input();
     let has_gpu = match config.graphics {
         Graphics::Virtio => attach_screen(&mut vm, screen, config.gpu, folder),
+        Graphics::VmWare => {
+            vm.attach_svga_display(Box::new(screen))?;
+            false
+        }
         Graphics::Basic => {
             vm.attach_basic_display(Box::new(screen))?;
             false

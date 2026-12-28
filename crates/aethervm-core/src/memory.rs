@@ -1,5 +1,5 @@
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 use windows::Win32::System::Hypervisor::*;
 use windows::Win32::System::Memory::*;
 
@@ -29,11 +29,16 @@ impl HostMemory {
         unsafe { std::ptr::copy_nonoverlapping(source, buf.as_mut_ptr(), buf.len()) };
     }
 
-    #[cfg(test)]
     pub fn write(&self, offset: usize, data: &[u8]) {
         assert!(offset + data.len() <= self.size);
         let target = unsafe { self.ptr.as_ptr().add(offset) };
         unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), target, data.len()) };
+    }
+
+    /// A 32-bit number that both sides use at the same time, by its position among those.
+    pub fn number(&self, index: usize) -> &AtomicU32 {
+        assert!((index + 1) * 4 <= self.size);
+        unsafe { AtomicU32::from_ptr(self.ptr.as_ptr().cast::<u32>().add(index)) }
     }
 }
 

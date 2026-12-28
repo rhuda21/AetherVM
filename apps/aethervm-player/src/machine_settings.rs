@@ -215,8 +215,11 @@ const BOOT_ORDERS: [&[BootDevice]; 8] = {
 const DISK_TYPES: [(DiskType, &str); 2] =
     [(DiskType::Virtio, "Virtio (fastest)"), (DiskType::Sata, "SATA")];
 
-const GRAPHICS: [(Graphics, &str); 2] =
-    [(Graphics::Virtio, "Virtio (fastest)"), (Graphics::Basic, "Basic")];
+const GRAPHICS: [(Graphics, &str); 3] = [
+    (Graphics::Virtio, "Virtio (fastest)"),
+    (Graphics::Basic, "Basic"),
+    (Graphics::VmWare, "VMware (new, 2D)"),
+];
 
 /// The systems a machine can be set up for at once
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -345,7 +348,7 @@ impl Page {
         match (disk_type, network_card, graphics) {
             (DiskType::Virtio, NetworkCard::Virtio, Graphics::Virtio) => Guest::Linux,
             (DiskType::Sata, NetworkCard::Virtio, _) => Guest::Other,
-            (DiskType::Sata, _, Graphics::Basic) if start != Start::Fast => Guest::Windows,
+            (DiskType::Sata, _, Graphics::Basic | Graphics::VmWare) if start != Start::Fast => Guest::Windows,
             _ => Guest::Other,
         }
     }
@@ -505,7 +508,7 @@ impl Page {
         }
     }
 
-    /// The basic graphics card can do neither 3D nor follow the window.
+    /// The other graphics cards can do neither 3D nor follow the window.
     fn has_virtio_graphics(&self) -> bool {
         self.config.graphics == Graphics::Virtio
     }
@@ -1174,6 +1177,8 @@ mod tests {
         }
         // The other Intel card is fine too, but the fast start is only for Linux.
         pick(&mut page, Control::NetworkCard, "Intel 82540EM (older)");
+        assert_eq!(page.guest(), Guest::Windows);
+        pick(&mut page, Control::Graphics, "VMware (new, 2D)");
         assert_eq!(page.guest(), Guest::Windows);
         pick(&mut page, Control::Start, "Fast start");
         assert_eq!(page.lines(Control::Guest).0, ["Linux", "Windows", "Own choice"]);

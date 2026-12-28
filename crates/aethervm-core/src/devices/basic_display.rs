@@ -36,17 +36,219 @@ const MEMORY_SIZE: usize = 10;
 const ENABLED: u16 = 1;
 const VERSION: u16 = 0xB0C5;
 
+/// Where a picture is in memory: its size, how many bytes a line takes, and where the first starts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Layout {
+    pub size: (u32, u32),
+    pub line: usize,
+    pub start: usize,
+}
+
+/// The numbered registers with which the firmware chooses the size of the picture.
+pub(super) struct SizeRegisters {
+    values: [u16; 11],
+    memory_size: usize,
+}
+
+impl SizeRegisters {
+    pub fn new(memory_size: usize) -> Self {
+        let mut values = [0; 11];
+        values[ID] = VERSION;
+        values[MEMORY_SIZE] = (memory_size >> 16) as u16;
+        Self { values, memory_size }
+    }
+
+    pub fn read(&self, register: usize) -> u16 {
+        self.values.get(register).copied().unwrap_or(0)
+    }
+
+    pub fn write(&mut self, register: usize, val: u16) {
+        if register < MEMORY_SIZE && register != ID {
+            self.values[register] = val;
+        }
+    }
+
+    /// Where the picture is, if it is switched on.
+    pub fn layout(&self) -> Option<Layout> {
+        let get = |register: usize| self.values[register] as usize;
+        let (width, height) = (get(WIDTH), get(HEIGHT));
+        let is_on = self.values[ENABLE] & ENABLED != 0 && get(DEPTH) == 32;
+        let line = get(LINE_WIDTH).max(width) * 4;
+        let start = get(TOP) * line + get(LEFT) * 4;
+        let fits = start + line * height <= self.memory_size;
+        (is_on && fits && width > 0 && height > 0)
+            .then_some(Layout { size: (width as u32, height as u32), line, start })
+    }
+}
+
+/// The picture shown last, with 4 bytes for each pixel.
+pub(super) struct Picture {
+    display: Box<dyn Display>,
+    size: (u32, u32),
+    pixels: Vec<u8>,
+    changed: Range<usize>,
+}
+
+impl Picture {
+    pub fn new(display: Box<dyn Display>) -> Self {
+        Self { display, size: (0, 0), pixels: Vec::new(), changed: 0..0 }
+    }
+
+    /// The size that the user wants.
+    pub fn wanted_size(&self) -> (u32, u32) {
+        self.display.size()
+    }
+
+    pub fn size(&self) -> (u32, u32) {
+        self.size
+    }
+
+    /// Makes it black if the size is new.
+    pub fn resize(&mut self, size: (u32, u32)) {
+        if self.size != size {
+            self.size = size;
+            self.pixels.clear();
+            self.pixels.resize(size.0 as usize * size.1 as usize * 4, 0);
+            self.changed = 0..size.1 as usize;
+        }
+    }
+
+    /// The bytes of `width` pixels from `x` on in line `y`, which must be inside.
+    pub fn line(&self, x: usize, y: usize, width: usize) -> &[u8] {
+        let start = (y * self.size.0 as usize + x) * 4;
+        &self.pixels[start..start + width * 4]
+    }
+
+    /// The same, to be changed.
+    pub fn line_mut(&mut self, x: usize, y: usize, width: usize) -> &mut [u8] {
+        let start = (y * self.size.0 as usize + x) * 4;
+        self.mark(y);
+        &mut self.pixels[start..start + width * 4]
+    }
+
+    fn mark(&mut self, y: usize) {
+        let old = self.changed.clone();
+        self.changed =
+            if old.is_empty() { y..y + 1 } else { old.start.min(y)..old.end.max(y + 1) };
+    }
+
+    /// Takes over whatever is different in `memory`.
+    pub fn follow(&mut self, memory: &HostMemory, layout: Layout) {
+        self.resize(layout.size);
+        let mut now = vec![0; layout.size.0 as usize * 4];
+        for y in 0..layout.size.1 as usize {
+            memory.read(layout.start + y * layout.line, &mut now);
+            if self.line(0, y, layout.size.0 as usize) != now {
+                self.line_mut(0, y, layout.size.0 as usize).copy_from_slice(&now);
+            }
+        }
+    }
+
+    /// Shows what has changed.
+    pub fn show(&mut self) {
+        let changed = std::mem::take(&mut self.changed);
+        let (width, height) = self.size;
+        if changed == (0..height as usize) && height > 0 {
+            self.display.present(width, height, &self.pixels);
+        } else if !changed.is_empty() {
+            self.display.present_rows(width, height, &self.pixels, changed);
+        }
+    }
+}
+
+/// Memory of a device that the guest reaches directly, at the address in one of its BARs.
+pub(super) struct MappedBar {
+    bar: usize,
+    pub memory: HostMemory,
+    size: u32,
+    mapper: Mapper,
+    mapped_at: Option<u32>,
+}
+
+impl MappedBar {
+    /// `flags` are the lowest bits of the BAR, which tell what kind of memory it is.
+    pub fn new(
+        config: &mut ConfigSpace,
+        bar: usize,
+        size: u32,
+        flags: u8,
+        mapper: Mapper,
+    ) -> windows::core::Result<Self> {
+        config.set(bar, &[flags]);
+        config.set_writable(bar, &(!(size - 1)).to_le_bytes());
+        Ok(Self { bar, memory: HostMemory::new(size as usize)?, size, mapper, mapped_at: None })
+    }
+
+    pub fn set_address(&self, config: &mut ConfigSpace, address: u32) {
+        let flags = config.read_u32(self.bar) & 0xF;
+        config.set(self.bar, &(address | flags).to_le_bytes());
+    }
+
+    pub fn address(&self, config: &ConfigSpace) -> u32 {
+        config.read_u32(self.bar) & !0xF
+    }
+
+    /// Moves the memory to where the guest wants it now.
+    pub fn follow(&mut self, config: &ConfigSpace) {
+        let address = self.address(config);
+        // While the guest finds out the size, the address makes no sense.
+        const PLACES: Range<u32> = 0x1000_0000..0xF000_0000;
+        let is_on = config.read_u16(COMMAND) & COMMAND_MEMORY != 0;
+        let wanted = (is_on && PLACES.contains(&address)).then_some(address);
+        if wanted == self.mapped_at {
+            return;
+        }
+        self.unmap();
+        if let Some(address) = wanted {
+            match self.mapper.map(address as u64, &self.memory) {
+                Ok(()) => self.mapped_at = Some(address),
+                Err(e) => eprintln!("[AetherVM] The picture cannot be at {address:#x}: {e}"),
+            }
+        }
+    }
+
+    fn unmap(&mut self) {
+        if let Some(address) = self.mapped_at.take() {
+            self.mapper.unmap(address as u64, self.size as u64);
+        }
+    }
+}
+
+impl Drop for MappedBar {
+    fn drop(&mut self) {
+        self.unmap();
+    }
+}
+
+/// Has a device look at its picture regularly, until this is dropped.
+pub(super) struct Clock(Arc<AtomicBool>);
+
+impl Clock {
+    pub fn start(waker: Waker) -> Self {
+        let is_gone = Arc::new(AtomicBool::new(false));
+        let stops = Arc::clone(&is_gone);
+        thread::spawn(move || {
+            while !stops.load(Ordering::Relaxed) {
+                thread::sleep(PAUSE);
+                waker.wake();
+            }
+        });
+        Self(is_gone)
+    }
+}
+
+impl Drop for Clock {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
 pub struct BasicDisplay {
     config: ConfigSpace,
-    display: Box<dyn Display>,
-    mapper: Mapper,
-    picture: HostMemory,
-    /// Where the guest sees the picture memory
-    mapped_at: Option<u32>,
-    registers: [u16; 11],
-    /// The size and pixels shown last
-    shown: ((u32, u32), Vec<u8>),
-    is_gone: Arc<AtomicBool>,
+    picture: Picture,
+    memory: MappedBar,
+    registers: SizeRegisters,
+    _clock: Clock,
 }
 
 impl BasicDisplay {
@@ -60,96 +262,31 @@ impl BasicDisplay {
         let mut config = ConfigSpace::new(0x1234, 0x1111, 0x03_8000);
         config.set_writable(COMMAND, &0x0006u16.to_le_bytes()); // Memory, bus master
         config.set(0x2C, &0x1100_1AF4u32.to_le_bytes());
-        config.set(PICTURE_BAR, &[0x08]); // Reading it changes nothing
-        config.set_writable(PICTURE_BAR, &(!(PICTURE_SIZE - 1)).to_le_bytes());
+        const HARMLESS_TO_READ: u8 = 0x08;
+        let memory =
+            MappedBar::new(&mut config, PICTURE_BAR, PICTURE_SIZE, HARMLESS_TO_READ, mapper)?;
         config.set_writable(REGISTER_BAR, &(!(REGISTER_SIZE - 1)).to_le_bytes());
         config.set_writable(0x3C, &[0xFF]);
-        let mut registers = [0; 11];
-        registers[ID] = VERSION;
-        registers[MEMORY_SIZE] = (PICTURE_SIZE >> 16) as u16;
-        let is_gone = Arc::new(AtomicBool::new(false));
-        let stops = Arc::clone(&is_gone);
-        thread::spawn(move || {
-            while !stops.load(Ordering::Relaxed) {
-                thread::sleep(PAUSE);
-                waker.wake();
-            }
-        });
         Ok(Self {
             config,
-            display,
-            mapper,
-            picture: HostMemory::new(PICTURE_SIZE as usize)?,
-            mapped_at: None,
-            registers,
-            shown: Default::default(),
-            is_gone,
+            picture: Picture::new(display),
+            memory,
+            registers: SizeRegisters::new(PICTURE_SIZE as usize),
+            _clock: Clock::start(waker),
         })
     }
 
     fn read_byte(&self, offset: u32) -> u8 {
         const EDID_END: u32 = 128;
         if offset < EDID_END {
-            let (width, height) = self.display.size();
+            let (width, height) = self.picture.wanted_size();
             return edid::describe(width, height).map_or(0, |edid| edid[offset as usize]);
         }
         if !REGISTERS.contains(&offset) {
             return 0;
         }
         let at = offset - REGISTERS.start;
-        self.registers[at as usize / 2].to_le_bytes()[at as usize % 2]
-    }
-
-    /// The size of the picture, how many bytes a line takes, and where the first one starts.
-    fn layout(&self) -> Option<((u32, u32), usize, usize)> {
-        let get = |register: usize| self.registers[register] as usize;
-        let (width, height) = (get(WIDTH), get(HEIGHT));
-        let is_on = self.registers[ENABLE] & ENABLED != 0 && get(DEPTH) == 32;
-        let line = get(LINE_WIDTH).max(width) * 4;
-        let start = get(TOP) * line + get(LEFT) * 4;
-        let fits = start + line * height <= PICTURE_SIZE as usize;
-        (is_on && fits && width > 0 && height > 0)
-            .then_some(((width as u32, height as u32), line, start))
-    }
-
-    /// Shows what has changed.
-    fn refresh(&mut self) {
-        let Some((size, line, start)) = self.layout() else { return };
-        let row = size.0 as usize * 4;
-        let (shown_size, pixels) = &mut self.shown;
-        let is_new = *shown_size != size;
-        if is_new {
-            *shown_size = size;
-            pixels.clear();
-            pixels.resize(row * size.1 as usize, 0);
-        }
-        let mut now = vec![0; row];
-        let mut changed: Option<Range<usize>> = None;
-        for (y, before) in pixels.chunks_exact_mut(row).enumerate() {
-            self.picture.read(start + y * line, &mut now);
-            if *before != now[..] {
-                before.copy_from_slice(&now);
-                changed = Some(changed.map_or(y, |rows| rows.start)..y + 1);
-            }
-        }
-        if is_new {
-            self.display.present(size.0, size.1, pixels);
-        } else if let Some(rows) = changed {
-            self.display.present_rows(size.0, size.1, pixels, rows);
-        }
-    }
-
-    fn unmap(&mut self) {
-        if let Some(address) = self.mapped_at.take() {
-            self.mapper.unmap(address as u64, PICTURE_SIZE as u64);
-        }
-    }
-}
-
-impl Drop for BasicDisplay {
-    fn drop(&mut self) {
-        self.is_gone.store(true, Ordering::Relaxed);
-        self.unmap();
+        self.registers.read(at as usize / 2).to_le_bytes()[at as usize % 2]
     }
 }
 
@@ -176,25 +313,11 @@ impl PciDevice for BasicDisplay {
     }
 
     fn set_memory(&mut self, address: u32) {
-        self.config.set(PICTURE_BAR, &(address | 0x08).to_le_bytes());
+        self.memory.set_address(&mut self.config, address);
     }
 
     fn config_changed(&mut self) {
-        let address = self.config.read_u32(PICTURE_BAR) & !0xF;
-        // While the guest finds out the size, the address makes no sense.
-        const PLACES: Range<u32> = 0x1000_0000..0xF000_0000;
-        let is_on = self.config.read_u16(COMMAND) & COMMAND_MEMORY != 0;
-        let wanted = (is_on && PLACES.contains(&address)).then_some(address);
-        if wanted == self.mapped_at {
-            return;
-        }
-        self.unmap();
-        if let Some(address) = wanted {
-            match self.mapper.map(address as u64, &self.picture) {
-                Ok(()) => self.mapped_at = Some(address),
-                Err(e) => eprintln!("[AetherVM] The picture cannot be at {address:#x}: {e}"),
-            }
-        }
+        self.memory.follow(&self.config);
     }
 
     fn read(&mut self, offset: u32, size: u8) -> u64 {
@@ -206,14 +329,14 @@ impl PciDevice for BasicDisplay {
         if size != 2 || offset % 2 != 0 || !REGISTERS.contains(&offset) {
             return; // The registers of old VGA cards, for example
         }
-        let register = (offset - REGISTERS.start) as usize / 2;
-        if register != ID && register != MEMORY_SIZE {
-            self.registers[register] = val as u16;
-        }
+        self.registers.write((offset - REGISTERS.start) as usize / 2, val as u16);
     }
 
     fn poll(&mut self, _mem: &GuestMemory) {
-        self.refresh();
+        if let Some(layout) = self.registers.layout() {
+            self.picture.follow(&self.memory.memory, layout);
+            self.picture.show();
+        }
     }
 
     fn take_msi(&mut self) -> Option<Msi> {
@@ -258,8 +381,8 @@ mod tests {
         }
         card.poll(&mem);
         card.poll(&mem);
-        card.picture.write(700 * 4 * 5 + 639 * 4, &[1]);
-        card.picture.write(700 * 4 * 6 + 640 * 4, &[1]); // Beyond the line's end
+        card.memory.memory.write(700 * 4 * 5 + 639 * 4, &[1]);
+        card.memory.memory.write(700 * 4 * 6 + 640 * 4, &[1]); // Beyond the line's end
         card.poll(&mem);
         assert_eq!(*seen.lock().unwrap(), [(640, 480, 0..480), (640, 480, 5..6)]);
     }

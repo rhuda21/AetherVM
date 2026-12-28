@@ -30,6 +30,7 @@ impl WakeQueue {
 }
 
 /// Lets other threads announce new input for one device.
+#[derive(Clone)]
 pub struct Waker {
     queue: Arc<WakeQueue>,
     source: usize,

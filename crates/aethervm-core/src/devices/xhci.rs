@@ -8,6 +8,8 @@ use super::pci::{ConfigSpace, Msi, PciDevice};
 use super::usb_mouse::{Stall, UsbMouse, UsbMouseDevice};
 use crate::memory::GuestMemory;
 use crate::wake::Waker;
+use std::thread;
+use std::time::Duration;
 
 const WINDOW_SIZE: u32 = 0x4000;
 const MSI_CAP: usize = 0x80;
@@ -211,6 +213,7 @@ pub struct Xhci {
     dequeue: u64,
     events: Option<EventRing>,
     has_interrupt: bool,
+    waker: Waker,
 }
 
 impl Xhci {
@@ -225,7 +228,7 @@ impl Xhci {
         config.set(0x60, &[0x30, 0x20]); // USB 3.0, usual timing
         config.add_msi(MSI_CAP, 0);
         let mouse = UsbMouseDevice::default();
-        let handle = mouse.handle(waker);
+        let handle = mouse.handle(waker.clone());
         let mut controller = Self {
             config,
             mouse,
@@ -243,6 +246,7 @@ impl Xhci {
             dequeue: 0,
             events: None,
             has_interrupt: false,
+            waker,
         };
         controller.reset();
         (controller, handle)
@@ -345,10 +349,15 @@ impl Xhci {
                 const BUSY: u64 = 1 << 3;
                 let is_busy = self.dequeue & BUSY & !(val as u64);
                 self.dequeue = low(self.dequeue) & !BUSY | is_busy;
-                // There may be more than the driver has seen.
-                let next = self.events.as_ref().map(|ring| ring.start + ring.next as u64 * 16);
-                if is_busy == 0 && next.is_some_and(|next| next != self.dequeue & !0xF) {
-                    self.interrupt();
+                if is_busy == 0 && self.has_unseen_events() {
+                    // While Linux starts the controller, it answers without looking at events. It
+                    // could never finish on a single CPU if the next interrupt came at once.
+                    let pause = Duration::from_nanos((self.pace & 0xFFFF) as u64 * 250);
+                    let waker = self.waker.clone();
+                    thread::spawn(move || {
+                        thread::sleep(pause);
+                        waker.wake();
+                    });
                 }
             }
             0x103C => self.dequeue = high(self.dequeue),
@@ -420,6 +429,12 @@ impl Xhci {
         ring.old_cycle ^= after == 0;
         ring.next = after;
         self.interrupt();
+    }
+
+    /// Whether there is more than the driver has said it has seen.
+    fn has_unseen_events(&self) -> bool {
+        let next = self.events.as_ref().map(|ring| ring.start + ring.next as u64 * 16);
+        next.is_some_and(|next| next != self.dequeue & !0xF)
     }
 
     fn interrupt(&mut self) {
@@ -744,6 +759,9 @@ impl PciDevice for Xhci {
         if self.command & COMMAND_RUN == 0 {
             return;
         }
+        if self.has_unseen_events() {
+            self.interrupt();
+        }
         for slot in 1..=SLOTS {
             if self.slots[slot - 1].endpoints[REPORT_ENDPOINT].is_none() {
                 continue;
@@ -762,6 +780,7 @@ impl PciDevice for Xhci {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wake::WakeQueue;
     use std::sync::Arc;
 
     const COMMANDS: usize = 0x1000;
@@ -786,7 +805,8 @@ mod tests {
     #[test]
     fn a_driver_finds_the_mouse_and_hears_from_it() {
         let mem = GuestMemory::for_tests(0x10000);
-        let (mut usb, mouse) = Xhci::new(Waker::new(&Arc::default(), 0));
+        let queue = Arc::new(WakeQueue::default());
+        let (mut usb, mouse) = Xhci::new(Waker::new(&queue, 0));
         mem.write_u64(0x7000, EVENTS as u64);
         mem.write_u32(0x7008, 16);
         mem.write_u64(0x7108, OUTPUT as u64); // Slot 1
@@ -802,7 +822,16 @@ mod tests {
             usb.write(register, 8, val, &mem);
         }
         assert_eq!(event(&mem, 0), (1 << 24, SUCCESS << 24, PORT_EVENT << 10 | 1));
-        assert!(usb.has_interrupt);
+        assert!(std::mem::take(&mut usb.has_interrupt));
+        // Answered without looking: the next interrupt comes, but not at once.
+        usb.write(0x1038, 8, EVENTS as u64 | 1 << 3, &mem);
+        assert!(!usb.has_interrupt);
+        queue.wait();
+        usb.poll(&mem);
+        assert!(std::mem::take(&mut usb.has_interrupt));
+        usb.write(0x1038, 8, EVENTS as u64 + 16 | 1 << 3, &mem);
+        usb.poll(&mem);
+        assert!(!usb.has_interrupt);
         usb.write(PORTS, 4, (PORT_POWER | PORT_RESET) as u64, &mem);
         assert!(usb.read(PORTS, 4) as u32 & PORT_ENABLED != 0);
 

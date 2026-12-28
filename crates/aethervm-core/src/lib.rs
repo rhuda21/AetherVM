@@ -22,6 +22,7 @@ use devices::basic_display::BasicDisplay;
 use devices::cd_drive::CdDrive;
 use devices::e1000e::{E1000e, Model};
 use devices::ps2::Ps2Keyboard;
+use devices::svga::Svga;
 use devices::xhci::Xhci;
 use devices::virtio_blk::VirtioBlk;
 use devices::virtio_console::{ConsoleInput, VirtioConsole};
@@ -314,6 +315,17 @@ impl VirtualMachine {
         let waker = Waker::new(&queue, self.pci.device_count());
         let device = BasicDisplay::new(display, self.memory.mapper(), waker)?;
         self.pci.attach(device, None);
+        self.device_queues.push(queue);
+        Ok(())
+    }
+
+    /// Attaches a screen with a graphics card like the one of VMware's machines, without 3D. Linux
+    /// has a driver for it, and Windows can get one.
+    pub fn attach_svga_display(&mut self, display: Box<dyn Display>) -> Result<()> {
+        let queue = Arc::new(WakeQueue::default());
+        let waker = Waker::new(&queue, self.pci.device_count());
+        let mappers = [self.memory.mapper(), self.memory.mapper()];
+        self.pci.attach(Svga::new(display, mappers, waker)?, None);
         self.device_queues.push(queue);
         Ok(())
     }

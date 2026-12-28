@@ -2,6 +2,7 @@ use super::ioapic::IoApic;
 use super::virtio_pci::VirtioPci;
 use crate::memory::GuestMemory;
 use crate::wake::Waker;
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -15,7 +16,9 @@ pub const PORTS: (u32, u32) = (0x6000, 0x1_0000);
 /// Where the ports of the first device are unless the firmware moves them
 const FIRST_PORT: u16 = 0xC000;
 /// How many ports a device with ports has
-const PORT_COUNT: u32 = 64;
+pub const PORT_COUNT: u32 = 64;
+/// The offset of the first port that never moves. See `PciDevice::fixed_ports`.
+pub const FIXED_PORTS: u32 = PORT_COUNT;
 
 /// A second window, far above guest RAM, for the one device that shares host memory.
 pub const SHARED_MEMORY_BASE: u64 = 0x4_0000_0000;
@@ -132,6 +135,11 @@ pub trait PciDevice: Send {
         None
     }
     fn set_ports(&mut self, _first: u16) {}
+    /// Ports that never move, for something from the time before PCI. Reading and writing count
+    /// them from `FIXED_PORTS` on.
+    fn fixed_ports(&self) -> Range<u16> {
+        0..0
+    }
     fn read_port(&mut self, _offset: u32, _size: u8) -> u32 {
         u32::MAX
     }
@@ -167,6 +175,7 @@ struct Slot {
     bar: AtomicU32,
     /// The same for its ports
     ports: AtomicU32,
+    fixed_ports: Range<u16>,
     /// Whether it has an interrupt line, and whether it pulls it
     has_line: bool,
     line: AtomicBool,
@@ -282,6 +291,7 @@ impl PciBus {
         }
         device.set_ports(FIRST_PORT + (self.slots.len() as u32 * PORT_COUNT) as u16);
         let has_line = device.config().read_byte(INTERRUPT_PIN) != 0;
+        let fixed_ports = device.fixed_ports();
         let device: Mutex<Box<dyn PciDevice>> = Mutex::new(Box::new(device));
         let bar = AtomicU32::new(UNMAPPED);
         let (rom, rom_address) = (Vec::new(), AtomicU32::new(UNMAPPED));
@@ -290,6 +300,7 @@ impl PciBus {
             window_size,
             bar,
             ports: AtomicU32::new(UNMAPPED),
+            fixed_ports,
             has_line,
             line: AtomicBool::new(false),
             device,
@@ -416,6 +427,9 @@ impl PciBus {
 
     fn slot_with_port(&self, port: u16) -> Option<(&Slot, u32)> {
         self.slots.iter().find_map(|slot| {
+            if slot.fixed_ports.contains(&port) {
+                return Some((slot, FIXED_PORTS + (port - slot.fixed_ports.start) as u32));
+            }
             let offset = (port as u32).checked_sub(slot.ports.load(Ordering::Acquire))?;
             (offset < PORT_COUNT).then_some((slot, offset))
         })
