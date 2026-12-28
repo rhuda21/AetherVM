@@ -1,6 +1,7 @@
-//! An Intel 82574L Ethernet card. Windows 10, Windows 11 and Linux have a driver for it.
+//! Intel's Gigabit Ethernet cards 82574L and 82540EM. Windows and Linux have drivers for them.
 //!
-//! It has one queue in each direction and sends its interrupts as messages. Splitting received
+//! Both work nearly the same. They have one queue in each direction. The 82574L can send its
+//! interrupts as messages; the older 82540EM only has a line, and is also reached through ports. Splitting received
 //! frames over several kinds of buffers, spreading them over CPUs and time stamps are left out.
 
 use super::pci::{ConfigSpace, Msi, PciDevice};
@@ -11,6 +12,18 @@ use crate::wake::Waker;
 use std::sync::Arc;
 
 const WINDOW_SIZE: u32 = 0x2_0000;
+
+/// The Intel cards
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Model {
+    I82574,
+    I82540,
+}
+
+/// Bits of the command register in the configuration space
+const COMMAND_PORTS: u16 = 1 << 0;
+const COMMAND_NO_LINE: u16 = 1 << 10;
+const PORTS_BAR: usize = 0x18;
 
 const POWER_CAP: usize = 0xC8;
 const MSI_CAP: usize = 0xD0;
@@ -57,8 +70,13 @@ const STATUS_LINK_UP: u32 = 1 << 1;
 const STATUS_FIXED: u32 = 1 | 2 << 6 | 2 << 8;
 const STATUS_MASTER: u32 = 1 << 19;
 
-/// There is an EEPROM, and it has been read.
-const EEPROM_READY: u32 = 1 << 8 | 1 << 9;
+const EEPROM_CLOCK: u32 = 1 << 0;
+const EEPROM_SELECT: u32 = 1 << 1;
+const EEPROM_IN: u32 = 1 << 2;
+const EEPROM_OUT: u32 = 1 << 3;
+const EEPROM_PRESENT: u32 = 1 << 8;
+/// The 82574L has read its EEPROM. For the 82540EM this bit means a larger one.
+const EEPROM_LOADED: u32 = 1 << 9;
 const EEPROM_REQUEST: u32 = 1 << 6;
 const EEPROM_GRANTED: u32 = 1 << 7;
 
@@ -104,10 +122,14 @@ const PHY_RESTART: u16 = 1 << 9;
 const EEPROM_WORDS: usize = 64;
 
 pub struct E1000e {
+    model: Model,
     config: ConfigSpace,
     /// The registers that are only remembered, and the values of some others
     registers: Vec<u32>,
     eeprom: [u16; EEPROM_WORDS],
+    eeprom_wires: EepromWires,
+    /// The register that the 82540EM's data port leads to
+    selected: u32,
     phy: [[u16; 32]; 8],
     phy_page: usize,
     cable: Arc<Cable>,
@@ -116,6 +138,49 @@ pub struct E1000e {
     waker: Waker,
     sending: Sending,
     has_interrupt: bool,
+}
+
+/// The state of the EEPROM's wires, with which drivers read the 82540EM's bit by bit.
+#[derive(Default)]
+struct EepromWires {
+    /// What has come in since the EEPROM was selected, and how many bits
+    received: u32,
+    count: u32,
+    /// The word that goes out, and how many of its bits have gone
+    word: Option<u16>,
+    sent: u32,
+}
+
+impl EepromWires {
+    /// Handles a change of the wires.
+    fn change(&mut self, before: u32, now: u32, eeprom: &[u16; EEPROM_WORDS]) {
+        if now & EEPROM_SELECT == 0 || before & EEPROM_SELECT == 0 {
+            *self = Self::default();
+            return;
+        }
+        if before & EEPROM_CLOCK != 0 || now & EEPROM_CLOCK == 0 {
+            return; // Everything happens when the clock rises.
+        }
+        if self.word.is_some() {
+            self.sent += 1;
+            return;
+        }
+        self.received = self.received << 1 | (now & EEPROM_IN != 0) as u32;
+        self.count += 1;
+        const READ: u32 = 0b110;
+        if self.count == 9 && self.received >> 6 == READ {
+            self.word = Some(eeprom[(self.received & 0x3F) as usize]);
+        }
+    }
+
+    /// The wire on which the EEPROM answers. First comes a zero, then the word's highest bit.
+    fn output(&self) -> bool {
+        match (self.word, self.sent) {
+            (Some(word), 1..=16) => word >> (16 - self.sent) & 1 != 0,
+            (Some(_), 0) => false,
+            _ => true,
+        }
+    }
 }
 
 /// The frame that is being put together.
@@ -132,31 +197,48 @@ struct Sending {
 impl E1000e {
     /// Without a `network`, the card's cable is unplugged.
     pub fn new(
+        model: Model,
         mac: [u8; 6],
         cable: Arc<Cable>,
         network: Option<Arc<dyn Network>>,
         waker: Waker,
     ) -> Self {
-        let mut config = ConfigSpace::new(0x8086, 0x10D3, 0x02_0000);
+        let id = if model == Model::I82574 { 0x10D3 } else { 0x100E };
+        let mut config = ConfigSpace::new(0x8086, id, 0x02_0000);
         config.set_writable(0x04, &0x0406u16.to_le_bytes()); // Memory, bus master, INTx disable
         config.set(0x06, &0x0010u16.to_le_bytes()); // Status: has capability list
         config.set_writable(0x10, &(!(WINDOW_SIZE - 1)).to_le_bytes());
         config.set(0x2C, &0x8086u16.to_le_bytes());
         config.set(0x34, &[POWER_CAP as u8]);
         config.set_writable(0x3C, &[0xFF]);
-        config.set(POWER_CAP, &[0x01, MSI_CAP as u8, 0x22, 0xC8]);
+        config.set(0x3D, &[1]); // Interrupt line A
+        config.set(POWER_CAP, &[0x01, 0, 0x22, 0xC8]);
         config.set_writable(POWER_CAP + 4, &[0x03, 0x1F]);
-        config.add_msi(MSI_CAP, EXPRESS_CAP as u8);
-        config.set(EXPRESS_CAP, &[0x10, 0, 0x91, 0]); // PCI Express, built into the board
-        config.set(EXPRESS_CAP + 4, &0x8000u32.to_le_bytes());
-        config.set_writable(EXPRESS_CAP + 8, &[0xFF, 0x7F]);
-        config.set(EXPRESS_CAP + 12, &0x11u32.to_le_bytes()); // One lane, 2.5 GT/s
-        config.set(EXPRESS_CAP + 18, &0x11u16.to_le_bytes());
+        match model {
+            Model::I82574 => {
+                config.set(POWER_CAP + 1, &[MSI_CAP as u8]);
+                config.add_msi(MSI_CAP, EXPRESS_CAP as u8);
+                config.set(EXPRESS_CAP, &[0x10, 0, 0x91, 0]); // PCI Express, built into the board
+                config.set(EXPRESS_CAP + 4, &0x8000u32.to_le_bytes());
+                config.set_writable(EXPRESS_CAP + 8, &[0xFF, 0x7F]);
+                config.set(EXPRESS_CAP + 12, &0x11u32.to_le_bytes()); // One lane, 2.5 GT/s
+                config.set(EXPRESS_CAP + 18, &0x11u16.to_le_bytes());
+            }
+            Model::I82540 => {
+                config.set(0x2E, &0x001Eu16.to_le_bytes()); // PRO/1000 MT Desktop Adapter
+                config.set_writable(0x04, &0x0407u16.to_le_bytes()); // Ports too
+                config.set(PORTS_BAR, &[1]);
+                config.set_writable(PORTS_BAR, &[0xC0, 0xFF]);
+            }
+        }
 
         let mut card = Self {
+            model,
             config,
             registers: vec![0; (WINDOW_SIZE / 4) as usize],
-            eeprom: eeprom(mac),
+            eeprom: eeprom(mac, id),
+            eeprom_wires: EepromWires::default(),
+            selected: 0,
             phy: [[0; 32]; 8],
             phy_page: 0,
             cable,
@@ -168,6 +250,11 @@ impl E1000e {
         card.reset();
         card.reset_phy();
         card
+    }
+
+    /// The message to send for an interrupt, if the driver has chosen that way.
+    fn msi(&self) -> Option<Msi> {
+        (self.model == Model::I82574).then(|| self.config.msi(MSI_CAP)).flatten()
     }
 
     fn get(&self, register: u32) -> u32 {
@@ -182,13 +269,19 @@ impl E1000e {
         self.registers.fill(0);
         self.sending = Sending::default();
         self.has_interrupt = false;
-        self.set(EEPROM_CONTROL, EEPROM_READY);
+        self.eeprom_wires = EepromWires::default();
+        self.set(EEPROM_CONTROL, self.eeprom_state());
         self.set(PACKET_BUFFER, 0x0014_0014); // Half of the memory for each direction
         // The card loads its address from the EEPROM.
         let word = |at: usize| self.eeprom[at] as u32;
         let (low, high) = (word(0) | word(1) << 16, word(2) | 1 << 31);
         self.set(ADDRESSES, low);
         self.set(ADDRESSES + 4, high);
+    }
+
+    /// What the register for the EEPROM always tells
+    fn eeprom_state(&self) -> u32 {
+        EEPROM_PRESENT | if self.model == Model::I82574 { EEPROM_LOADED } else { 0 }
     }
 
     fn reset_phy(&mut self) {
@@ -198,7 +291,8 @@ impl E1000e {
         let page = &mut self.phy[0];
         page[PHY_CONTROL] = 0x1140; // Finds out the speed, 1000 Mbit/s
         page[1] = if is_connected { 0x796D } else { 0x7949 };
-        (page[2], page[3]) = (0x0141, 0x0CB1); // Who made it, and which one it is
+        // Who made it, and which one it is
+        (page[2], page[3]) = (0x0141, if self.model == Model::I82574 { 0x0CB1 } else { 0x0C20 });
         page[4] = 0x0DE1; // What it can do, and what the other side can
         page[9] = 0x0300;
         page[15] = 0x3000;
@@ -220,6 +314,10 @@ impl E1000e {
     /// Reading the reasons also forgets them.
     fn take_causes(&mut self) -> u32 {
         let (causes, mask) = (self.get(CAUSE), self.get(MASK_SET));
+        if self.model == Model::I82540 {
+            self.set(CAUSE, 0);
+            return causes;
+        }
         let is_asserted = causes & mask != 0;
         if is_asserted || mask == 0 {
             self.set(CAUSE, 0);
@@ -241,6 +339,10 @@ impl E1000e {
                 STATUS_FIXED | link | if may_access { STATUS_MASTER } else { 0 }
             }
             CAUSE => self.take_causes(),
+            EEPROM_CONTROL => {
+                let output = if self.eeprom_wires.output() { EEPROM_OUT } else { 0 };
+                self.get(EEPROM_CONTROL) & !EEPROM_OUT | output
+            }
             CAUSE_SET | MASK_CLEAR => 0,
             SEMAPHORE => {
                 // Whoever reads it first owns it.
@@ -272,15 +374,21 @@ impl E1000e {
             STATUS | FIRMWARE_SEMAPHORE => {}
             EEPROM_CONTROL => {
                 let granted = if val & EEPROM_REQUEST != 0 { EEPROM_GRANTED } else { 0 };
-                self.set(EEPROM_CONTROL, val & !EEPROM_GRANTED | EEPROM_READY | granted);
+                self.eeprom_wires.change(self.get(EEPROM_CONTROL), val, &self.eeprom);
+                let fixed = EEPROM_GRANTED | EEPROM_PRESENT | EEPROM_LOADED;
+                self.set(EEPROM_CONTROL, val & !fixed | self.eeprom_state() | granted);
             }
             EEPROM_READ => {
                 const START: u32 = 1 << 0;
-                const DONE: u32 = 1 << 1;
-                let at = val >> 2 & 0x3FFF;
+                let (done, shift) = match self.model {
+                    Model::I82574 => (1 << 1, 2),
+                    Model::I82540 => (1 << 4, 8),
+                };
+                let at = val >> shift & (0xFFFF >> shift);
                 let word = self.eeprom.get(at as usize).copied().unwrap_or(0xFFFF);
                 let is_read = val & START != 0;
-                self.set(register, if is_read { (word as u32) << 16 | at << 2 | DONE } else { val });
+                let answer = (word as u32) << 16 | at << shift | done;
+                self.set(register, if is_read { answer } else { val });
             }
             EXTENDED_CONTROL => self.set(register, val & !EXTENDED_EEPROM_RESET),
             PHY_ACCESS => {
@@ -476,7 +584,8 @@ impl E1000e {
                 let is_last = i + 1 == parts;
                 let status = if is_last { RECEIVED } else { 1 };
                 let len = part.len() as u32;
-                if self.get(RECEIVE_FILTER) & FILTER_EXTENDED != 0 {
+                let filter = self.get(RECEIVE_FILTER);
+                if self.model == Model::I82574 && filter & FILTER_EXTENDED != 0 {
                     // The status tells that it is done, so it comes last.
                     mem.write_u64(at, 0);
                     mem.write_u32(at + 12, len);
@@ -526,7 +635,7 @@ impl E1000e {
 }
 
 /// The card's settings: its address, a few features, and a sum that proves them right.
-fn eeprom(mac: [u8; 6]) -> [u16; EEPROM_WORDS] {
+fn eeprom(mac: [u8; 6], id: u16) -> [u16; EEPROM_WORDS] {
     const SUM: u16 = 0xBABA;
     let mut words = [0u16; EEPROM_WORDS];
     for (word, pair) in words.iter_mut().zip(mac.chunks(2)) {
@@ -536,7 +645,7 @@ fn eeprom(mac: [u8; 6]) -> [u16; EEPROM_WORDS] {
     words[0x05] = 0x2010; // Version
     words[0x0A] = 0x026B;
     words[0x0C] = 0x8086;
-    words[0x0D] = 0x10D3;
+    words[0x0D] = id;
     words[0x0F] = 0x8058;
     let sum = words.iter().fold(0u16, |sum, &word| sum.wrapping_add(word));
     words[EEPROM_WORDS - 1] = SUM.wrapping_sub(sum);
@@ -591,7 +700,41 @@ impl PciDevice for E1000e {
     }
 
     fn take_msi(&mut self) -> Option<Msi> {
-        std::mem::take(&mut self.has_interrupt).then(|| self.config.msi(MSI_CAP)).flatten()
+        std::mem::take(&mut self.has_interrupt).then(|| self.msi()).flatten()
+    }
+
+    fn pulls_line(&self) -> bool {
+        self.get(CAUSE) & self.get(MASK_SET) != 0
+            && self.msi().is_none()
+            && self.config.read_u16(0x04) & COMMAND_NO_LINE == 0
+    }
+
+    fn ports(&self) -> Option<u16> {
+        let is_on = self.config.read_u16(0x04) & COMMAND_PORTS != 0;
+        (self.model == Model::I82540 && is_on).then(|| self.config.read_u16(PORTS_BAR) & !0x3F)
+    }
+
+    fn set_ports(&mut self, first: u16) {
+        if self.model == Model::I82540 {
+            self.config.set(PORTS_BAR, &(first | 1).to_le_bytes());
+        }
+    }
+
+    /// The first port chooses a register, and the other leads to it.
+    fn read_port(&mut self, offset: u32, _size: u8) -> u32 {
+        match offset {
+            0 => self.selected,
+            4 if self.selected < WINDOW_SIZE => self.read_register(self.selected & !3),
+            _ => 0,
+        }
+    }
+
+    fn write_port(&mut self, offset: u32, _size: u8, val: u32) {
+        match offset {
+            0 => self.selected = val,
+            4 if self.selected < WINDOW_SIZE => self.write_register(self.selected & !3, val),
+            _ => {}
+        }
     }
 }
 
@@ -612,11 +755,45 @@ mod tests {
         fn disconnect(&self) {}
     }
 
-    fn card() -> (E1000e, Arc<Cable>, Arc<Heard>, GuestMemory) {
+    fn card_of(model: Model) -> (E1000e, Arc<Cable>, Arc<Heard>, GuestMemory) {
         let waker = || Waker::new(&Arc::default(), 0);
         let (cable, heard) = (Cable::new(waker()), Arc::new(Heard::default()));
-        let card = E1000e::new(MAC, Arc::clone(&cable), Some(heard.clone()), waker());
+        let card = E1000e::new(model, MAC, Arc::clone(&cable), Some(heard.clone()), waker());
         (card, cable, heard, GuestMemory::for_tests(0x10000))
+    }
+
+    fn card() -> (E1000e, Arc<Cable>, Arc<Heard>, GuestMemory) {
+        card_of(Model::I82574)
+    }
+
+    #[test]
+    fn the_old_card_is_read_bit_by_bit_and_pulls_its_line() {
+        let (mut card, ..) = card_of(Model::I82540);
+        let mut read = |address: u32| {
+            card.write_register(EEPROM_CONTROL, EEPROM_REQUEST);
+            card.write_register(EEPROM_CONTROL, EEPROM_REQUEST | EEPROM_SELECT);
+            let mut clock = |bit: bool| {
+                let wires = EEPROM_REQUEST | EEPROM_SELECT | if bit { EEPROM_IN } else { 0 };
+                card.write_register(EEPROM_CONTROL, wires);
+                card.write_register(EEPROM_CONTROL, wires | EEPROM_CLOCK);
+                let output = card.read_register(EEPROM_CONTROL) & EEPROM_OUT != 0;
+                card.write_register(EEPROM_CONTROL, wires);
+                output
+            };
+            (0..9).rev().for_each(|bit| {
+                clock((0b110 << 6 | address) >> bit & 1 != 0);
+            });
+            (0..16).fold(0u16, |word, _| word << 1 | clock(false) as u16)
+        };
+        assert_eq!([read(0), read(1), read(2), read(13)], [0x0102, 0x0302, 0x0504, 0x100E]);
+
+        assert!(!card.pulls_line());
+        card.write_port(0, 4, MASK_SET);
+        card.write_port(4, 4, CAUSE_LINK);
+        card.write_register(CAUSE_SET, CAUSE_LINK);
+        assert!(card.pulls_line());
+        assert_eq!(card.read_register(CAUSE), CAUSE_LINK);
+        assert!(!card.pulls_line());
     }
 
     #[test]

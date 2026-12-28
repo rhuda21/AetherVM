@@ -30,6 +30,7 @@ pub enum Action {
     FullScreen,
     OriginalSize,
     Follow,
+    Stretch,
     Keys(&'static [u16]),
     InsertDisc,
     EjectDisc,
@@ -58,6 +59,10 @@ const MENUS: [(Menu, &str, f32, char); 4] = [
 pub struct State {
     pub full_screen: bool,
     pub follows_window: bool,
+    /// Whether the machine's graphics card can do that
+    pub can_follow: bool,
+    /// Whether a small picture is enlarged to fill the window
+    pub stretches: bool,
     /// The name of the disc in the drive
     pub disc: Option<String>,
     /// Whether another disc is noticed at once, and not only at the next start
@@ -78,7 +83,7 @@ fn icon(action: Action) -> Option<char> {
         Action::Keys(_) => '\u{E765}',
         Action::InsertDisc => '\u{E958}',
         Action::EjectDisc => '\u{F847}',
-        Action::Follow | Action::None => return None,
+        Action::Follow | Action::Stretch | Action::None => return None,
     })
 }
 
@@ -106,18 +111,25 @@ fn items(menu: Menu, state: &State) -> Vec<Item> {
             item("Shut down", Action::ShutDown),
             item("Switch off at once...", Action::SwitchOff),
         ],
-        Menu::View => vec![
-            Item {
-                is_on: state.full_screen,
-                ..item("Full screen\tCtrl+Alt+Enter", Action::FullScreen)
-            },
-            item("Original size", Action::OriginalSize),
-            Item {
-                is_on: state.follows_window,
-                starts_group: true,
-                ..item("Resize with the window", Action::Follow)
-            },
-        ],
+        Menu::View => {
+            let mut items = vec![
+                Item {
+                    is_on: state.full_screen,
+                    ..item("Full screen\tCtrl+Alt+Enter", Action::FullScreen)
+                },
+                item("Original size", Action::OriginalSize),
+                Item {
+                    is_on: state.stretches,
+                    starts_group: true,
+                    ..item("Stretch the picture to the window", Action::Stretch)
+                },
+            ];
+            if state.can_follow {
+                let follow = item("Resize with the window", Action::Follow);
+                items.push(Item { is_on: state.follows_window, ..follow });
+            }
+            items
+        }
         Menu::Input => vec![
             item("Send Ctrl+Alt+Delete", Action::Keys(&[CTRL, ALT, 111])),
             item("Send Alt+Tab", Action::Keys(&[ALT, 15])),
@@ -434,9 +446,10 @@ mod tests {
 
     #[test]
     fn switches_show_what_is_on() {
-        let state = State { follows_window: true, ..State::default() };
+        let state = State { follows_window: true, can_follow: true, ..State::default() };
         let on = items(Menu::View, &state).into_iter().filter(|item| item.is_on);
         assert_eq!(on.map(|item| item.action).collect::<Vec<_>>(), [Action::Follow]);
+        assert!(!actions(Menu::View, &State::default()).contains(&Action::Follow));
     }
 
     #[test]

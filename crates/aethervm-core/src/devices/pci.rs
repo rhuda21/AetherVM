@@ -1,13 +1,21 @@
+use super::ioapic::IoApic;
 use super::virtio_pci::VirtioPci;
 use crate::memory::GuestMemory;
 use crate::wake::Waker;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Start of the guest-physical window BARs are placed in (above guest RAM, below the I/O APIC).
 pub const MMIO_BASE: u32 = 0xD000_0000;
 
 pub const MMIO_SIZE: u32 = 0x1000_0000;
+
+/// The ports PCI devices can have: from the first up to, not including, the second
+pub const PORTS: (u32, u32) = (0x6000, 0x1_0000);
+/// Where the ports of the first device are unless the firmware moves them
+const FIRST_PORT: u16 = 0xC000;
+/// How many ports a device with ports has
+const PORT_COUNT: u32 = 64;
 
 /// A second window, far above guest RAM, for the one device that shares host memory.
 pub const SHARED_MEMORY_BASE: u64 = 0x4_0000_0000;
@@ -17,6 +25,11 @@ const CONFIG_ADDRESS: u16 = 0xCF8;
 const CONFIG_DATA: u16 = 0xCFC;
 const SLOT_COUNT: usize = 32;
 const MSI_ENABLE: u16 = 1;
+const COMMAND: usize = 0x04;
+const COMMAND_MEMORY: u16 = 1 << 1;
+const ROM_ADDRESS: usize = 0x30;
+const ROM_ENABLE: u32 = 1;
+const INTERRUPT_PIN: usize = 0x3D;
 /// Where a PC with Intel's Q35 board keeps the settings of all PCI devices in memory, and how much
 /// that is.
 const Q35_CONFIG_BASE: u64 = 0xE000_0000;
@@ -103,6 +116,31 @@ pub trait PciDevice: Send {
     /// Handles waiting buffers and delivers any new input to the driver.
     fn poll(&mut self, mem: &GuestMemory);
     fn take_msi(&mut self) -> Option<Msi>;
+    /// The size of memory that the guest reaches directly, not through `read` and `write`.
+    fn memory_size(&self) -> u32 {
+        0
+    }
+    fn set_memory(&mut self, _address: u32) {}
+    /// The guest may have changed the configuration space.
+    fn config_changed(&mut self) {}
+    /// Whether the device pulls its interrupt line, if its configuration space tells of one.
+    fn pulls_line(&self) -> bool {
+        false
+    }
+    /// The first of its ports, if it has any and the guest has switched them on.
+    fn ports(&self) -> Option<u16> {
+        None
+    }
+    fn set_ports(&mut self, _first: u16) {}
+    fn read_port(&mut self, _offset: u32, _size: u8) -> u32 {
+        u32::MAX
+    }
+    fn write_port(&mut self, _offset: u32, _size: u8, _val: u32) {}
+}
+
+/// The input of the I/O APIC that the interrupt line of a slot leads to. ACPI tells the guest.
+pub fn interrupt_input(slot: usize) -> usize {
+    16 + slot % 8
 }
 
 /// PCI bus 0, reached through configuration mechanism #1 (ports 0xCF8/0xCFC).
@@ -117,6 +155,7 @@ pub struct PciBus {
     /// Where the next device's window can be
     next_window: u32,
     sink: MsiSink,
+    io_apic: Arc<Mutex<IoApic>>,
 }
 
 struct Slot {
@@ -126,7 +165,16 @@ struct Slot {
     /// Copy of the device's BAR address, or `UNMAPPED`. Finding the device behind an address
     /// must not wait for devices that are busy.
     bar: AtomicU32,
+    /// The same for its ports
+    ports: AtomicU32,
+    /// Whether it has an interrupt line, and whether it pulls it
+    has_line: bool,
+    line: AtomicBool,
     device: Mutex<Box<dyn PciDevice>>,
+    /// A program for the firmware that comes with the device, and where the guest has put it or
+    /// `UNMAPPED`
+    rom: Vec<u8>,
+    rom_address: AtomicU32,
     /// Wakes the thread that handles the device's buffers, if it has its own.
     doorbell: Option<Waker>,
 }
@@ -136,11 +184,14 @@ const UNMAPPED: u32 = u32::MAX;
 impl Slot {
     /// Runs `access`, then sends the interrupts it caused. They are sent before unlocking so
     /// that none arrives after another CPU has masked it.
-    fn with_device<T>(&self, sink: &MsiSink, access: impl FnOnce(&mut dyn PciDevice) -> T) -> T {
+    fn with_device<T>(&self, bus: &PciBus, access: impl FnOnce(&mut dyn PciDevice) -> T) -> T {
         let mut device = self.device.lock().unwrap();
         let result = access(&mut **device);
         while let Some(msi) = device.take_msi() {
-            sink(&msi);
+            (bus.sink)(&msi);
+        }
+        if self.has_line {
+            bus.set_line(self, device.pulls_line());
         }
         result
     }
@@ -154,8 +205,25 @@ impl PciBus {
             isa_bridge: None,
             slots: Vec::new(),
             next_window: MMIO_BASE,
+            io_apic: Arc::new(Mutex::new(IoApic::new(Arc::clone(&sink)))),
             sink,
         }
+    }
+
+    pub fn io_apic(&self) -> Arc<Mutex<IoApic>> {
+        Arc::clone(&self.io_apic)
+    }
+
+    /// Notes whether a device pulls its interrupt line, which it may share with others.
+    fn set_line(&self, slot: &Slot, pulled: bool) {
+        if slot.line.load(Ordering::Relaxed) == pulled {
+            return;
+        }
+        let input = |slot: &Slot| interrupt_input((slot.location >> 3) as usize);
+        let mut io_apic = self.io_apic.lock().unwrap();
+        slot.line.store(pulled, Ordering::Relaxed);
+        let mut sharing = self.slots.iter().filter(|other| input(other) == input(slot));
+        io_apic.set_line(input(slot), sharing.any(|other| other.line.load(Ordering::Relaxed)));
     }
 
     /// Makes this the bus of a Q35 board, the kind of PC that the firmware knows.
@@ -207,9 +275,43 @@ impl PciBus {
         let window = self.next_window.next_multiple_of(window_size);
         self.next_window = window + window_size;
         device.set_window(window);
+        if device.memory_size() > 0 {
+            let memory = self.next_window.next_multiple_of(device.memory_size());
+            self.next_window = memory + device.memory_size();
+            device.set_memory(memory);
+        }
+        device.set_ports(FIRST_PORT + (self.slots.len() as u32 * PORT_COUNT) as u16);
+        let has_line = device.config().read_byte(INTERRUPT_PIN) != 0;
         let device: Mutex<Box<dyn PciDevice>> = Mutex::new(Box::new(device));
         let bar = AtomicU32::new(UNMAPPED);
-        self.slots.push(Slot { location, window_size, bar, device, doorbell });
+        let (rom, rom_address) = (Vec::new(), AtomicU32::new(UNMAPPED));
+        self.slots.push(Slot {
+            location,
+            window_size,
+            bar,
+            ports: AtomicU32::new(UNMAPPED),
+            has_line,
+            line: AtomicBool::new(false),
+            device,
+            rom,
+            rom_address,
+            doorbell,
+        });
+    }
+
+    /// Adds a program for the firmware, such as a driver, to the device attached last.
+    pub fn add_rom(&mut self, mut rom: Vec<u8>) {
+        const SMALLEST: usize = 0x800;
+        let slot = self.slots.last_mut().expect("no device");
+        rom.resize(rom.len().next_power_of_two().max(SMALLEST), 0xFF);
+        let mask = !(rom.len() as u32 - 1) | ROM_ENABLE;
+        let device = slot.device.get_mut().unwrap();
+        device.config().set_writable(ROM_ADDRESS, &mask.to_le_bytes());
+        slot.rom = rom;
+    }
+
+    pub fn detach_all(&mut self) {
+        self.slots.clear();
     }
 
     pub fn device_count(&self) -> usize {
@@ -243,9 +345,19 @@ impl PciBus {
             return Some(access(&mut bridge.lock().unwrap()));
         }
         let slot = self.slots.iter().find(|slot| slot.location == location)?;
-        Some(slot.with_device(&self.sink, |device| {
+        Some(slot.with_device(self, |device| {
             let result = access(device.config());
+            device.config_changed();
             slot.bar.store(device.window().unwrap_or(UNMAPPED), Ordering::Release);
+            slot.ports.store(device.ports().map_or(UNMAPPED, u32::from), Ordering::Release);
+            if !slot.rom.is_empty() {
+                let config = device.config();
+                let address = config.read_u32(ROM_ADDRESS);
+                let is_on = address & ROM_ENABLE != 0
+                    && config.read_u16(COMMAND) & COMMAND_MEMORY != 0;
+                let address = if is_on { address & !ROM_ENABLE } else { UNMAPPED };
+                slot.rom_address.store(address, Ordering::Release);
+            }
             result
         }))
     }
@@ -302,6 +414,36 @@ impl PciBus {
         })
     }
 
+    fn slot_with_port(&self, port: u16) -> Option<(&Slot, u32)> {
+        self.slots.iter().find_map(|slot| {
+            let offset = (port as u32).checked_sub(slot.ports.load(Ordering::Acquire))?;
+            (offset < PORT_COUNT).then_some((slot, offset))
+        })
+    }
+
+    /// Returns `None` if no device has this port.
+    pub fn read_port(&self, port: u16, size: u8) -> Option<u32> {
+        let (slot, offset) = self.slot_with_port(port)?;
+        Some(slot.with_device(self, |device| device.read_port(offset, size)))
+    }
+
+    /// Returns whether a device has this port.
+    pub fn write_port(&self, port: u16, size: u8, val: u32) -> bool {
+        let Some((slot, offset)) = self.slot_with_port(port) else { return false };
+        slot.with_device(self, |device| device.write_port(offset, size, val));
+        true
+    }
+
+    /// Reads from a device's program for the firmware.
+    fn read_rom(&self, gpa: u64, size: u8) -> Option<u64> {
+        self.slots.iter().find_map(|slot| {
+            let address = slot.rom_address.load(Ordering::Acquire);
+            let offset = gpa.checked_sub(address as u64).filter(|_| address != UNMAPPED)?;
+            let bytes = slot.rom.get(offset as usize..)?.get(..size as usize)?;
+            Some(bytes.iter().rev().fold(0, |val, &byte| val << 8 | byte as u64))
+        })
+    }
+
     /// Returns `None` if no device decodes `gpa`.
     pub fn mmio_read(&self, gpa: u64, size: u8) -> Option<u64> {
         if let Some((location, offset)) = self.q35_config(gpa) {
@@ -311,8 +453,8 @@ impl PciBus {
                 bytes.fold(0, |val, i| val << 8 | config.data.get(i).copied().unwrap_or(0) as u64)
             });
         }
-        let (slot, offset) = self.slot_at(gpa)?;
-        Some(slot.with_device(&self.sink, |device| device.read(offset, size)))
+        let Some((slot, offset)) = self.slot_at(gpa) else { return self.read_rom(gpa, size) };
+        Some(slot.with_device(self, |device| device.read(offset, size)))
     }
 
     /// Writes to an address no device decodes are dropped.
@@ -330,14 +472,14 @@ impl PciBus {
                 Some(doorbell) if VirtioPci::is_notification(offset) => return doorbell.wake(),
                 _ => {}
             }
-            slot.with_device(&self.sink, |device| device.write(offset, size, val, mem));
+            slot.with_device(self, |device| device.write(offset, size, val, mem));
         }
     }
 
     /// Lets device number `index` deliver new input to the guest.
     pub fn poll(&self, index: usize, mem: &GuestMemory) {
         if let Some(slot) = self.slots.get(index) {
-            slot.with_device(&self.sink, |device| device.poll(mem));
+            slot.with_device(self, |device| device.poll(mem));
         }
     }
 }
@@ -423,6 +565,22 @@ mod tests {
         assert_eq!(bus.io_read(0xCFC, 4), !(VirtioPci::BAR_SIZE - 1));
         bus.io_write(0xCFC, 4, 0xE000_0000);
         assert_eq!(bus.mmio_read(0xE000_2002, 2), Some(0x0403));
+    }
+
+    #[test]
+    fn a_rom_is_there_once_it_has_an_address() {
+        let mut bus = bus();
+        bus.add_rom([&[0x55, 0xAA, 1, 2], &[7; 0x1000][..]].concat());
+        select(&bus, 3, 0x30);
+        bus.io_write(0xCFC, 4, 0xFFFF_FFFE);
+        assert_eq!(bus.io_read(0xCFC, 4), 0xFFFF_E000);
+        bus.io_write(0xCFC, 4, 0xD800_0001);
+        assert_eq!(bus.mmio_read(0xD800_0000, 4), None);
+        select(&bus, 3, 0x04);
+        bus.io_write(0xCFC, 2, 0x0002);
+        assert_eq!(bus.mmio_read(0xD800_0000, 4), Some(0x0201_AA55));
+        assert_eq!(bus.mmio_read(0xD800_1FFE, 2), Some(0xFFFF));
+        assert_eq!(bus.mmio_read(0xD800_2000, 1), None);
     }
 
     #[test]

@@ -6,7 +6,7 @@ use crate::file_dialog;
 use crate::fluent::{self, Align, Canvas, Font, Look, RADIUS, Rect, Theme};
 use crate::gpu;
 use crate::machines::{
-    self, Config, Connection, DISK_SIZES, DiskType, MEMORY_SIZES, SCREENS, Start,
+    self, Config, Connection, DISK_SIZES, DiskType, Graphics, MEMORY_SIZES, SCREENS, Start,
 };
 use crate::manager::{to_pixels, window_of};
 use crate::name_box;
@@ -28,7 +28,7 @@ const CLASS: PCWSTR = w!("AetherVM machine settings");
 
 // In units of 1/96 inch
 const WIDTH: f32 = 740.0;
-const HEIGHT: f32 = 400.0;
+const HEIGHT: f32 = 468.0;
 const SECTIONS_WIDTH: f32 = 188.0;
 const LEFT: f32 = SECTIONS_WIDTH + 24.0;
 const RIGHT: f32 = WIDTH - 24.0;
@@ -64,11 +64,13 @@ enum Control {
     Section(Section),
     /// A box of Windows, unlike the others
     Name,
+    Guest,
     Memory,
     Cores,
     Start,
     BootOrder,
     Screen,
+    Graphics,
     Follow,
     Gpu,
     OpenGl,
@@ -85,8 +87,15 @@ enum Control {
 }
 
 /// The cards with their section, icon, title and explanation.
-const CARDS: [(Section, Control, char, &str, &str); 15] = [
+const CARDS: [(Section, Control, char, &str, &str); 17] = [
     (Section::General, Control::Name, '\u{E8AC}', "Name", "Shown in the list and on its window"),
+    (
+        Section::General,
+        Control::Guest,
+        '\u{E770}',
+        "Made for",
+        "Sets the devices and the start to fit",
+    ),
     (Section::System, Control::Memory, '\u{E964}', "Memory", "Taken from Windows while it runs"),
     (Section::System, Control::Cores, '\u{E950}', "Processor cores", "Shared with Windows"),
     (
@@ -104,6 +113,13 @@ const CARDS: [(Section, Control, char, &str, &str); 15] = [
         "Where it looks for a system",
     ),
     (Section::Display, Control::Screen, '\u{E7F4}', "Screen", "Its size when it starts"),
+    (
+        Section::Display,
+        Control::Graphics,
+        '\u{E7F8}',
+        "Graphics card",
+        "Windows needs the basic one",
+    ),
     (
         Section::Display,
         Control::Follow,
@@ -128,7 +144,7 @@ const CARDS: [(Section, Control, char, &str, &str); 15] = [
         Control::NetworkCard,
         '\u{E950}',
         "Network card",
-        "Intel for Windows, Virtio for PXE",
+        "Windows needs an Intel one",
     ),
     (Section::Network, Control::Adapter, '\u{E839}', "Bridge to", "The network card of this PC"),
 ];
@@ -199,8 +215,34 @@ const BOOT_ORDERS: [&[BootDevice]; 8] = {
 const DISK_TYPES: [(DiskType, &str); 2] =
     [(DiskType::Virtio, "Virtio (fastest)"), (DiskType::Sata, "SATA")];
 
-const NETWORK_CARDS: [(NetworkCard, &str); 2] =
-    [(NetworkCard::Virtio, "Virtio (fastest)"), (NetworkCard::Intel, "Intel 82574L")];
+const GRAPHICS: [(Graphics, &str); 2] =
+    [(Graphics::Virtio, "Virtio (fastest)"), (Graphics::Basic, "Basic")];
+
+/// The systems a machine can be set up for at once
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Guest {
+    Linux,
+    Windows,
+    /// The user has chosen the devices one by one.
+    Other,
+}
+
+impl Guest {
+    fn text(self) -> String {
+        match self {
+            Self::Linux => "Linux",
+            Self::Windows => "Windows",
+            Self::Other => "Own choice",
+        }
+        .into()
+    }
+}
+
+const NETWORK_CARDS: [(NetworkCard, &str); 3] = [
+    (NetworkCard::Virtio, "Virtio (fastest)"),
+    (NetworkCard::Intel82574, "Intel 82574L"),
+    (NetworkCard::Intel82540, "Intel 82540EM (older)"),
+];
 
 pub fn boot_order_text(order: &[BootDevice]) -> String {
     let name = |device: &BootDevice| match device {
@@ -213,6 +255,10 @@ pub fn boot_order_text(order: &[BootDevice]) -> String {
 
 fn disk_type_text(kind: DiskType) -> String {
     DISK_TYPES.iter().find(|known| known.0 == kind).map_or("", |known| known.1).into()
+}
+
+fn graphics_text(card: Graphics) -> String {
+    GRAPHICS.iter().find(|known| known.0 == card).map_or("", |known| known.1).into()
 }
 
 fn network_card_text(card: NetworkCard) -> String {
@@ -239,7 +285,7 @@ pub fn network_text(config: &Config) -> String {
         Some(adapter) if config.network == Connection::Bridged => format!("Bridged to {adapter}"),
         _ => connection_text(config.network),
     };
-    if config.network != Connection::Off && config.network_card == NetworkCard::Intel {
+    if config.network != Connection::Off && config.network_card != NetworkCard::Virtio {
         text += ", Intel card";
     }
     text
@@ -291,6 +337,49 @@ impl Page {
         let most = (self.host_memory_gb * 1024 / 2).max(MEMORY_SIZES[0]);
         let sizes: Vec<_> = MEMORY_SIZES.into_iter().filter(|&size| size <= most).collect();
         with_current(&sizes, self.config.memory_mb)
+    }
+
+    /// What the devices fit.
+    fn guest(&self) -> Guest {
+        let Config { start, disk_type, network_card, graphics, .. } = self.config;
+        match (disk_type, network_card, graphics) {
+            (DiskType::Virtio, NetworkCard::Virtio, Graphics::Virtio) => Guest::Linux,
+            (DiskType::Sata, NetworkCard::Virtio, _) => Guest::Other,
+            (DiskType::Sata, _, Graphics::Basic) if start != Start::Fast => Guest::Windows,
+            _ => Guest::Other,
+        }
+    }
+
+    fn guests(&self) -> Vec<Guest> {
+        with_current(&[Guest::Linux, Guest::Windows], self.guest())
+    }
+
+    /// Chooses the devices that a system has drivers for, and enough room for Windows.
+    fn set_guest(&mut self, guest: Guest) {
+        if guest == self.guest() {
+            return;
+        }
+        let most_memory = self.memory_sizes().into_iter().max().unwrap_or(0);
+        let config = &mut self.config;
+        match guest {
+            Guest::Linux => {
+                config.start = Start::Automatic;
+                config.disk_type = DiskType::Virtio;
+                config.network_card = NetworkCard::Virtio;
+                config.graphics = Graphics::Virtio;
+            }
+            Guest::Windows => {
+                config.start = Start::Firmware;
+                config.disk_type = DiskType::Sata;
+                config.network_card = NetworkCard::Intel82574;
+                config.graphics = Graphics::Basic;
+                config.memory_mb = config.memory_mb.max(most_memory.min(4096));
+                if self.disk.is_none() {
+                    config.disk_gb = config.disk_gb.max(60);
+                }
+            }
+            Guest::Other => {}
+        }
     }
 
     fn core_counts(&self) -> Vec<u32> {
@@ -346,6 +435,10 @@ impl Page {
             Control::BootOrder => {
                 list(self.boot_orders(), config.boot_order.clone(), |order| boot_order_text(&order))
             }
+            Control::Guest => list(self.guests(), self.guest(), Guest::text),
+            Control::Graphics => {
+                list(GRAPHICS.map(|known| known.0).to_vec(), config.graphics, graphics_text)
+            }
             Control::DiskType => {
                 list(DISK_TYPES.map(|known| known.0).to_vec(), config.disk_type, disk_type_text)
             }
@@ -383,6 +476,8 @@ impl Page {
             Control::Cores => self.config.cores = self.core_counts()[line],
             Control::Start => self.config.start = STARTS[line].0,
             Control::BootOrder => self.config.boot_order = self.boot_orders().swap_remove(line),
+            Control::Guest => self.set_guest(self.guests()[line]),
+            Control::Graphics => self.config.graphics = GRAPHICS[line].0,
             Control::DiskType => self.config.disk_type = DISK_TYPES[line].0,
             Control::NetworkCard => self.config.network_card = NETWORK_CARDS[line].0,
             Control::Screen => {
@@ -403,16 +498,21 @@ impl Page {
     /// The state of a switch.
     fn is_on(&self, control: Control) -> Option<bool> {
         match control {
-            Control::Follow => Some(self.config.follow_window),
-            Control::Gpu => Some(self.config.gpu),
+            Control::Follow => Some(self.has_virtio_graphics() && self.config.follow_window),
+            Control::Gpu => Some(self.has_virtio_graphics() && self.config.gpu),
             Control::OpenGl => Some(self.can_use_opengl() && self.config.opengl),
             _ => None,
         }
     }
 
+    /// The basic graphics card can do neither 3D nor follow the window.
+    fn has_virtio_graphics(&self) -> bool {
+        self.config.graphics == Graphics::Virtio
+    }
+
     /// Only the fast start can tell Linux to do that.
     fn can_use_opengl(&self) -> bool {
-        self.config.gpu && self.config.start != Start::Firmware
+        self.has_virtio_graphics() && self.config.gpu && self.config.start != Start::Firmware
     }
 
     fn is_enabled(&self, control: Control) -> bool {
@@ -422,8 +522,9 @@ impl Page {
             _ if self.running => false,
             // What is on the disk needs its size.
             Control::Disk => self.disk.is_none(),
+            Control::Follow => self.has_virtio_graphics(),
             // Can always be turned off.
-            Control::Gpu => self.has_renderer || self.config.gpu,
+            Control::Gpu => self.has_virtio_graphics() && (self.has_renderer || self.config.gpu),
             Control::OpenGl => self.can_use_opengl(),
             Control::NetworkCard => self.config.network != Connection::Off,
             Control::Adapter => self.config.network == Connection::Bridged,
@@ -575,7 +676,7 @@ impl Page {
         match () {
             _ if self.running => "It is running, so only its name can change",
             _ if self.is_new && self.config.disc.is_none() => {
-                "Choose the disc image of a Linux under Storage"
+                "Choose the disc image of a system under Storage"
             }
             _ => "",
         }
@@ -596,6 +697,9 @@ impl Page {
         canvas.text(text, title, Font::Title, Align::Left, theme.text);
         for (card, control, icon, title, mut explanation) in self.cards() {
             match control {
+                Control::Follow | Control::Gpu | Control::OpenGl if !self.has_virtio_graphics() => {
+                    explanation = "Needs the Virtio graphics card";
+                }
                 Control::Gpu if !self.has_renderer => {
                     explanation = "Needs the emulator of the Android SDK";
                 }
@@ -1025,6 +1129,7 @@ mod tests {
         for control in [Control::Follow, Control::Gpu, Control::OpenGl] {
             visit(&mut page, control);
         }
+        pick(&mut page, Control::Graphics, "Basic");
         assert_eq!(pick(&mut page, Control::Disc, "Choose a file..."), Outcome::PickDisc);
         page.config.disc = Some("C:\\a\\linux.iso".into());
         // Choosing the same disc again changes nothing.
@@ -1036,11 +1141,13 @@ mod tests {
             memory_mb: 4096,
             disk_gb: 40,
             disk_type: DiskType::Sata,
+            graphics: Graphics::Basic,
             screen: (1920, 1080),
             follow_window: false,
+            stretch: true,
             disc: Some("C:\\a\\linux.iso".into()),
             network: Connection::Bridged,
-            network_card: NetworkCard::Intel,
+            network_card: NetworkCard::Intel82574,
             adapter: Some("Ethernet 2".into()),
             gpu: true,
             opengl: true,
@@ -1050,6 +1157,28 @@ mod tests {
         assert_eq!(page.config.disc, None);
         assert_eq!(click(&mut page, Control::Ok), Outcome::Save);
         assert_eq!(click(&mut page, Control::Cancel), Outcome::Close);
+    }
+
+    #[test]
+    fn one_choice_fits_everything_to_windows() {
+        let mut page = page();
+        assert_eq!(page.lines(Control::Guest), (vec!["Linux".into(), "Windows".into()], 0));
+        pick(&mut page, Control::Guest, "Windows");
+        let config = &page.config;
+        assert_eq!((config.start, config.disk_type), (Start::Firmware, DiskType::Sata));
+        assert_eq!(config.graphics, Graphics::Basic);
+        assert_eq!((config.memory_mb, config.disk_gb), (4096, 60));
+        assert_eq!(page.guest(), Guest::Windows);
+        for control in [Control::Follow, Control::Gpu, Control::OpenGl] {
+            assert!(!page.is_enabled(control), "{control:?}");
+        }
+        // The other Intel card is fine too, but the fast start is only for Linux.
+        pick(&mut page, Control::NetworkCard, "Intel 82540EM (older)");
+        assert_eq!(page.guest(), Guest::Windows);
+        pick(&mut page, Control::Start, "Fast start");
+        assert_eq!(page.lines(Control::Guest).0, ["Linux", "Windows", "Own choice"]);
+        pick(&mut page, Control::Guest, "Linux");
+        assert_eq!((page.guest(), page.config.start), (Guest::Linux, Start::Automatic));
     }
 
     #[test]

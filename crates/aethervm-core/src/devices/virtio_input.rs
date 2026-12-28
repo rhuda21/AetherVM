@@ -1,4 +1,5 @@
 use super::ps2::Ps2Keyboard;
+use super::usb_mouse::UsbMouse;
 use super::virtio_pci::VirtioDevice;
 use super::virtqueue::Descriptor;
 use crate::memory::GuestMemory;
@@ -87,7 +88,11 @@ impl Keyboard {
 }
 
 /// Moves the guest's mouse and presses its buttons.
-pub struct Mouse(Sender);
+pub struct Mouse {
+    sender: Sender,
+    /// The kind that every system knows, used while the guest has no driver for the other one
+    usb: Option<UsbMouse>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum MouseButton {
@@ -101,17 +106,30 @@ impl Mouse {
     /// other one.
     pub const RANGE: u32 = 0x8000;
 
+    fn usb(&self) -> Option<&UsbMouse> {
+        self.usb.as_ref().filter(|_| !self.sender.has_driver.load(Ordering::Relaxed))
+    }
+
     pub fn move_to(&self, x: u32, y: u32) {
-        self.0.send(&[(EV_ABS, ABS_X, x), (EV_ABS, ABS_Y, y)]);
+        match self.usb() {
+            Some(usb) => usb.move_to(x, y),
+            None => self.sender.send(&[(EV_ABS, ABS_X, x), (EV_ABS, ABS_Y, y)]),
+        }
     }
 
     pub fn button(&self, button: MouseButton, down: bool) {
-        self.0.send(&[(EV_KEY, BTN_LEFT + button as u16, down as u32)]);
+        match self.usb() {
+            Some(usb) => usb.button(button as u8, down),
+            None => self.sender.send(&[(EV_KEY, BTN_LEFT + button as u16, down as u32)]),
+        }
     }
 
     /// Turns the wheel by this many steps, away from the user if positive.
     pub fn wheel(&self, steps: i32) {
-        self.0.send(&[(EV_REL, REL_WHEEL, steps as u32)]);
+        match self.usb() {
+            Some(usb) => usb.wheel(steps),
+            None => self.sender.send(&[(EV_REL, REL_WHEEL, steps as u32)]),
+        }
     }
 }
 
@@ -191,11 +209,12 @@ impl VirtioInput {
         (Self { direct: true, ..device }, Touchscreen { sender, down: Mutex::default() })
     }
 
-    pub fn mouse(waker: Waker) -> (Self, Mouse) {
+    /// `usb` is moved instead while the guest has no driver for this one.
+    pub(crate) fn mouse(waker: Waker, usb: Option<UsbMouse>) -> (Self, Mouse) {
         let keys = (BTN_LEFT..=BTN_LEFT + MouseButton::Middle as u16).collect();
         let axes = vec![(ABS_X, Mouse::RANGE - 1), (ABS_Y, Mouse::RANGE - 1)];
         let (device, sender) = Self::new("Mouse", keys, axes, waker);
-        (Self { has_wheel: true, ..device }, Mouse(sender))
+        (Self { has_wheel: true, ..device }, Mouse { sender, usb })
     }
 
     fn new(
@@ -338,7 +357,7 @@ mod tests {
 
     #[test]
     fn mouse_describes_itself() {
-        let (mut device, mouse) = VirtioInput::mouse(Waker::new(&Arc::default(), 0));
+        let (mut device, mouse) = VirtioInput::mouse(Waker::new(&Arc::default(), 0), None);
         let mut query = |select, subsel| {
             device.write_config(0, &[select, subsel]);
             let size = device.config()[2] as usize;

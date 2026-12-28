@@ -7,6 +7,67 @@ use windows::Win32::System::Memory::*;
 const LOW_SIZE: usize = 3 << 30;
 const HIGH_START: usize = 4 << 30;
 
+/// Page-aligned memory of the host, which a guest can see too.
+pub struct HostMemory {
+    ptr: NonNull<u8>,
+    size: usize,
+}
+
+// Like the guest's RAM, it is only accessed by copying.
+unsafe impl Send for HostMemory {}
+
+impl HostMemory {
+    pub fn new(size: usize) -> windows::core::Result<Self> {
+        let start = unsafe { VirtualAlloc(None, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        let ptr = NonNull::new(start.cast()).ok_or_else(windows::core::Error::from_win32)?;
+        Ok(Self { ptr, size })
+    }
+
+    pub fn read(&self, offset: usize, buf: &mut [u8]) {
+        assert!(offset + buf.len() <= self.size);
+        let source = unsafe { self.ptr.as_ptr().add(offset) };
+        unsafe { std::ptr::copy_nonoverlapping(source, buf.as_mut_ptr(), buf.len()) };
+    }
+
+    #[cfg(test)]
+    pub fn write(&self, offset: usize, data: &[u8]) {
+        assert!(offset + data.len() <= self.size);
+        let target = unsafe { self.ptr.as_ptr().add(offset) };
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), target, data.len()) };
+    }
+}
+
+impl Drop for HostMemory {
+    fn drop(&mut self) {
+        let _ = unsafe { VirtualFree(self.ptr.as_ptr().cast(), 0, MEM_RELEASE) };
+    }
+}
+
+/// Puts memory into a guest's address space.
+pub struct Mapper(WHV_PARTITION_HANDLE);
+
+unsafe impl Send for Mapper {}
+
+impl Mapper {
+    #[cfg(test)]
+    pub fn for_tests() -> Self {
+        Self(WHV_PARTITION_HANDLE::default())
+    }
+
+    /// The memory must stay until `unmap`.
+    pub fn map(&self, gpa: u64, memory: &HostMemory) -> windows::core::Result<()> {
+        let access = WHvMapGpaRangeFlagRead | WHvMapGpaRangeFlagWrite;
+        let address = memory.ptr.as_ptr().cast();
+        unsafe { WHvMapGpaRange(self.0, address, gpa, memory.size as u64, access) }
+    }
+
+    pub fn unmap(&self, gpa: u64, size: u64) {
+        if let Err(e) = unsafe { WHvUnmapGpaRange(self.0, gpa, size) } {
+            eprintln!("[AetherVM] Cannot unmap host memory at {gpa:#x}: {e}");
+        }
+    }
+}
+
 /// The guest's RAM. It has the same layout in the host's address space as in the guest's.
 pub struct GuestMemory {
     partition: WHV_PARTITION_HANDLE,
@@ -48,6 +109,10 @@ impl GuestMemory {
         let start = unsafe { VirtualAlloc(None, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
         let ptr = NonNull::new(start.cast()).unwrap();
         Self { partition: WHV_PARTITION_HANDLE::default(), ptr, low_size: size, high_size: 0 }
+    }
+
+    pub fn mapper(&self) -> Mapper {
+        Mapper(self.partition)
     }
 
     /// The start and size of each part of RAM.

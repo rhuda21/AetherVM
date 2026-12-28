@@ -71,7 +71,7 @@ const USAGE: &str = "Usage:
   toolbar's settings say. If there are several Androids, it shows the list of them, as
   --manager always does. The options below win over the settings.
 
-  --machines shows the virtual machines that run Linux.
+  --machines shows the virtual machines that run Linux or Windows.
 
   --cpus sets how many CPU cores the guest gets. The default is half of the host's threads,
   but no more than 4.

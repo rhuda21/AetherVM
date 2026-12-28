@@ -29,6 +29,9 @@ pub const LOG_FILE: &str = "log.txt";
 const FIRMWARE_FOLDER: &str = "firmware";
 const FIRMWARE_CODE: &str = "OVMF_CODE_4M.fd";
 const FIRMWARE_SETTINGS: &str = "OVMF_VARS_4M.fd";
+/// The firmware's drivers for the Intel network cards, from iPXE
+const INTEL_ROMS: [(NetworkCard, &str); 2] =
+    [(NetworkCard::Intel82574, "efi-e1000e.rom"), (NetworkCard::Intel82540, "efi-e1000.rom")];
 /// The settings of a machine's own firmware
 const OWN_FIRMWARE_SETTINGS: &str = "firmware settings.fd";
 const NO_SYSTEM: &str = "There is no system on the disk yet. Choose the disc image (ISO) of a Linux, \
@@ -72,9 +75,22 @@ pub enum DiskType {
     Sata,
 }
 
+/// The graphics card of a machine.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Graphics {
+    /// Can draw on this computer's graphics card, and change its size at any time
+    Virtio,
+    /// Known to every system, as the firmware sets it up
+    Basic,
+}
+
+const GRAPHICS: [(Graphics, &str); 2] = [(Graphics::Virtio, "virtio"), (Graphics::Basic, "basic")];
 const DISK_TYPES: [(DiskType, &str); 2] = [(DiskType::Virtio, "virtio"), (DiskType::Sata, "sata")];
-const NETWORK_CARDS: [(NetworkCard, &str); 2] =
-    [(NetworkCard::Virtio, "virtio"), (NetworkCard::Intel, "intel")];
+const NETWORK_CARDS: [(NetworkCard, &str); 3] = [
+    (NetworkCard::Virtio, "virtio"),
+    (NetworkCard::Intel82574, "intel"),
+    (NetworkCard::Intel82540, "intel-82540em"),
+];
 const BOOT_DEVICES: [(BootDevice, &str); 3] =
     [(BootDevice::Disc, "disc"), (BootDevice::Disk, "disk"), (BootDevice::Network, "network")];
 
@@ -126,10 +142,13 @@ pub struct Config {
     /// How large the disk is made at the first start
     pub disk_gb: u32,
     pub disk_type: DiskType,
+    pub graphics: Graphics,
     /// The size of the screen when it starts
     pub screen: (u32, u32),
     /// Whether the screen gets the size of the window when the user changes that
     pub follow_window: bool,
+    /// Whether a picture smaller than the window is enlarged to fill it
+    pub stretch: bool,
     /// The image of the CD or DVD in the drive
     pub disc: Option<PathBuf>,
     pub network: Connection,
@@ -152,8 +171,10 @@ impl Default for Config {
             memory_mb: 2048,
             disk_gb: 20,
             disk_type: DiskType::Virtio,
+            graphics: Graphics::Virtio,
             screen: (1280, 800),
             follow_window: true,
+            stretch: true,
             disc: None,
             network: Connection::Shared,
             network_card: NetworkCard::Virtio,
@@ -202,6 +223,7 @@ impl Config {
                     set(&mut config.memory_mb, value, |n| (256..=most).contains(n));
                 }
                 "disk_gb" => set(&mut config.disk_gb, value, |n| (1..=2000).contains(n)),
+                "graphics" => config.graphics = named(&GRAPHICS, value).unwrap_or(config.graphics),
                 "disk_type" => {
                     config.disk_type = named(&DISK_TYPES, value).unwrap_or(config.disk_type);
                 }
@@ -214,6 +236,7 @@ impl Config {
                     }
                 }
                 "follow_window" => config.follow_window = value != "off",
+                "stretch" => config.stretch = value != "off",
                 "disc" => config.disc = (!value.is_empty()).then(|| value.into()),
                 "network" => {
                     config.network = named(&Connection::NAMES, value).unwrap_or(config.network);
@@ -238,16 +261,18 @@ impl Config {
         let order: Vec<_> =
             self.boot_order.iter().map(|&device| name_of(&BOOT_DEVICES, device)).collect();
         let order = order.join(", ");
+        let graphics = name_of(&GRAPHICS, self.graphics);
         let disk_type = name_of(&DISK_TYPES, self.disk_type);
         let card = name_of(&NETWORK_CARDS, self.network_card);
         let disc = disc.as_ref().map(|disc| disc.display().to_string()).unwrap_or_default();
         let network = name_of(&Connection::NAMES, self.network);
         let adapter = self.adapter.as_deref().unwrap_or_default();
-        let switches = [self.follow_window, self.gpu, self.opengl];
-        let [follow, gpu, opengl] = switches.map(|on| if on { "on" } else { "off" });
+        let switches = [self.follow_window, self.stretch, self.gpu, self.opengl];
+        let [follow, stretch, gpu, opengl] = switches.map(|on| if on { "on" } else { "off" });
         format!(
             "start = {start}\nboot_order = {order}\ncores = {cores}\nmemory_mb = {memory_mb}\n\
-             disk_gb = {disk_gb}\ndisk_type = {disk_type}\nscreen = {width}x{height}\nfollow_window = {follow}\ndisc = {disc}\n\
+             disk_gb = {disk_gb}\ndisk_type = {disk_type}\ngraphics = {graphics}\n\
+             screen = {width}x{height}\nfollow_window = {follow}\nstretch = {stretch}\ndisc = {disc}\n\
              network = {network}\nnetwork_card = {card}\nadapter = {adapter}\ngpu = {gpu}\nopengl = {opengl}\n"
         )
     }
@@ -357,11 +382,31 @@ pub fn run(folder: &Path) -> Result<(), Box<dyn Error>> {
     if let Some(disc) = config.disc.as_ref().filter(|_| !has_firmware) {
         crate::attach_disk(&mut vm, disc, true)?;
     }
-    let screen = Screen::open(config.screen, config.follow_window, folder.into(), tray)?;
+    // Only the Virtio graphics card can be told another size.
+    let follows = config.follow_window && config.graphics == Graphics::Virtio;
+    let screen = Screen::open(config.screen, follows, folder.into(), tray)?;
     let input = screen.input();
-    let has_gpu = attach_screen(&mut vm, screen, config.gpu, folder);
+    let has_gpu = match config.graphics {
+        Graphics::Virtio => attach_screen(&mut vm, screen, config.gpu, folder),
+        Graphics::Basic => {
+            vm.attach_basic_display(Box::new(screen))?;
+            false
+        }
+    };
     input.connect(vm.attach_keyboard(), vm.attach_mouse());
     vm.attach_rng();
+    let starts_from_network = has_firmware && config.boot_order.contains(&BootDevice::Network);
+    let rom = INTEL_ROMS.iter().find(|known| known.0 == config.network_card);
+    if let Some((_, rom)) = rom.filter(|_| starts_from_network) {
+        let file = home().with_file_name(FIRMWARE_FOLDER).join(rom);
+        match fs::read(&file) {
+            Ok(rom) => vm.set_intel_rom(rom),
+            Err(e) => eprintln!(
+                "[AetherVM] The Intel card cannot start from the network: {}: {e}",
+                file.display()
+            ),
+        }
+    }
     match config.network {
         Connection::Off => {}
         Connection::Shared => vm.attach_shared_card(config.network_card)?,
@@ -501,11 +546,13 @@ mod tests {
             memory_mb: 4096,
             disk_gb: 40,
             disk_type: DiskType::Sata,
+            graphics: Graphics::Basic,
             screen: (1920, 1080),
             follow_window: false,
+            stretch: false,
             disc: Some("C:\\My discs\\a=b.iso".into()),
             network: Connection::Bridged,
-            network_card: NetworkCard::Intel,
+            network_card: NetworkCard::Intel82540,
             adapter: Some("Ethernet 2".into()),
             gpu: true,
             opengl: true,

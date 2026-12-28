@@ -9,7 +9,7 @@ use crate::gpu_view::{Area, GpuView};
 use crate::key_map::pc_key;
 use crate::machine_bar::{self, Action};
 use crate::machine_settings::{self, Section, Subject};
-use crate::machines::{self, Config};
+use crate::machines::{self, Config, Graphics};
 use crate::manager::{self, FOLDER_PROPERTY};
 use crate::rotation::Rotation;
 use crate::screenshot;
@@ -139,6 +139,8 @@ thread_local! {
     static FULL_SCREEN: Cell<Option<WINDOWPLACEMENT>> = const { Cell::new(None) };
     /// Whether the bar is there although the window is as large as the monitor
     static BAR_SHOWN: Cell<bool> = const { Cell::new(false) };
+    /// Whether a picture smaller than the window is enlarged
+    static STRETCH: Cell<bool> = const { Cell::new(true) };
     static CLOSING: Cell<bool> = const { Cell::new(false) };
     static KEYS_DOWN: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
     static BUTTONS_DOWN: RefCell<Vec<MouseButton>> = const { RefCell::new(Vec::new()) };
@@ -257,6 +259,7 @@ impl Display for Screen {
 }
 
 fn create(shared: Arc<Shared>) -> Result<HWND> {
+    STRETCH.set(Config::load(&shared.folder).stretch);
     unsafe {
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let instance = GetModuleHandleW(None)?;
@@ -462,12 +465,15 @@ fn fitted_place(
 /// What the menus of the bar show.
 fn bar_state() -> machine_bar::State {
     let Some(shared) = SHARED.with_borrow(Clone::clone) else { return Default::default() };
+    let config = Config::load(&shared.folder);
     let disc = match &shared.tray {
         Some(tray) => tray.disc(),
-        None => Config::load(&shared.folder).disc,
+        None => config.disc,
     };
     machine_bar::State {
         full_screen: FULL_SCREEN.get().is_some(),
+        can_follow: config.graphics == Graphics::Virtio,
+        stretches: STRETCH.get(),
         follows_window: shared.follow_window.load(Ordering::Relaxed),
         disc: disc.map(|disc| machine_settings::disc_text(Some(&disc))),
         changes_disc_now: shared.tray.is_some(),
@@ -534,6 +540,13 @@ fn act(action: Action) {
             let follow = !shared.follow_window.fetch_xor(true, Ordering::Relaxed);
             plan_resize(window, &shared);
             change_config(&shared, |config| config.follow_window = follow)
+        }
+        Action::Stretch => {
+            let stretch = !STRETCH.get();
+            STRETCH.set(stretch);
+            place_gpu_view(window, &shared);
+            let _ = unsafe { InvalidateRect(window, None, false) };
+            change_config(&shared, |config| config.stretch = stretch)
         }
         Action::Keys(keys) => {
             if let Some((keyboard, _)) = shared.input.get() {
@@ -687,13 +700,20 @@ fn resize_machine(window: HWND, shared: &Shared) {
     }
 }
 
+/// How large the picture of a machine's screen is in a space.
+fn picture_size(screen: (u32, u32), space: (i64, i64), stretch: bool) -> (i64, i64) {
+    let screen = (screen.0 as i64, screen.1 as i64);
+    let has_room = screen.0 <= space.0 && screen.1 <= space.1;
+    if has_room && !stretch { screen } else { fit(screen, space) }
+}
+
 /// Where the picture is in the window: position and size.
 fn placement(window: HWND, size: (u32, u32)) -> Option<(i32, i32, i32, i32)> {
     let mut client = RECT::default();
     unsafe { GetClientRect(window, &mut client).ok()? };
     let bar = bar_height(window);
     let space = (client.right as i64, (client.bottom - bar) as i64);
-    let (width, height) = fit((size.0 as i64, size.1 as i64), space);
+    let (width, height) = picture_size(size, space, STRETCH.get());
     let (x, y) = ((space.0 - width) / 2, (space.1 - height) / 2);
     (width > 0 && height > 0).then_some((x as i32, y as i32 + bar, width as i32, height as i32))
 }
@@ -972,6 +992,14 @@ mod tests {
         assert_eq!(screen_for((1367, 771)), (1367, 771));
         assert_eq!(screen_for((200, 900)), (640, 900));
         assert_eq!(screen_for((5120, 1440)), (4095, 1440));
+    }
+
+    #[test]
+    fn a_small_picture_can_keep_its_size() {
+        let size = |space, stretch| picture_size((1024, 768), space, stretch);
+        assert_eq!(size((2048, 1600), true), (2048, 1536));
+        assert_eq!(size((2048, 1600), false), (1024, 768));
+        assert_eq!(size((512, 800), false), (512, 384));
     }
 
     #[test]

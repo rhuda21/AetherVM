@@ -9,6 +9,9 @@ use windows::Win32::System::Hypervisor::*;
 
 const APIC_BASE_DEFAULT: u64 = 0xFEE0_0900; // Base 0xFEE00000 | BSP (bit 8) | Global Enable (bit 11)
 
+/// AMD's old performance counters. Windows takes for granted that AMD's processors have them.
+const IGNORED_MSRS: std::ops::RangeInclusive<u32> = 0xC001_0000..=0xC001_0007;
+
 /// WinHvPlatform requires register values to be 16-byte aligned, but the `windows` crate's
 /// `WHV_REGISTER_VALUE` is only 8-byte aligned. Unaligned ones crash inside the DLL.
 #[repr(C, align(16))]
@@ -254,6 +257,11 @@ impl Vcpu {
                         self.handle_io(machine, access, next_rip)?
                     }
                 }
+                r if r == WHvRunVpExitReasonX64ApicEoi => {
+                    let eoi = unsafe { &exit.Anonymous.ApicEoi };
+                    machine.end_of_interrupt(eoi.InterruptVector as u8);
+                    true
+                }
                 r if r == WHvRunVpExitReasonX64Cpuid => {
                     self.handle_cpuid(unsafe { &exit.Anonymous.CpuidAccess }, next_rip)?;
                     true
@@ -390,6 +398,16 @@ impl Vcpu {
         self.set_registers(&names, &values.map(reg64))
     }
 
+    /// Lets the current instruction fail with a general protection fault.
+    fn refuse(&self) -> windows::core::Result<()> {
+        const PENDING: u64 = 1;
+        const EXCEPTION: u64 = 3 << 1;
+        const HAS_CODE: u64 = 1 << 4;
+        const PROTECTION_FAULT: u64 = 13 << 16;
+        let event = PENDING | EXCEPTION | HAS_CODE | PROTECTION_FAULT;
+        self.set_registers(&[WHvRegisterPendingInterruption], &[reg64(event)])
+    }
+
     fn handle_msr(
         &self,
         msr: &WHV_X64_MSR_ACCESS_CONTEXT,
@@ -401,12 +419,15 @@ impl Vcpu {
             if msr.MsrNumber == APIC_BASE {
                 let val = (msr.Rdx << 32) | (msr.Rax & 0xFFFF_FFFF);
                 self.set_registers(&[WHvX64RegisterApicBase], &[reg64(val)])?;
+            } else if !IGNORED_MSRS.contains(&msr.MsrNumber) {
+                return self.refuse();
             }
             return self.set_registers(&[WHvX64RegisterRip], &[reg64(next_rip)]);
         }
         let val = match msr.MsrNumber {
             APIC_BASE => self.get_register(WHvX64RegisterApicBase)?,
-            _ => 0,
+            number if IGNORED_MSRS.contains(&number) => 0,
+            _ => return self.refuse(),
         };
         self.set_registers(
             &[WHvX64RegisterRax, WHvX64RegisterRdx, WHvX64RegisterRip],

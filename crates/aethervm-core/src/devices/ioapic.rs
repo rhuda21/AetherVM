@@ -11,8 +11,13 @@ const VERSION: u32 = 0x0017_0011; // 24 pins, version 0x11
 const FIRST_ENTRY: u32 = 0x10;
 const LAST_ENTRY: u32 = FIRST_ENTRY + PIN_COUNT as u32 * 2 - 1;
 const MASKED: u64 = 1 << 16;
+/// Interrupts for as long as the line is high, not only when it rises.
+const LEVEL: u64 = 1 << 15;
+/// A CPU handles such an interrupt right now, and will tell when it is done.
+const IN_SERVICE: u64 = 1 << 14;
+const READ_ONLY: u64 = IN_SERVICE | 1 << 12;
 
-/// I/O APIC with edge-triggered inputs, which is all the devices here use.
+/// I/O APIC: turns the interrupt lines of devices into messages to the CPUs.
 pub struct IoApic {
     selected: u32,
     redirection: [u64; PIN_COUNT],
@@ -53,14 +58,30 @@ impl IoApic {
                 let pin = index as usize / 2;
                 let shift = (index & 1) * 32;
                 let kept = self.redirection[pin] & !(0xFFFF_FFFF << shift);
-                self.redirection[pin] = kept | (val as u64) << shift;
+                let old = self.redirection[pin] & READ_ONLY;
+                let mut entry = (kept | (val as u64) << shift) & !READ_ONLY | old;
+                if entry & LEVEL == 0 {
+                    entry &= !IN_SERVICE;
+                }
+                self.redirection[pin] = entry;
                 self.deliver(pin);
             }
             _ => {}
         }
     }
 
-    /// Sets the state of an input line. A low-to-high change interrupts the guest.
+    /// A CPU has handled an interrupt that lasts as long as its line is high.
+    pub fn end_of_interrupt(&mut self, vector: u8) {
+        for pin in 0..PIN_COUNT {
+            let entry = self.redirection[pin];
+            if entry & IN_SERVICE != 0 && entry as u8 == vector {
+                self.redirection[pin] &= !IN_SERVICE;
+                self.deliver(pin);
+            }
+        }
+    }
+
+    /// Sets the state of an input line.
     pub fn set_line(&mut self, pin: usize, high: bool) {
         self.pending[pin] |= high && !self.level[pin];
         self.level[pin] = high;
@@ -69,15 +90,24 @@ impl IoApic {
 
     fn deliver(&mut self, pin: usize) {
         let entry = self.redirection[pin];
-        if !self.pending[pin] || (entry & MASKED) != 0 {
+        let is_level = entry & LEVEL != 0;
+        let is_due = match is_level {
+            true => self.level[pin] && entry & IN_SERVICE == 0,
+            false => self.pending[pin],
+        };
+        if !is_due || entry & MASKED != 0 {
             return;
+        }
+        if is_level {
+            self.redirection[pin] |= IN_SERVICE;
         }
         self.pending[pin] = false;
         let destination = (entry >> 56) as u32;
         let logical = (entry >> 11) as u32 & 1;
         (self.sink)(&Msi {
             address: 0xFEE0_0000 | destination << 12 | logical << 2,
-            data: entry as u32 & 0x7FF, // Delivery mode and vector, laid out as in an MSI
+            // Trigger and delivery mode and vector, laid out as in an MSI
+            data: entry as u32 & (LEVEL as u32 | 0x7FF),
         });
     }
 }
@@ -110,5 +140,27 @@ mod tests {
         apic.set_line(4, false);
         apic.set_line(4, true);
         assert_eq!(sent.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_high_line_interrupts_again_after_each_handling() {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&sent);
+        let mut apic = IoApic::new(Arc::new(move |m: &Msi| log.lock().unwrap().push(m.data)));
+        apic.write(REG_SELECT, 0x10 + 17 * 2);
+        apic.write(REG_WINDOW, 0xA041); // Level, active low, vector 0x41
+        let count = || sent.lock().unwrap().len();
+        apic.set_line(17, true);
+        assert_eq!(*sent.lock().unwrap(), [0x8041]);
+        apic.set_line(17, false);
+        apic.set_line(17, true);
+        assert_eq!(count(), 1);
+        apic.end_of_interrupt(0x42);
+        assert_eq!(count(), 1);
+        apic.end_of_interrupt(0x41);
+        assert_eq!(count(), 2);
+        apic.set_line(17, false);
+        apic.end_of_interrupt(0x41);
+        assert_eq!(count(), 2);
     }
 }

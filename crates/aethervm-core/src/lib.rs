@@ -18,9 +18,11 @@ use devices::fw_cfg::FwCfg;
 use devices::hard_disk::HardDisk;
 use devices::pci::PciBus;
 use devices::ahci::{Ahci, Unit};
+use devices::basic_display::BasicDisplay;
 use devices::cd_drive::CdDrive;
-use devices::e1000e::E1000e;
+use devices::e1000e::{E1000e, Model};
 use devices::ps2::Ps2Keyboard;
+use devices::xhci::Xhci;
 use devices::virtio_blk::VirtioBlk;
 use devices::virtio_console::{ConsoleInput, VirtioConsole};
 use devices::gfxstream::Gfxstream;
@@ -67,8 +69,10 @@ pub enum BootDevice {
 pub enum NetworkCard {
     /// The fastest, but not every system has a driver for it
     Virtio,
-    /// An Intel 82574L, which Windows 10 and 11 know
-    Intel,
+    /// An Intel 82574L, for newer systems without a driver for the first
+    Intel82574,
+    /// An Intel 82540EM, which older systems know too
+    Intel82540,
 }
 
 /// What starts the machine if it is not started inside a kernel
@@ -86,6 +90,8 @@ pub struct VirtualMachine {
     firmware: Option<Firmware>,
     /// The kinds of devices in the order the firmware should try them
     boot_order: Vec<BootDevice>,
+    /// The driver with which the firmware can use an Intel network card
+    intel_rom: Option<Vec<u8>>,
     /// The devices it can start from, by their place
     boot_places: Vec<(BootDevice, String)>,
     clocks: HostClocks,
@@ -126,9 +132,10 @@ impl VirtualMachine {
                 std::mem::size_of::<WHV_PARTITION_PROPERTY>() as u32,
             )?;
 
-            // CPUID exits only happen if they are enabled here as well as listed below.
+            // CPUID exits only happen if they are enabled here as well as listed below. The others
+            // are for MSRs that the hypervisor does not know, which would crash a Windows guest.
             let mut exits = WHV_PARTITION_PROPERTY::default();
-            exits.ExtendedVmExits.AsUINT64 = 1; // X64CpuidExit
+            exits.ExtendedVmExits.AsUINT64 = 3; // X64CpuidExit, X64MsrExit
             WHvSetPartitionProperty(
                 partition,
                 WHvPartitionPropertyCodeExtendedVmExits,
@@ -200,6 +207,7 @@ impl VirtualMachine {
                 pci: PciBus::new(machine::interrupt_sink(partition)),
                 firmware: None,
                 boot_order: vec![BootDevice::Disc, BootDevice::Disk],
+                intel_rom: None,
                 boot_places: Vec::new(),
                 clocks,
                 wake_queue: Arc::default(),
@@ -256,6 +264,13 @@ impl VirtualMachine {
         Ok(())
     }
 
+    /// Gives Intel network cards that are attached from now on a driver for the firmware, which has
+    /// none of its own. Each model needs another one. Without it, the firmware cannot start from
+    /// the network with them.
+    pub fn set_intel_rom(&mut self, rom: Vec<u8>) {
+        self.intel_rom = Some(rom);
+    }
+
     /// Tells the firmware where to look for a system, and in which order.
     pub fn set_boot_order(&mut self, order: &[BootDevice]) {
         self.boot_order = order.to_vec();
@@ -292,6 +307,17 @@ impl VirtualMachine {
         self.attach(VirtioGpu::new(display));
     }
 
+    /// Attaches a screen with a simple graphics card, which works with systems that have no driver
+    /// for the other one. The firmware chooses its size once.
+    pub fn attach_basic_display(&mut self, display: Box<dyn Display>) -> Result<()> {
+        let queue = Arc::new(WakeQueue::default());
+        let waker = Waker::new(&queue, self.pci.device_count());
+        let device = BasicDisplay::new(display, self.memory.mapper(), waker)?;
+        self.pci.attach(device, None);
+        self.device_queues.push(queue);
+        Ok(())
+    }
+
     pub fn attach_keyboard(&mut self) -> Keyboard {
         let old = self.firmware.as_ref().map(|firmware| firmware.keyboard.clone());
         let (device, keyboard) = VirtioInput::keyboard(self.next_waker(), old);
@@ -308,7 +334,13 @@ impl VirtualMachine {
 
     /// Attaches a mouse that points at places on the screen, given in units of `Mouse::RANGE`.
     pub fn attach_mouse(&mut self) -> Mouse {
-        let (device, mouse) = VirtioInput::mouse(self.next_waker());
+        let mut usb = None;
+        if self.firmware.is_some() {
+            let (controller, mouse) = Xhci::new(self.next_waker());
+            self.pci.attach(controller, None);
+            usb = Some(mouse);
+        }
+        let (device, mouse) = VirtioInput::mouse(self.next_waker(), usb);
         self.attach(device);
         mouse
     }
@@ -376,7 +408,16 @@ impl VirtualMachine {
                 let device = VirtioPci::new(Box::new(VirtioNet::new(mac, cable, network)));
                 self.pci.attach(device, Some(waker))
             }
-            NetworkCard::Intel => self.pci.attach(E1000e::new(mac, cable, network, waker), None),
+            NetworkCard::Intel82574 | NetworkCard::Intel82540 => {
+                let is_old = kind == NetworkCard::Intel82540;
+                let model = if is_old { Model::I82540 } else { Model::I82574 };
+                let device = E1000e::new(model, mac, cable, network, waker);
+                let slot = self.pci.attach(device, None);
+                if let Some(rom) = self.intel_rom.clone() {
+                    self.pci.add_rom(rom);
+                }
+                slot
+            }
         };
         let place = format!("/pci@i0cf8/ethernet@{slot:x}/ethernet-phy@0");
         self.boot_places.push((BootDevice::Network, place));
@@ -477,7 +518,6 @@ impl VirtualMachine {
             keyboard: &firmware.keyboard,
         });
         let machine = Machine::new(
-            self.partition,
             &self.memory,
             &self.pci,
             &self.clocks,
@@ -492,6 +532,7 @@ impl VirtualMachine {
 
 impl Drop for VirtualMachine {
     fn drop(&mut self) {
+        self.pci.detach_all(); // They may have memory in the partition.
         unsafe {
             let _ = WHvDeletePartition(self.partition);
         }

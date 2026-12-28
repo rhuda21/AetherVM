@@ -1,0 +1,849 @@
+//! A USB controller (xHCI) with the mouse on its first port. All systems of the last years have a
+//! driver for it, and unlike older kinds it does nothing while nothing happens.
+//!
+//! Controller and driver talk through rings of 16-byte entries in memory. An entry's cycle bit tells
+//! whether it is new.
+
+use super::pci::{ConfigSpace, Msi, PciDevice};
+use super::usb_mouse::{Stall, UsbMouse, UsbMouseDevice};
+use crate::memory::GuestMemory;
+use crate::wake::Waker;
+
+const WINDOW_SIZE: u32 = 0x4000;
+const MSI_CAP: usize = 0x80;
+
+// Where the groups of registers are
+const OPERATION: u32 = 0x40;
+const PORTS: u32 = OPERATION + 0x400;
+const PROTOCOLS: u32 = 0x800;
+const RUNTIME: u32 = 0x1000;
+const INTERRUPTER: u32 = RUNTIME + 0x20;
+const DOORBELLS: u32 = 0x2000;
+
+const SLOTS: usize = 8;
+const PORT_COUNT: u32 = 2;
+
+const COMMAND_RUN: u32 = 1 << 0;
+const COMMAND_RESET: u32 = 1 << 1;
+const COMMAND_INTERRUPTS: u32 = 1 << 2;
+const STATUS_HALTED: u32 = 1 << 0;
+const STATUS_INTERRUPT: u32 = 1 << 3;
+const STATUS_PORT_CHANGED: u32 = 1 << 4;
+
+const PORT_CONNECTED: u32 = 1 << 0;
+const PORT_ENABLED: u32 = 1 << 1;
+const PORT_RESET: u32 = 1 << 4;
+const PORT_LINK: u32 = 0xF << 5;
+const PORT_POLLING: u32 = 7 << 5;
+const PORT_POWER: u32 = 1 << 9;
+const PORT_FULL_SPEED: u32 = 1 << 10;
+const PORT_LINK_WRITE: u32 = 1 << 16;
+const PORT_CONNECT_CHANGED: u32 = 1 << 17;
+const PORT_RESET_DONE: u32 = 1 << 21;
+const PORT_LINK_CHANGED: u32 = 1 << 22;
+const PORT_CHANGES: u32 = 0x7F << 17;
+const PORT_KEPT: u32 = 3 << 14 | 7 << 25;
+
+// Kinds of ring entries
+const NORMAL: u32 = 1;
+const SETUP: u32 = 2;
+const DATA: u32 = 3;
+const STATUS: u32 = 4;
+const LINK: u32 = 6;
+const EVENT_DATA: u32 = 7;
+const ENABLE_SLOT: u32 = 9;
+const DISABLE_SLOT: u32 = 10;
+const ADDRESS_DEVICE: u32 = 11;
+const CONFIGURE: u32 = 12;
+const EVALUATE: u32 = 13;
+const RESET_ENDPOINT: u32 = 14;
+const STOP_ENDPOINT: u32 = 15;
+const MOVE_RING: u32 = 16;
+const RESET_DEVICE: u32 = 17;
+const NO_COMMAND: u32 = 23;
+const TRANSFER_EVENT: u32 = 32;
+const COMMAND_EVENT: u32 = 33;
+const PORT_EVENT: u32 = 34;
+
+// Flags of ring entries
+const CYCLE: u32 = 1 << 0;
+const LINK_TOGGLES: u32 = 1 << 1;
+const REPORT_SHORT: u32 = 1 << 2;
+const CHAINED: u32 = 1 << 4;
+const REPORT_END: u32 = 1 << 5;
+
+// Results
+const SUCCESS: u32 = 1;
+const ENTRY_ERROR: u32 = 5;
+const STALLED: u32 = 6;
+const NO_SLOTS: u32 = 9;
+const SLOT_OFF: u32 = 11;
+const SHORT: u32 = 13;
+const WRONG_STATE: u32 = 19;
+const STOPPED: u32 = 26;
+
+// States of endpoints
+const RUNNING: u32 = 1;
+const HALTED: u32 = 2;
+const PAUSED: u32 = 3;
+
+/// The number of an endpoint among the 31 a device can have
+const CONTROL_ENDPOINT: usize = 1;
+const REPORT_ENDPOINT: usize = 3;
+/// The most entries that belong to one transfer here
+const LONGEST_TRANSFER: usize = 64;
+/// How large the description of a device or an endpoint is
+const CONTEXT: u64 = 32;
+
+#[derive(Clone, Copy, Default)]
+struct Entry {
+    address: u64,
+    parameter: u64,
+    status: u32,
+    control: u32,
+}
+
+impl Entry {
+    fn kind(&self) -> u32 {
+        self.control >> 10 & 0x3F
+    }
+}
+
+/// The driver's place in a ring that this side reads.
+#[derive(Clone, Copy, Default)]
+struct Ring {
+    next: u64,
+    cycle: bool,
+}
+
+impl Ring {
+    /// From an address whose lowest bit is the cycle
+    fn at(address: u64) -> Self {
+        Self { next: address & !0xF, cycle: address & 1 != 0 }
+    }
+
+    fn address(&self) -> u64 {
+        self.next | self.cycle as u64
+    }
+
+    /// The next new entry, if there is one.
+    fn take(&mut self, mem: &GuestMemory) -> Option<Entry> {
+        // A ring of nothing but links would never end.
+        for _ in 0..16 {
+            if !mem.contains(self.next, 16) {
+                return None;
+            }
+            let at = self.next as usize;
+            let control = mem.read_u32(at + 12);
+            if (control & CYCLE != 0) != self.cycle {
+                return None;
+            }
+            let entry = Entry {
+                address: self.next,
+                parameter: mem.read_u64(at)?,
+                status: mem.read_u32(at + 8),
+                control,
+            };
+            if entry.kind() != LINK {
+                self.next += 16;
+                return Some(entry);
+            }
+            self.next = entry.parameter & !0xF;
+            self.cycle ^= control & LINK_TOGGLES != 0;
+        }
+        None
+    }
+
+    /// The entries of the next transfer, once they are all there.
+    fn take_transfer(&mut self, mem: &GuestMemory) -> Option<Vec<Entry>> {
+        let mut ring = *self;
+        let mut entries = Vec::new();
+        let mut in_request = false;
+        while entries.len() < LONGEST_TRANSFER {
+            let entry = ring.take(mem)?;
+            entries.push(entry);
+            // A request consists of several stages.
+            match entry.kind() {
+                SETUP => in_request = true,
+                STATUS => in_request = false,
+                _ => {}
+            }
+            if !in_request && entry.control & CHAINED == 0 {
+                *self = ring;
+                return Some(entries);
+            }
+        }
+        None
+    }
+}
+
+#[derive(Default)]
+struct Slot {
+    is_on: bool,
+    endpoints: [Option<Ring>; 32],
+}
+
+/// The ring of events, which this side writes
+#[derive(Default)]
+struct EventRing {
+    start: u64,
+    size: u32,
+    next: u32,
+    /// What the cycle bit of new events is not
+    old_cycle: bool,
+}
+
+pub struct Xhci {
+    config: ConfigSpace,
+    mouse: UsbMouseDevice,
+    command: u32,
+    status: u32,
+    commands: Ring,
+    contexts: u64,
+    slots_wanted: u32,
+    ports: [u32; PORT_COUNT as usize],
+    slots: [Slot; SLOTS],
+    // The interrupter
+    interrupts: u32,
+    pace: u32,
+    table_size: u32,
+    table: u64,
+    dequeue: u64,
+    events: Option<EventRing>,
+    has_interrupt: bool,
+}
+
+impl Xhci {
+    /// Returns the controller and the handle for its mouse.
+    pub fn new(waker: Waker) -> (Self, UsbMouse) {
+        let mut config = ConfigSpace::new(0x1B36, 0x000D, 0x0C_0330);
+        config.set_writable(0x04, &0x0406u16.to_le_bytes()); // Memory, bus master, INTx disable
+        config.set(0x06, &0x0010u16.to_le_bytes()); // Status: has capability list
+        config.set_writable(0x10, &(!(WINDOW_SIZE - 1)).to_le_bytes());
+        config.set(0x34, &[MSI_CAP as u8]);
+        config.set_writable(0x3C, &[0xFF]);
+        config.set(0x60, &[0x30, 0x20]); // USB 3.0, usual timing
+        config.add_msi(MSI_CAP, 0);
+        let mouse = UsbMouseDevice::default();
+        let handle = mouse.handle(waker);
+        let mut controller = Self {
+            config,
+            mouse,
+            command: 0,
+            status: 0,
+            commands: Ring::default(),
+            contexts: 0,
+            slots_wanted: 0,
+            ports: [0; PORT_COUNT as usize],
+            slots: Default::default(),
+            interrupts: 0,
+            pace: 4000,
+            table_size: 0,
+            table: 0,
+            dequeue: 0,
+            events: None,
+            has_interrupt: false,
+        };
+        controller.reset();
+        (controller, handle)
+    }
+
+    fn reset(&mut self) {
+        self.command = 0;
+        self.status = STATUS_HALTED;
+        self.commands = Ring::default();
+        (self.contexts, self.slots_wanted) = (0, 0);
+        let connected = PORT_CONNECTED | PORT_FULL_SPEED | PORT_CONNECT_CHANGED | PORT_POLLING;
+        const NO_DEVICE: u32 = 5 << 5;
+        self.ports = [PORT_POWER | connected, PORT_POWER | NO_DEVICE];
+        self.slots = Default::default();
+        (self.interrupts, self.pace) = (0, 4000);
+        (self.table_size, self.table, self.dequeue) = (0, 0, 0);
+        self.events = None;
+        self.has_interrupt = false;
+        self.mouse.reset();
+    }
+
+    fn read_register(&self, register: u32) -> u32 {
+        const USB_NAME: u32 = u32::from_le_bytes(*b"USB ");
+        match register {
+            0x00 => 0x0100_0000 | OPERATION, // Version 1.0
+            0x04 => PORT_COUNT << 24 | 1 << 8 | SLOTS as u32,
+            0x10 => PROTOCOLS / 4 << 16 | 1, // 64-bit addresses
+            0x14 => DOORBELLS,
+            0x18 => RUNTIME,
+            0x40 => self.command,
+            0x44 => self.status,
+            0x48 => 1, // 4 KB pages
+            0x70 => self.contexts as u32,
+            0x74 => (self.contexts >> 32) as u32,
+            0x78 => self.slots_wanted,
+            // Port 1 is for USB 2, and port 2 for USB 3.
+            0x800 => 0x0200_0402,
+            0x804 | 0x814 => USB_NAME,
+            0x808 => 0x0101,
+            0x810 => 0x0300_0002,
+            0x818 => 0x0102,
+            INTERRUPTER => self.interrupts,
+            0x1024 => self.pace,
+            0x1028 => self.table_size,
+            0x1030 => self.table as u32,
+            0x1034 => (self.table >> 32) as u32,
+            0x1038 => self.dequeue as u32,
+            0x103C => (self.dequeue >> 32) as u32,
+            PORTS.. if register % 16 == 0 => {
+                self.ports.get(((register - PORTS) / 16) as usize).copied().unwrap_or(0)
+            }
+            _ => 0,
+        }
+    }
+
+    fn write_register(&mut self, register: u32, val: u32, mem: &GuestMemory) {
+        let low = |old: u64| old & !0xFFFF_FFFF | val as u64;
+        let high = |old: u64| old & 0xFFFF_FFFF | (val as u64) << 32;
+        match register {
+            0x40 if val & COMMAND_RESET != 0 => self.reset(),
+            0x40 => {
+                let is_started = val & !self.command & COMMAND_RUN != 0;
+                self.command = val & 0xF0F;
+                self.status &= !STATUS_HALTED;
+                if val & COMMAND_RUN == 0 {
+                    self.status |= STATUS_HALTED;
+                }
+                if is_started {
+                    for port in 0..self.ports.len() {
+                        if self.ports[port] & PORT_CHANGES != 0 {
+                            self.tell_port_change(port, mem);
+                        }
+                    }
+                }
+            }
+            0x44 => self.status &= !(val & (STATUS_INTERRUPT | STATUS_PORT_CHANGED | 1 << 2)),
+            0x58 => {
+                let address = low(self.commands.address()) & !0x3E;
+                self.commands = Ring::at(address);
+            }
+            0x5C => self.commands = Ring::at(high(self.commands.address())),
+            0x70 => self.contexts = low(self.contexts) & !0x3F,
+            0x74 => self.contexts = high(self.contexts),
+            0x78 => self.slots_wanted = val & 0xFF,
+            INTERRUPTER => {
+                let is_pending = self.interrupts & 1 & !val;
+                self.interrupts = val & 2 | is_pending;
+            }
+            0x1024 => self.pace = val,
+            0x1028 => self.table_size = val & 0xFFFF,
+            0x1030 => {
+                self.table = low(self.table) & !0x3F;
+                self.events = None;
+            }
+            0x1034 => {
+                self.table = high(self.table);
+                self.events = None;
+            }
+            0x1038 => {
+                const BUSY: u64 = 1 << 3;
+                let is_busy = self.dequeue & BUSY & !(val as u64);
+                self.dequeue = low(self.dequeue) & !BUSY | is_busy;
+                // There may be more than the driver has seen.
+                let next = self.events.as_ref().map(|ring| ring.start + ring.next as u64 * 16);
+                if is_busy == 0 && next.is_some_and(|next| next != self.dequeue & !0xF) {
+                    self.interrupt();
+                }
+            }
+            0x103C => self.dequeue = high(self.dequeue),
+            DOORBELLS => self.run_commands(mem),
+            DOORBELLS.. => {
+                let slot = ((register - DOORBELLS) / 4) as usize;
+                self.start_endpoint(slot, (val & 31) as usize, mem);
+            }
+            PORTS.. if register % 16 == 0 => {
+                self.write_port(((register - PORTS) / 16) as usize, val, mem);
+            }
+            _ => {}
+        }
+    }
+
+    fn write_port(&mut self, index: usize, val: u32, mem: &GuestMemory) {
+        let Some(port) = self.ports.get_mut(index) else { return };
+        *port &= !(val & PORT_CHANGES);
+        *port = *port & !PORT_KEPT | val & PORT_KEPT;
+        if val & PORT_ENABLED != 0 {
+            *port &= !PORT_ENABLED; // Switches it off
+        }
+        if *port & PORT_CONNECTED == 0 {
+            return;
+        }
+        if val & PORT_RESET != 0 {
+            *port = *port & !PORT_LINK | PORT_ENABLED | PORT_RESET_DONE;
+            self.mouse.reset();
+            self.tell_port_change(index, mem);
+        } else if val & PORT_LINK_WRITE != 0 {
+            const RESUME: u32 = 15 << 5;
+            const SLEEP: u32 = 3 << 5;
+            let link = val & PORT_LINK;
+            let was_asleep = *port & PORT_LINK == SLEEP;
+            *port = *port & !PORT_LINK | if link == RESUME { 0 } else { link };
+            if was_asleep && link != SLEEP {
+                *port |= PORT_LINK_CHANGED;
+                self.tell_port_change(index, mem);
+            }
+        }
+    }
+
+    fn tell_port_change(&mut self, index: usize, mem: &GuestMemory) {
+        self.status |= STATUS_PORT_CHANGED;
+        self.send_event((index as u64 + 1) << 24, SUCCESS << 24, PORT_EVENT << 10, mem);
+    }
+
+    fn send_event(&mut self, parameter: u64, status: u32, control: u32, mem: &GuestMemory) {
+        if self.command & COMMAND_RUN == 0 {
+            return;
+        }
+        if self.events.is_none() && self.table_size > 0 && mem.contains(self.table, 16) {
+            let at = self.table as usize;
+            let (start, size) = (mem.read_u64(at).unwrap_or(0) & !0x3F, mem.read_u32(at + 8) & 0xFFFF);
+            self.events = Some(EventRing { start, size, ..EventRing::default() });
+        }
+        let Some(ring) = &mut self.events else { return };
+        let address = ring.start + ring.next as u64 * 16;
+        let after = if ring.next + 1 >= ring.size { 0 } else { ring.next + 1 };
+        let is_full = ring.start + after as u64 * 16 == self.dequeue & !0xF;
+        if ring.size == 0 || is_full || !mem.contains(address, 16) {
+            eprintln!("[AetherVM] An event of the USB controller was lost.");
+            return;
+        }
+        let at = address as usize;
+        mem.write_u64(at, parameter);
+        mem.write_u32(at + 8, status);
+        mem.write_u32(at + 12, control | !ring.old_cycle as u32); // Last, as it makes it valid
+        ring.old_cycle ^= after == 0;
+        ring.next = after;
+        self.interrupt();
+    }
+
+    fn interrupt(&mut self) {
+        const BUSY: u64 = 1 << 3;
+        self.status |= STATUS_INTERRUPT;
+        let is_on = self.interrupts & 2 != 0 && self.command & COMMAND_INTERRUPTS != 0;
+        if self.dequeue & BUSY == 0 {
+            self.dequeue |= BUSY;
+            // Sending the message counts as handling it.
+            self.interrupts |= !is_on as u32;
+            self.has_interrupt |= is_on;
+        }
+    }
+
+    fn run_commands(&mut self, mem: &GuestMemory) {
+        if self.command & COMMAND_RUN == 0 {
+            return;
+        }
+        while let Some(entry) = self.commands.take(mem) {
+            let (result, slot) = self.run_command(&entry, mem);
+            let control = (slot as u32) << 24 | COMMAND_EVENT << 10;
+            self.send_event(entry.address, result << 24, control, mem);
+        }
+    }
+
+    /// Returns the result and the slot it is about.
+    fn run_command(&mut self, entry: &Entry, mem: &GuestMemory) -> (u32, usize) {
+        let slot = (entry.control >> 24) as usize;
+        let endpoint = (entry.control >> 16 & 31) as usize;
+        match entry.kind() {
+            NO_COMMAND => return (SUCCESS, 0),
+            ENABLE_SLOT => {
+                return match self.slots.iter().position(|slot| !slot.is_on) {
+                    Some(free) => {
+                        self.slots[free] = Slot { is_on: true, ..Slot::default() };
+                        (SUCCESS, free + 1)
+                    }
+                    None => (NO_SLOTS, 0),
+                };
+            }
+            _ => {}
+        }
+        if !(1..=SLOTS).contains(&slot) || !self.slots[slot - 1].is_on {
+            return (SLOT_OFF, slot);
+        }
+        if entry.kind() == DISABLE_SLOT {
+            self.slots[slot - 1] = Slot::default();
+            return (SUCCESS, slot);
+        }
+        let Some(output) = self.context(slot, mem) else { return (ENTRY_ERROR, slot) };
+        let input = entry.parameter & !0xF;
+        let needs_input = matches!(entry.kind(), ADDRESS_DEVICE | CONFIGURE | EVALUATE);
+        if needs_input && !mem.contains(input, CONTEXT * 33) {
+            return (ENTRY_ERROR, slot);
+        }
+        let state_at = output as usize + 12;
+        let set_state = |state: u32| mem.write_u32(state_at, state << 27 | slot as u32);
+        let result = match entry.kind() {
+            ADDRESS_DEVICE => {
+                const WITHOUT_REQUEST: u32 = 1 << 9;
+                copy(input + CONTEXT, output, mem);
+                self.add_endpoint(slot, CONTROL_ENDPOINT, input, output, mem);
+                set_state(if entry.control & WITHOUT_REQUEST != 0 { 1 } else { 2 });
+                SUCCESS
+            }
+            CONFIGURE => {
+                const REMOVE_ALL: u32 = 1 << 9;
+                let is_removal = entry.control & REMOVE_ALL != 0;
+                let flags = |at: usize| mem.read_u32(input as usize + at);
+                let (removed, added) = if is_removal { (!3, 0) } else { (flags(0), flags(4)) };
+                for endpoint in 2..32 {
+                    if (removed | added) >> endpoint & 1 != 0 {
+                        self.slots[slot - 1].endpoints[endpoint] = None;
+                        set_endpoint_state(output, endpoint, 0, mem);
+                    }
+                    if added >> endpoint & 1 != 0 {
+                        self.add_endpoint(slot, endpoint, input, output, mem);
+                    }
+                }
+                if !is_removal {
+                    // How many descriptions of endpoints there are
+                    let first = mem.read_u32((input + CONTEXT) as usize) & 0x1F << 27;
+                    let old = mem.read_u32(output as usize) & !(0x1F << 27);
+                    mem.write_u32(output as usize, old | first);
+                }
+                set_state(if is_removal { 2 } else { 3 });
+                SUCCESS
+            }
+            EVALUATE => {
+                let flags = mem.read_u32(input as usize + 4);
+                if flags & 1 << CONTROL_ENDPOINT != 0 {
+                    // Only the size of packets can change, which makes no difference here.
+                    let at = CONTEXT + 4;
+                    let val = mem.read_u32((input + CONTEXT + at) as usize);
+                    mem.write_u32((output + at) as usize, val);
+                }
+                SUCCESS
+            }
+            RESET_ENDPOINT | STOP_ENDPOINT | MOVE_RING => {
+                self.change_endpoint(entry, slot, endpoint, output, mem)
+            }
+            RESET_DEVICE => {
+                for endpoint in 2..32 {
+                    self.slots[slot - 1].endpoints[endpoint] = None;
+                    set_endpoint_state(output, endpoint, 0, mem);
+                }
+                set_state(1);
+                SUCCESS
+            }
+            _ => ENTRY_ERROR,
+        };
+        (result, slot)
+    }
+
+    fn change_endpoint(
+        &mut self,
+        entry: &Entry,
+        slot: usize,
+        endpoint: usize,
+        output: u64,
+        mem: &GuestMemory,
+    ) -> u32 {
+        let Some(mut ring) = self.slots[slot - 1].endpoints[endpoint] else { return WRONG_STATE };
+        let state = endpoint_state(output, endpoint, mem);
+        let is_allowed = match entry.kind() {
+            RESET_ENDPOINT => state == HALTED,
+            STOP_ENDPOINT => state == RUNNING,
+            _ => state != RUNNING,
+        };
+        if !is_allowed {
+            return WRONG_STATE;
+        }
+        if entry.kind() == MOVE_RING {
+            ring = Ring::at(entry.parameter);
+            self.slots[slot - 1].endpoints[endpoint] = Some(ring);
+        } else if entry.kind() == STOP_ENDPOINT {
+            // The transfer that has waited for something to report ends here.
+            if let Some(waiting) = { ring }.take(mem) {
+                let left = waiting.status & 0x1_FFFF;
+                let control = (slot as u32) << 24 | (endpoint as u32) << 16 | TRANSFER_EVENT << 10;
+                self.send_event(waiting.address, STOPPED << 24 | left, control, mem);
+            }
+        }
+        mem.write_u64((output + endpoint as u64 * CONTEXT + 8) as usize, ring.address());
+        set_endpoint_state(output, endpoint, PAUSED, mem);
+        SUCCESS
+    }
+
+    /// Where the description of a slot's device is, followed by those of its endpoints.
+    fn context(&self, slot: usize, mem: &GuestMemory) -> Option<u64> {
+        let at = self.contexts + slot as u64 * 8;
+        let address = mem.contains(at, 8).then(|| mem.read_u64(at as usize))?? & !0x3F;
+        mem.contains(address, CONTEXT * 32).then_some(address)
+    }
+
+    fn add_endpoint(
+        &mut self,
+        slot: usize,
+        endpoint: usize,
+        input: u64,
+        output: u64,
+        mem: &GuestMemory,
+    ) {
+        let at = endpoint as u64 * CONTEXT;
+        copy(input + CONTEXT + at, output + at, mem);
+        set_endpoint_state(output, endpoint, RUNNING, mem);
+        let ring = mem.read_u64((output + at + 8) as usize).unwrap_or(0);
+        self.slots[slot - 1].endpoints[endpoint] = Some(Ring::at(ring));
+    }
+
+    /// The driver has something for an endpoint.
+    fn start_endpoint(&mut self, slot: usize, endpoint: usize, mem: &GuestMemory) {
+        if !(1..=SLOTS).contains(&slot) || self.command & COMMAND_RUN == 0 {
+            return;
+        }
+        let Some(output) = self.context(slot, mem) else { return };
+        if self.slots[slot - 1].endpoints[endpoint].is_none() {
+            return;
+        }
+        if endpoint_state(output, endpoint, mem) == PAUSED {
+            set_endpoint_state(output, endpoint, RUNNING, mem);
+        }
+        self.serve_endpoint(slot, endpoint, output, mem);
+    }
+
+    fn serve_endpoint(&mut self, slot: usize, endpoint: usize, output: u64, mem: &GuestMemory) {
+        while endpoint_state(output, endpoint, mem) == RUNNING {
+            let Some(ring) = self.slots[slot - 1].endpoints[endpoint] else { return };
+            let mut after = ring;
+            let Some(entries) = after.take_transfer(mem) else { return };
+            let result = match endpoint {
+                CONTROL_ENDPOINT => match entries.iter().find(|entry| entry.kind() == SETUP) {
+                    Some(setup) => self.mouse.request(setup.parameter.to_le_bytes()),
+                    None => Ok(Vec::new()),
+                },
+                REPORT_ENDPOINT => match self.mouse.take_report() {
+                    Some(report) => Ok(report.to_vec()),
+                    None => return, // It waits for one.
+                },
+                _ => Err(Stall),
+            };
+            self.slots[slot - 1].endpoints[endpoint] = Some(after);
+            if result.is_err() {
+                set_endpoint_state(output, endpoint, HALTED, mem);
+            }
+            let from = (slot as u32) << 24 | (endpoint as u32) << 16 | TRANSFER_EVENT << 10;
+            self.finish_transfer(&entries, result, from, mem);
+        }
+    }
+
+    /// Hands over the data and tells the driver what it wants to know.
+    fn finish_transfer(
+        &mut self,
+        entries: &[Entry],
+        result: Result<Vec<u8>, Stall>,
+        from: u32,
+        mem: &GuestMemory,
+    ) {
+        const IS_EVENT_DATA: u32 = 1 << 2;
+        let Ok(data) = result else {
+            let failed = entries.iter().find(|entry| entry.kind() != SETUP);
+            if let Some(entry) = failed.or(entries.first()) {
+                let left = entry.status & 0x1_FFFF;
+                self.send_event(entry.address, STALLED << 24 | left, from, mem);
+            }
+            return;
+        };
+        // Only data for the driver is moved, as the mouse has no use for any.
+        let mut rest = &data[..];
+        let (mut moved, mut is_short, mut is_told) = (0, false, false);
+        for entry in entries {
+            let size = entry.status & 0x1_FFFF;
+            let mut left = 0;
+            match entry.kind() {
+                SETUP | STATUS => (is_short, is_told) = (false, false),
+                DATA | NORMAL => {
+                    let (part, next) = rest.split_at(rest.len().min(size as usize));
+                    const TO_DEVICE_IS_ZERO: u32 = 1 << 16;
+                    let is_input = entry.kind() == NORMAL || entry.control & TO_DEVICE_IS_ZERO != 0;
+                    if is_input {
+                        if mem.contains(entry.parameter, part.len() as u64) {
+                            mem.write_bytes(entry.parameter as usize, part);
+                        }
+                        rest = next;
+                        left = size - part.len() as u32;
+                        is_short |= left > 0;
+                    }
+                    moved += size - left;
+                }
+                _ => {}
+            }
+            let is_wanted = entry.control & REPORT_END != 0
+                || is_short && entry.control & REPORT_SHORT != 0;
+            if is_told || !is_wanted {
+                continue;
+            }
+            is_told = true;
+            let result = if is_short { SHORT } else { SUCCESS };
+            if entry.kind() == EVENT_DATA {
+                let status = result << 24 | std::mem::take(&mut moved);
+                self.send_event(entry.parameter, status, from | IS_EVENT_DATA, mem);
+            } else {
+                self.send_event(entry.address, result << 24 | left, from, mem);
+            }
+        }
+    }
+}
+
+fn copy(from: u64, to: u64, mem: &GuestMemory) {
+    let mut bytes = [0; CONTEXT as usize];
+    mem.read_bytes(from as usize, &mut bytes);
+    mem.write_bytes(to as usize, &bytes);
+}
+
+fn endpoint_state(output: u64, endpoint: usize, mem: &GuestMemory) -> u32 {
+    mem.read_u32((output + endpoint as u64 * CONTEXT) as usize) & 7
+}
+
+fn set_endpoint_state(output: u64, endpoint: usize, state: u32, mem: &GuestMemory) {
+    let at = (output + endpoint as u64 * CONTEXT) as usize;
+    mem.write_u32(at, mem.read_u32(at) & !7 | state);
+}
+
+impl PciDevice for Xhci {
+    fn config(&mut self) -> &mut ConfigSpace {
+        &mut self.config
+    }
+
+    fn window_size(&self) -> u32 {
+        WINDOW_SIZE
+    }
+
+    fn set_window(&mut self, address: u32) {
+        self.config.set(0x10, &address.to_le_bytes());
+    }
+
+    fn window(&self) -> Option<u32> {
+        ((self.config.read_u16(0x04) & 2) != 0).then(|| self.config.read_u32(0x10))
+    }
+
+    fn read(&mut self, offset: u32, size: u8) -> u64 {
+        let register = offset & !3;
+        let mut val = self.read_register(register) as u64;
+        if size == 8 {
+            val |= (self.read_register(register + 4) as u64) << 32;
+        }
+        val >> ((offset & 3) * 8)
+    }
+
+    fn write(&mut self, offset: u32, size: u8, val: u64, mem: &GuestMemory) {
+        if size < 4 || offset % 4 != 0 {
+            return; // Not allowed
+        }
+        if size == 8 {
+            // The lower half can have an effect at once.
+            self.write_register(offset + 4, (val >> 32) as u32, mem);
+        }
+        self.write_register(offset, val as u32, mem);
+    }
+
+    fn poll(&mut self, mem: &GuestMemory) {
+        if self.command & COMMAND_RUN == 0 {
+            return;
+        }
+        for slot in 1..=SLOTS {
+            if self.slots[slot - 1].endpoints[REPORT_ENDPOINT].is_none() {
+                continue;
+            }
+            if let Some(output) = self.context(slot, mem) {
+                self.serve_endpoint(slot, REPORT_ENDPOINT, output, mem);
+            }
+        }
+    }
+
+    fn take_msi(&mut self) -> Option<Msi> {
+        std::mem::take(&mut self.has_interrupt).then(|| self.config.msi(MSI_CAP)).flatten()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    const COMMANDS: usize = 0x1000;
+    const EVENTS: usize = 0x2000;
+    const INPUT: usize = 0x3000;
+    const OUTPUT: usize = 0x4000;
+    const CONTROL_RING: usize = 0x5000;
+    const REPORT_RING: usize = 0x6000;
+
+    fn put(mem: &GuestMemory, at: usize, parameter: u64, status: u32, control: u32) {
+        mem.write_u64(at, parameter);
+        mem.write_u32(at + 8, status);
+        mem.write_u32(at + 12, control | CYCLE);
+    }
+
+    /// The parameter, status and control fields of an event
+    fn event(mem: &GuestMemory, index: usize) -> (u64, u32, u32) {
+        let at = EVENTS + index * 16;
+        (mem.read_u64(at).unwrap(), mem.read_u32(at + 8), mem.read_u32(at + 12))
+    }
+
+    #[test]
+    fn a_driver_finds_the_mouse_and_hears_from_it() {
+        let mem = GuestMemory::for_tests(0x10000);
+        let (mut usb, mouse) = Xhci::new(Waker::new(&Arc::default(), 0));
+        mem.write_u64(0x7000, EVENTS as u64);
+        mem.write_u32(0x7008, 16);
+        mem.write_u64(0x7108, OUTPUT as u64); // Slot 1
+        for (register, val) in [
+            (0x1028, 1),
+            (0x1038, EVENTS as u64),
+            (0x1030, 0x7000),
+            (0x1020, 2),
+            (0x58, COMMANDS as u64 | 1),
+            (0x70, 0x7100),
+            (0x40, (COMMAND_RUN | COMMAND_INTERRUPTS) as u64),
+        ] {
+            usb.write(register, 8, val, &mem);
+        }
+        assert_eq!(event(&mem, 0), (1 << 24, SUCCESS << 24, PORT_EVENT << 10 | 1));
+        assert!(usb.has_interrupt);
+        usb.write(PORTS, 4, (PORT_POWER | PORT_RESET) as u64, &mem);
+        assert!(usb.read(PORTS, 4) as u32 & PORT_ENABLED != 0);
+
+        mem.write_u64(INPUT + 0x48, CONTROL_RING as u64 | 1);
+        mem.write_u64(INPUT + 0x20 + 3 * 0x20 + 8, REPORT_RING as u64 | 1);
+        mem.write_u32(INPUT + 4, 1 << 3 | 1);
+        put(&mem, COMMANDS, 0, 0, ENABLE_SLOT << 10);
+        put(&mem, COMMANDS + 16, INPUT as u64, 0, 1 << 24 | ADDRESS_DEVICE << 10);
+        put(&mem, COMMANDS + 32, INPUT as u64, 0, 1 << 24 | CONFIGURE << 10);
+        usb.write(DOORBELLS, 4, 0, &mem);
+        for (i, command) in [COMMANDS, COMMANDS + 16, COMMANDS + 32].into_iter().enumerate() {
+            let expected = (command as u64, SUCCESS << 24, 1 << 24 | COMMAND_EVENT << 10 | 1);
+            assert_eq!(event(&mem, 2 + i), expected);
+        }
+        assert_eq!(mem.read_u32(OUTPUT + 12), 3 << 27 | 1);
+
+        // Asks for 64 bytes of the 18 that describe the device, in the way of Windows.
+        let setup = u64::from_le_bytes([0x80, 6, 0, 1, 0, 0, 64, 0]);
+        put(&mem, CONTROL_RING, setup, 8, SETUP << 10 | 1 << 6);
+        put(&mem, CONTROL_RING + 16, 0x8000, 64, DATA << 10 | 1 << 16 | CHAINED);
+        put(&mem, CONTROL_RING + 32, 0x77, 0, EVENT_DATA << 10 | REPORT_END);
+        put(&mem, CONTROL_RING + 48, 0, 0, STATUS << 10 | REPORT_END);
+        usb.write(DOORBELLS + 4, 4, 1, &mem);
+        let from = 1 << 24 | 1 << 16 | TRANSFER_EVENT << 10 | 1;
+        assert_eq!(event(&mem, 5), (0x77, SHORT << 24 | 18, from | 1 << 2));
+        assert_eq!(event(&mem, 6), (CONTROL_RING as u64 + 48, SUCCESS << 24, from));
+        assert_eq!(mem.read_u16(0x8000), 0x0112);
+
+        put(&mem, REPORT_RING, 0x9000, 6, NORMAL << 10 | REPORT_END);
+        usb.write(DOORBELLS + 4, 4, 3, &mem);
+        assert_eq!(event(&mem, 7).2, 0); // Nothing has happened yet.
+        mouse.button(0, true);
+        usb.poll(&mem);
+        assert_eq!(event(&mem, 7).0, REPORT_RING as u64);
+        assert_eq!(mem.read_u32(0x9000) & 0xFF, 1);
+
+        // An unknown request halts the endpoint until the driver has moved on.
+        put(&mem, CONTROL_RING + 64, u64::from_le_bytes([0xC0, 9, 0, 0, 0, 0, 0, 0]), 8, SETUP << 10);
+        put(&mem, CONTROL_RING + 80, 0, 0, STATUS << 10 | REPORT_END);
+        usb.write(DOORBELLS + 4, 4, 1, &mem);
+        assert_eq!(event(&mem, 8).1 >> 24, STALLED);
+        assert_eq!(endpoint_state(OUTPUT as u64, 1, &mem), HALTED);
+    }
+}

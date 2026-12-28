@@ -8,7 +8,8 @@ const RSDP: usize = 0x0;
 const RSDT: usize = 0x100;
 const MADT: usize = 0x200;
 const FADT: usize = 0x300;
-const DSDT: usize = 0x400;
+const FACS: usize = 0x400;
+const DSDT: usize = 0x440;
 
 /// Where PCI devices may be placed in memory: from the first up to, not including, the second address.
 struct Windows {
@@ -34,6 +35,39 @@ fn aml_package(body: &[u8]) -> Vec<u8> {
     out
 }
 
+/// AML for what Windows wants to know besides, equivalent to:
+///
+/// ```text
+/// Scope (\_SB) {
+///     Device (KBD0) { // PS/2 keyboard
+///         Name (_HID, EisaId ("PNP0303"))
+///         Name (_CRS, ResourceTemplate () { IO (0x60), IO (0x64), IRQNoFlags () {1} })
+///     }
+/// }
+/// Scope (\_PR) { Processor (CP00, 0, 0, 0) {}... }
+/// ```
+fn windows_aml(cpu_count: u32) -> Vec<u8> {
+    let resources = [
+        0x47, 0x01, 0x60, 0, 0x60, 0, 1, 1, 0x47, 0x01, 0x64, 0, 0x64, 0, 1, 1, 0x22, 0x02, 0, 0x79, 0,
+    ];
+    let mut buffer = vec![0x0A, resources.len() as u8];
+    buffer.extend(resources);
+    let mut keyboard = b"KBD0\x08_HID\x0C\x41\xD0\x03\x03\x08_CRS\x11".to_vec();
+    keyboard.extend(aml_package(&buffer));
+    let mut system = b"\\_SB_\x5B\x82".to_vec();
+    system.extend(aml_package(&keyboard));
+
+    let mut processors = b"\\_PR_".to_vec();
+    for id in 0..cpu_count {
+        let mut processor = format!("CP{id:02X}").into_bytes();
+        processor.extend([id as u8, 0, 0, 0, 0, 0]); // No registers for power management
+        processors.extend([0x5B, 0x83]);
+        processors.extend(aml_package(&processor));
+    }
+    let scope = |body: &[u8]| [&[0x10], &aml_package(body)[..]].concat();
+    [scope(&system), scope(&processors)].concat()
+}
+
 /// AML for the PCI root bus, equivalent to:
 ///
 /// ```text
@@ -41,8 +75,9 @@ fn aml_package(body: &[u8]) -> Vec<u8> {
 ///     Name (_HID, EisaId ("PNP0A03"))
 ///     Name (_CRS, ResourceTemplate () {
 ///         WordBusNumber (0..0), IO (0xCF8, 8 ports), DWordMemory (PCI MMIO window),
-///         QWordMemory (shared memory window)
+///         QWordMemory (shared memory window), WordIO (ports of PCI devices)
 ///     })
+///     Name (_PRT, Package () { Package () { slot, INTA, 0, I/O APIC input }... })
 /// } }
 /// ```
 fn pci_root_aml(windows: &Windows) -> Vec<u8> {
@@ -61,6 +96,11 @@ fn pci_root_aml(windows: &Windows) -> Vec<u8> {
     for qword in [0, start, end - 1, 0, end - start] {
         crs.extend(qword.to_le_bytes());
     }
+    crs.extend([0x88, 0x0D, 0x00, 1, 0x0C, 0x03]); // Word address space: ports
+    let (start, end) = pci::PORTS;
+    for word in [0, start, end - 1, 0, end - start] {
+        crs.extend((word as u16).to_le_bytes());
+    }
     crs.extend([0x79, 0x00]); // End tag
 
     let mut buffer = vec![0x0A, crs.len() as u8];
@@ -71,6 +111,19 @@ fn pci_root_aml(windows: &Windows) -> Vec<u8> {
     device.extend(b"\x08_CRS\x11");
     device.extend(aml_package(&buffer));
 
+    // Which input of the I/O APIC the interrupt line of each slot leads to
+    const SLOTS: u8 = 32;
+    let mut routes = vec![SLOTS];
+    for slot in 0..SLOTS as u16 {
+        let input = pci::interrupt_input(slot as usize) as u8;
+        let [low, high] = slot.to_le_bytes();
+        let route = [4, 0x0C, 0xFF, 0xFF, low, high, 0, 0, 0x0A, input];
+        routes.push(0x12);
+        routes.extend(aml_package(&route));
+    }
+    device.extend(b"\x08_PRT\x12");
+    device.extend(aml_package(&routes));
+
     let mut scope = b"\\_SB_\x5B\x82".to_vec();
     scope.extend(aml_package(&device));
 
@@ -80,7 +133,10 @@ fn pci_root_aml(windows: &Windows) -> Vec<u8> {
 }
 
 /// The port of the power management control register, with its bit that starts a sleep state.
+pub const PM1_STATUS: u16 = 0x600;
+pub const PM1_ENABLE: u16 = 0x602;
 pub const PM1_CONTROL: u16 = 0x604;
+pub const PM_TIMER: u16 = 0x608;
 pub const SLEEP_ENABLE: u32 = 1 << 13;
 
 /// AML for `Name (_S5, Package () { 0, 0, 0, 0 })`: writing 0 as the sleep type switches the
@@ -96,7 +152,7 @@ pub fn write_acpi_tables(mem: &GuestMemory, cpu_count: u32) {
         low: (pci::MMIO_BASE, pci::MMIO_BASE + pci::MMIO_SIZE),
         high: (pci::SHARED_MEMORY_BASE, pci::SHARED_MEMORY_BASE + pci::SHARED_MEMORY_SIZE),
     };
-    mem.write_bytes(TABLES_ADDR, &build_tables(TABLES_ADDR as u32, cpu_count, &windows));
+    mem.write_bytes(TABLES_ADDR, &build_tables(TABLES_ADDR as u32, cpu_count, &windows, false));
 }
 
 /// The files with which the firmware makes the tables. It places the devices itself, and the tables
@@ -111,10 +167,11 @@ pub fn firmware_files(mem: &GuestMemory, cpu_count: u32) -> Vec<(&'static str, V
         low: (low_end, pci::MMIO_BASE + pci::MMIO_SIZE),
         high: (pci::SHARED_MEMORY_BASE, 1 << address_bits.clamp(36, 46)),
     };
-    let mut tables = build_tables(0, cpu_count, &windows);
+    let mut tables = build_tables(0, cpu_count, &windows, true);
     let first = tables[RSDP..RSDP + RSDP_SIZE].to_vec();
     let mut loader = TableLoader::default().load(FIRST, 16, true).load(TABLES, 64, false);
-    for (offset, target) in [(FADT + 40, DSDT), (RSDT + 36, MADT), (RSDT + 40, FADT)] {
+    let pointers = [(FADT + 36, FACS), (FADT + 40, DSDT), (RSDT + 36, MADT), (RSDT + 40, FADT)];
+    for (offset, target) in pointers {
         debug_assert_eq!(tables[offset..offset + 4], (target as u32).to_le_bytes());
         loader = loader.point(TABLES, offset as u32, TABLES);
     }
@@ -131,9 +188,10 @@ pub fn firmware_files(mem: &GuestMemory, cpu_count: u32) -> Vec<(&'static str, V
 
 const RSDP_SIZE: usize = 20;
 
-/// Makes minimal ACPI 1.0 tables (RSDP -> RSDT -> MADT + FADT -> DSDT) for the address `base`,
-/// including ISA Interrupt Source Overrides so Linux maps IRQ 4 (COM1) -> GSI 4 on the I/O APIC.
-fn build_tables(base: u32, cpu_count: u32, windows: &Windows) -> Vec<u8> {
+/// Makes ACPI tables (RSDP -> RSDT -> MADT + FADT -> DSDT) for the address `base`, including ISA
+/// Interrupt Source Overrides so Linux maps IRQ 4 (COM1) -> GSI 4 on the I/O APIC. They are the
+/// minimum that Linux needs, unless they should be `complete` as for Windows.
+fn build_tables(base: u32, cpu_count: u32, windows: &Windows, complete: bool) -> Vec<u8> {
     let mut tables = Vec::new();
     let mut place = |at: usize, table: &[u8]| {
         if tables.len() < at + table.len() {
@@ -193,6 +251,9 @@ fn build_tables(base: u32, cpu_count: u32, windows: &Windows) -> Vec<u8> {
     let mut dsdt = vec![0u8; 36];
     dsdt.extend(pci_root_aml(windows));
     dsdt.extend(POWER_OFF_AML);
+    if complete {
+        dsdt.extend(windows_aml(cpu_count));
+    }
     let dsdt_len = dsdt.len() as u32;
     dsdt[0..4].copy_from_slice(b"DSDT");
     dsdt[4..8].copy_from_slice(&dsdt_len.to_le_bytes());
@@ -203,31 +264,59 @@ fn build_tables(base: u32, cpu_count: u32, windows: &Windows) -> Vec<u8> {
     dsdt[9] = acpi_checksum(&dsdt);
     place(DSDT, &dsdt);
 
-    // 3. FADT ("FACP") (ACPI 1.0 length = 116 bytes)
-    let mut fadt = vec![0u8; 116];
+    // 3. FACS: a place for the system to talk to the firmware about sleeping
+    let mut facs = [0u8; 64];
+    facs[0..4].copy_from_slice(b"FACS");
+    facs[4..8].copy_from_slice(&64u32.to_le_bytes());
+    place(FACS, &facs);
+
+    // 4. FADT ("FACP") (length 116 bytes in ACPI 1.0 and 244 in ACPI 2.0)
+    let mut fadt = vec![0u8; if complete { 244 } else { 116 }];
     let fadt_len = fadt.len() as u32;
     fadt[0..4].copy_from_slice(b"FACP");
     fadt[4..8].copy_from_slice(&fadt_len.to_le_bytes());
-    fadt[8] = 1; // Revision 1
+    fadt[8] = if complete { 3 } else { 1 }; // Revision
     fadt[10..16].copy_from_slice(b"AETHER");
     fadt[16..24].copy_from_slice(b"AETHERVM");
     fadt[24..28].copy_from_slice(&1u32.to_le_bytes());
 
+    fadt[36..40].copy_from_slice(&address(FACS));
     fadt[40..44].copy_from_slice(&address(DSDT));
     fadt[46..48].copy_from_slice(&9u16.to_le_bytes());
     fadt[48..52].copy_from_slice(&0u32.to_le_bytes());
-    fadt[56..60].copy_from_slice(&0x600u32.to_le_bytes());
+    fadt[56..60].copy_from_slice(&(PM1_STATUS as u32).to_le_bytes());
     fadt[64..68].copy_from_slice(&(PM1_CONTROL as u32).to_le_bytes());
-    fadt[76..80].copy_from_slice(&0x608u32.to_le_bytes());
+    fadt[76..80].copy_from_slice(&(PM_TIMER as u32).to_le_bytes());
     fadt[88] = 4;
     fadt[89] = 2;
     fadt[91] = 4;
-    fadt[112..116].copy_from_slice(&((1u32 << 0) | (1u32 << 8)).to_le_bytes());
+    // Caches can be written back, and the timer has 32 bits
+    let mut flags = 1u32 << 0 | 1 << 8;
+    if complete {
+        fadt[96..98].copy_from_slice(&0x0FFFu16.to_le_bytes()); // No deeper idle states
+        fadt[98..100].copy_from_slice(&0x0FFFu16.to_le_bytes());
+        fadt[108] = 0x32; // Where the clock keeps the century
+        fadt[109] = 0x03; // There are old devices such as a PS/2 keyboard
+        // Processors can halt, there are no buttons, and there is a register to restart
+        flags |= 1 << 2 | 1 << 4 | 1 << 5 | 1 << 10;
+        const RESET_PORT: u16 = 0xCF9;
+        const RESET: u8 = 6;
+        let mut port = |at: usize, port: u16, bits: u8, access: u8| {
+            fadt[at..at + 4].copy_from_slice(&[1, bits, 0, access]);
+            fadt[at + 4..at + 6].copy_from_slice(&port.to_le_bytes());
+        };
+        port(116, RESET_PORT, 8, 1);
+        port(148, PM1_STATUS, 32, 2);
+        port(172, PM1_CONTROL, 16, 2);
+        port(208, PM_TIMER, 32, 3);
+        fadt[128] = RESET;
+    }
+    fadt[112..116].copy_from_slice(&flags.to_le_bytes());
 
     fadt[9] = acpi_checksum(&fadt);
     place(FADT, &fadt);
 
-    // 4. RSDT (Header 36 + 2 pointers * 4 = 44 bytes)
+    // 5. RSDT (Header 36 + 2 pointers * 4 = 44 bytes)
     let mut rsdt = vec![0u8; 44];
     let rsdt_len = rsdt.len() as u32;
     rsdt[0..4].copy_from_slice(b"RSDT");
@@ -241,7 +330,7 @@ fn build_tables(base: u32, cpu_count: u32, windows: &Windows) -> Vec<u8> {
     rsdt[9] = acpi_checksum(&rsdt);
     place(RSDT, &rsdt);
 
-    // 5. RSDP (20 bytes for ACPI 1.0)
+    // 6. RSDP (20 bytes for ACPI 1.0)
     let mut rsdp = [0u8; RSDP_SIZE];
     rsdp[0..8].copy_from_slice(b"RSD PTR ");
     rsdp[9..15].copy_from_slice(b"AETHER");

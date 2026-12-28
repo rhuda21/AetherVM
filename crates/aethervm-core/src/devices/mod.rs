@@ -1,4 +1,5 @@
 pub(crate) mod ahci;
+pub(crate) mod basic_display;
 pub mod cd_drive;
 pub(crate) mod e1000e;
 mod edid;
@@ -11,6 +12,7 @@ pub mod pci;
 pub(crate) mod ps2;
 pub mod rtc;
 pub mod serial;
+pub(crate) mod usb_mouse;
 pub mod virtio_blk;
 pub mod virtio_console;
 pub mod virtio_gpu;
@@ -22,3 +24,4 @@ pub mod virtio_rng;
 pub mod virtio_snd;
 pub mod virtqueue;
 pub mod vmware;
+pub(crate) mod xhci;
