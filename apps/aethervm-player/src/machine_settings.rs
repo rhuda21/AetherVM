@@ -6,7 +6,8 @@ use crate::file_dialog;
 use crate::fluent::{self, Align, Canvas, Font, Look, RADIUS, Rect, Theme};
 use crate::gpu;
 use crate::machines::{
-    self, Config, Connection, DISK_SIZES, DiskType, Graphics, MEMORY_SIZES, SCREENS, Start,
+    self, Config, Connection, DISK_SIZES, DiskType, Graphics, MEMORY_SIZES, SCREENS, SoundCard,
+    Start,
 };
 use crate::manager::{to_pixels, window_of};
 use crate::name_box;
@@ -47,15 +48,17 @@ pub enum Section {
     Display,
     Storage,
     Network,
+    Sound,
 }
 
 /// The sections with their icon and title, in the order of `Section`.
-pub const SECTIONS: [(Section, char, &str); 5] = [
+pub const SECTIONS: [(Section, char, &str); 6] = [
     (Section::General, '\u{E977}', "General"),
     (Section::System, '\u{E950}', "System"),
     (Section::Display, '\u{E7F4}', "Display"),
     (Section::Storage, '\u{EDA2}', "Storage"),
     (Section::Network, '\u{E774}', "Network"),
+    (Section::Sound, '\u{E767}', "Sound"),
 ];
 
 /// Something the user can operate.
@@ -80,6 +83,7 @@ enum Control {
     Network,
     NetworkCard,
     Adapter,
+    Sound,
     Ok,
     Cancel,
     /// A line of the open list
@@ -87,7 +91,7 @@ enum Control {
 }
 
 /// The cards with their section, icon, title and explanation.
-const CARDS: [(Section, Control, char, &str, &str); 17] = [
+const CARDS: [(Section, Control, char, &str, &str); 18] = [
     (Section::General, Control::Name, '\u{E8AC}', "Name", "Shown in the list and on its window"),
     (
         Section::General,
@@ -147,6 +151,7 @@ const CARDS: [(Section, Control, char, &str, &str); 17] = [
         "Windows needs an Intel one",
     ),
     (Section::Network, Control::Adapter, '\u{E839}', "Bridge to", "The network card of this PC"),
+    (Section::Sound, Control::Sound, '\u{E767}', "Sound card", "Windows needs the USB one"),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -221,6 +226,12 @@ const GRAPHICS: [(Graphics, &str); 3] = [
     (Graphics::VmWare, "VMware (new, 2D)"),
 ];
 
+const SOUND_CARDS: [(SoundCard, &str); 3] = [
+    (SoundCard::Virtio, "Virtio (fastest)"),
+    (SoundCard::Usb, "USB"),
+    (SoundCard::Off, "Off"),
+];
+
 /// The systems a machine can be set up for at once
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Guest {
@@ -266,6 +277,10 @@ fn graphics_text(card: Graphics) -> String {
 
 fn network_card_text(card: NetworkCard) -> String {
     NETWORK_CARDS.iter().find(|known| known.0 == card).map_or("", |known| known.1).into()
+}
+
+pub fn sound_card_text(card: SoundCard) -> String {
+    SOUND_CARDS.iter().find(|known| known.0 == card).map_or("", |known| known.1).into()
 }
 
 const CONNECTIONS: [(Connection, &str); 3] = [
@@ -344,11 +359,15 @@ impl Page {
 
     /// What the devices fit.
     fn guest(&self) -> Guest {
-        let Config { start, disk_type, network_card, graphics, .. } = self.config;
+        let Config { start, disk_type, network_card, graphics, sound, .. } = self.config;
         match (disk_type, network_card, graphics) {
             (DiskType::Virtio, NetworkCard::Virtio, Graphics::Virtio) => Guest::Linux,
             (DiskType::Sata, NetworkCard::Virtio, _) => Guest::Other,
-            (DiskType::Sata, _, Graphics::Basic | Graphics::VmWare) if start != Start::Fast => Guest::Windows,
+            (DiskType::Sata, _, Graphics::Basic | Graphics::VmWare)
+                if start != Start::Fast && sound != SoundCard::Virtio =>
+            {
+                Guest::Windows
+            }
             _ => Guest::Other,
         }
     }
@@ -370,12 +389,14 @@ impl Page {
                 config.disk_type = DiskType::Virtio;
                 config.network_card = NetworkCard::Virtio;
                 config.graphics = Graphics::Virtio;
+                config.sound = SoundCard::Virtio;
             }
             Guest::Windows => {
                 config.start = Start::Firmware;
                 config.disk_type = DiskType::Sata;
                 config.network_card = NetworkCard::Intel82574;
                 config.graphics = Graphics::Basic;
+                config.sound = SoundCard::Usb;
                 config.memory_mb = config.memory_mb.max(most_memory.min(4096));
                 if self.disk.is_none() {
                     config.disk_gb = config.disk_gb.max(60);
@@ -449,6 +470,9 @@ impl Page {
                 let cards = NETWORK_CARDS.map(|known| known.0).to_vec();
                 list(cards, config.network_card, network_card_text)
             }
+            Control::Sound => {
+                list(SOUND_CARDS.map(|known| known.0).to_vec(), config.sound, sound_card_text)
+            }
             Control::Screen => {
                 list(with_current(&SCREENS, config.screen), config.screen, screen_text)
             }
@@ -483,6 +507,7 @@ impl Page {
             Control::Graphics => self.config.graphics = GRAPHICS[line].0,
             Control::DiskType => self.config.disk_type = DISK_TYPES[line].0,
             Control::NetworkCard => self.config.network_card = NETWORK_CARDS[line].0,
+            Control::Sound => self.config.sound = SOUND_CARDS[line].0,
             Control::Screen => {
                 self.config.screen = with_current(&SCREENS, self.config.screen)[line];
             }
@@ -1129,6 +1154,7 @@ mod tests {
         pick(&mut page, Control::Screen, "1920 × 1080");
         pick(&mut page, Control::Network, "Bridged");
         pick(&mut page, Control::Adapter, "Ethernet 2");
+        pick(&mut page, Control::Sound, "Off");
         for control in [Control::Follow, Control::Gpu, Control::OpenGl] {
             visit(&mut page, control);
         }
@@ -1152,6 +1178,7 @@ mod tests {
             network: Connection::Bridged,
             network_card: NetworkCard::Intel82574,
             adapter: Some("Ethernet 2".into()),
+            sound: SoundCard::Off,
             gpu: true,
             opengl: true,
         };
@@ -1169,7 +1196,7 @@ mod tests {
         pick(&mut page, Control::Guest, "Windows");
         let config = &page.config;
         assert_eq!((config.start, config.disk_type), (Start::Firmware, DiskType::Sata));
-        assert_eq!(config.graphics, Graphics::Basic);
+        assert_eq!((config.graphics, config.sound), (Graphics::Basic, SoundCard::Usb));
         assert_eq!((config.memory_mb, config.disk_gb), (4096, 60));
         assert_eq!(page.guest(), Guest::Windows);
         for control in [Control::Follow, Control::Gpu, Control::OpenGl] {
@@ -1261,7 +1288,7 @@ mod tests {
         page.press_key(VK_DOWN, false);
         page.press_key(VK_RETURN, false);
         assert_eq!(page.section, Section::System);
-        for _ in 0..4 {
+        for _ in 0..5 {
             page.press_key(VK_TAB, false);
         }
         assert_eq!(page.focus, Control::Memory);

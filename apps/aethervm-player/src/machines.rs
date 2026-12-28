@@ -86,6 +86,18 @@ pub enum Graphics {
     VmWare,
 }
 
+/// The sound card of a machine.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SoundCard {
+    Off,
+    /// Only Linux has a driver for it
+    Virtio,
+    /// Known to every system since Windows XP
+    Usb,
+}
+
+const SOUND_CARDS: [(SoundCard, &str); 3] =
+    [(SoundCard::Off, "off"), (SoundCard::Virtio, "virtio"), (SoundCard::Usb, "usb")];
 const GRAPHICS: [(Graphics, &str); 3] =
     [(Graphics::Virtio, "virtio"), (Graphics::Basic, "basic"), (Graphics::VmWare, "vmware")];
 const DISK_TYPES: [(DiskType, &str); 2] = [(DiskType::Virtio, "virtio"), (DiskType::Sata, "sata")];
@@ -158,6 +170,7 @@ pub struct Config {
     pub network_card: NetworkCard,
     /// The computer's network card for the bridge, or the one with the internet connection
     pub adapter: Option<String>,
+    pub sound: SoundCard,
     /// Whether Linux may draw on this computer's graphics card
     pub gpu: bool,
     /// Whether OpenGL and the desktop use the graphics card too, not only Vulkan. It needs `gpu`,
@@ -182,6 +195,7 @@ impl Default for Config {
             network: Connection::Shared,
             network_card: NetworkCard::Virtio,
             adapter: None,
+            sound: SoundCard::Virtio,
             gpu: false,
             opengl: false,
         }
@@ -205,6 +219,7 @@ impl Config {
             }
         }
         let mut config = Self::default();
+        let mut sound = None;
         for line in text.lines() {
             let Some((key, value)) = line.split_once('=') else { continue };
             let value = value.trim();
@@ -249,11 +264,15 @@ impl Config {
                     config.network_card = card.unwrap_or(config.network_card);
                 }
                 "adapter" => config.adapter = (!value.is_empty()).then(|| value.into()),
+                "sound" => sound = named(&SOUND_CARDS, value),
                 "gpu" => config.gpu = value == "on",
                 "opengl" => config.opengl = value == "on",
                 _ => {}
             }
         }
+        // Before there was a choice, those with SATA were made for Windows.
+        let usual = if config.disk_type == DiskType::Sata { SoundCard::Usb } else { config.sound };
+        config.sound = sound.unwrap_or(usual);
         config
     }
 
@@ -270,13 +289,15 @@ impl Config {
         let disc = disc.as_ref().map(|disc| disc.display().to_string()).unwrap_or_default();
         let network = name_of(&Connection::NAMES, self.network);
         let adapter = self.adapter.as_deref().unwrap_or_default();
+        let sound = name_of(&SOUND_CARDS, self.sound);
         let switches = [self.follow_window, self.stretch, self.gpu, self.opengl];
         let [follow, stretch, gpu, opengl] = switches.map(|on| if on { "on" } else { "off" });
         format!(
             "start = {start}\nboot_order = {order}\ncores = {cores}\nmemory_mb = {memory_mb}\n\
              disk_gb = {disk_gb}\ndisk_type = {disk_type}\ngraphics = {graphics}\n\
              screen = {width}x{height}\nfollow_window = {follow}\nstretch = {stretch}\ndisc = {disc}\n\
-             network = {network}\nnetwork_card = {card}\nadapter = {adapter}\ngpu = {gpu}\nopengl = {opengl}\n"
+             network = {network}\nnetwork_card = {card}\nadapter = {adapter}\n\
+             sound = {sound}\ngpu = {gpu}\nopengl = {opengl}\n"
         )
     }
 }
@@ -400,6 +421,9 @@ pub fn run(folder: &Path) -> Result<(), Box<dyn Error>> {
             false
         }
     };
+    if config.sound == SoundCard::Usb {
+        vm.use_usb_sound_card();
+    }
     input.connect(vm.attach_keyboard(), vm.attach_mouse());
     vm.attach_rng();
     let starts_from_network = has_firmware && config.boot_order.contains(&BootDevice::Network);
@@ -423,7 +447,9 @@ pub fn run(folder: &Path) -> Result<(), Box<dyn Error>> {
             result.map_err(|e| format!("The bridged network does not work: {e}."))?;
         }
     }
-    if let Err(e) = vm.attach_sound_card() {
+    if config.sound == SoundCard::Virtio
+        && let Err(e) = vm.attach_sound_card()
+    {
         eprintln!("[AetherVM] No sound: {e}");
     }
     if let Some(linux) = linux {
@@ -561,6 +587,7 @@ mod tests {
             network: Connection::Bridged,
             network_card: NetworkCard::Intel82540,
             adapter: Some("Ethernet 2".into()),
+            sound: SoundCard::Off,
             gpu: true,
             opengl: true,
         };
@@ -571,6 +598,7 @@ mod tests {
         assert_eq!(Config::parse(wrong), Config::default());
         assert_eq!(Config::parse("network = on").network, Connection::Shared);
         assert_eq!(Config::parse("network = off").network, Connection::Off);
+        assert_eq!(Config::parse("disk_type = sata").sound, SoundCard::Usb);
         let old = Config::parse("start = network");
         let order = vec![BootDevice::Network, BootDevice::Disc, BootDevice::Disk];
         assert_eq!((old.start, old.boot_order), (Start::Firmware, order));

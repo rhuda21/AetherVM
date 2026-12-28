@@ -33,7 +33,7 @@ const START_TIME: Duration = Duration::from_secs(5);
 
 // In units of 1/96 inch
 const WIDTH: f32 = 820.0;
-const HEIGHT: f32 = 484.0;
+const HEIGHT: f32 = 532.0;
 const TOOLS_HEIGHT: f32 = 56.0;
 const LIST_WIDTH: f32 = 240.0;
 const ROWS_TOP: f32 = TOOLS_HEIGHT + 8.0;
@@ -163,6 +163,9 @@ impl Machine {
             }
             Section::Network => {
                 vec![("Connection", machine_settings::network_text(config))]
+            }
+            Section::Sound => {
+                vec![("Sound card", machine_settings::sound_card_text(config.sound))]
             }
         }
     }
@@ -1045,7 +1048,7 @@ mod tests {
         assert_eq!(page.chosen, 0);
         page.choose(11);
         assert!(page.area(Target::Row(11)).bottom() <= ROWS_BOTTOM);
-        assert!(page.card_area(Section::Network).bottom() <= HEIGHT - 40.0);
+        assert!(page.card_area(Section::Sound).bottom() <= HEIGHT - 40.0);
     }
 
     #[test]

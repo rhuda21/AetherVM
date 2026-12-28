@@ -23,6 +23,7 @@ use devices::cd_drive::CdDrive;
 use devices::e1000e::{E1000e, Model};
 use devices::ps2::Ps2Keyboard;
 use devices::svga::Svga;
+use devices::usb_sound::UsbSound;
 use devices::xhci::Xhci;
 use devices::virtio_blk::VirtioBlk;
 use devices::virtio_console::{ConsoleInput, VirtioConsole};
@@ -93,6 +94,7 @@ pub struct VirtualMachine {
     boot_order: Vec<BootDevice>,
     /// The driver with which the firmware can use an Intel network card
     intel_rom: Option<Vec<u8>>,
+    usb_sound: bool,
     /// The devices it can start from, by their place
     boot_places: Vec<(BootDevice, String)>,
     clocks: HostClocks,
@@ -209,6 +211,7 @@ impl VirtualMachine {
                 firmware: None,
                 boot_order: vec![BootDevice::Disc, BootDevice::Disk],
                 intel_rom: None,
+                usb_sound: false,
                 boot_places: Vec::new(),
                 clocks,
                 wake_queue: Arc::default(),
@@ -347,9 +350,20 @@ impl VirtualMachine {
     /// Attaches a mouse that points at places on the screen, given in units of `Mouse::RANGE`.
     pub fn attach_mouse(&mut self) -> Mouse {
         let mut usb = None;
-        if self.firmware.is_some() {
-            let (controller, mouse) = Xhci::new(self.next_waker());
+        if self.firmware.is_some() || self.usb_sound {
+            let queue = Arc::new(WakeQueue::default());
+            let waker = Waker::new(&queue, self.pci.device_count());
+            let sound = self.usb_sound.then(|| Playback::new(waker.clone()));
+            let sound = sound.and_then(|playback| match speaker::start(Arc::clone(&playback)) {
+                Ok(()) => Some(UsbSound::new(playback)),
+                Err(e) => {
+                    eprintln!("[AetherVM] No sound: {e}");
+                    None
+                }
+            });
+            let (controller, mouse) = Xhci::new(waker, sound);
             self.pci.attach(controller, None);
+            self.device_queues.push(queue);
             usb = Some(mouse);
         }
         let (device, mouse) = VirtioInput::mouse(self.next_waker(), usb);
@@ -435,6 +449,12 @@ impl VirtualMachine {
         self.boot_places.push((BootDevice::Network, place));
         self.device_queues.push(queue);
         Ok(result)
+    }
+
+    /// Adds a USB sound card to the controller that comes with the mouse, which must be attached
+    /// after this. Windows has a driver for it.
+    pub fn use_usb_sound_card(&mut self) {
+        self.usb_sound = true;
     }
 
     /// Attaches a sound card that plays on the host's default output device.

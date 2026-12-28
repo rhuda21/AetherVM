@@ -14,6 +14,7 @@ pub mod rtc;
 pub mod serial;
 pub(crate) mod svga;
 pub(crate) mod usb_mouse;
+pub(crate) mod usb_sound;
 pub mod virtio_blk;
 pub mod virtio_console;
 pub mod virtio_gpu;

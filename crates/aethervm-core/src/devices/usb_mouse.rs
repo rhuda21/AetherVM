@@ -101,61 +101,82 @@ pub struct UsbMouseDevice {
 #[derive(Debug, PartialEq)]
 pub struct Stall;
 
-impl UsbMouseDevice {
-    /// Returns the handle for the mouse. `waker` has the controller look for new reports.
-    pub fn handle(&self, waker: Waker) -> UsbMouse {
-        UsbMouse { state: Arc::clone(&self.state), waker }
-    }
-
-    pub fn reset(&mut self) {
-        self.configuration = 0;
-        self.state.lock().unwrap().reports.clear();
-    }
-
-    pub fn take_report(&mut self) -> Option<[u8; REPORT_SIZE]> {
-        self.state.lock().unwrap().reports.pop_front().map(Report::to_bytes)
-    }
+/// Anything on a port of the USB controller.
+pub trait UsbDevice {
+    fn reset(&mut self);
+    /// Gives a part of what the device tells about itself.
+    fn describe(&self, kind: u8, index: u8) -> Option<Vec<u8>>;
+    /// Answers a request that not all devices answer in the same way.
+    fn answer(&mut self, setup: [u8; 8]) -> Result<Vec<u8>, Stall>;
 
     /// Answers a request. `setup` says what it is about.
-    pub fn request(&mut self, setup: [u8; 8]) -> Result<Vec<u8>, Stall> {
+    fn request(&mut self, setup: [u8; 8]) -> Result<Vec<u8>, Stall> {
         let [kind, request, low, high, _, _, count_low, count_high] = setup;
         let mut answer = match (kind, request) {
-            (0x80 | 0x81, 6) => describe(high, low).ok_or(Stall)?,
+            (0x80 | 0x81, 6) => self.describe(high, low).ok_or(Stall)?,
             (0x80 | 0x81 | 0x82, 0) => vec![0, 0], // Status
-            (0x80, 8) => vec![self.configuration],
-            (0x00, 9) => {
-                self.configuration = low;
-                Vec::new()
-            }
-            (0x81, 10) => vec![0], // The interface has no alternatives
-            (0x00, 5) | (0x00..=0x02, 1 | 3) | (0x01, 11) => Vec::new(),
-            (0xA1, 1) => self.state.lock().unwrap().now.to_bytes().to_vec(),
-            (0xA1, 2) => vec![0],
-            (0xA1, 3) => vec![1],
-            (0x21, 9..=11) => Vec::new(),
-            _ => return Err(Stall),
+            (0x00, 5) | (0x00..=0x02, 1 | 3) => Vec::new(),
+            _ => self.answer(setup)?,
         };
         answer.truncate(u16::from_le_bytes([count_low, count_high]) as usize);
         Ok(answer)
     }
 }
 
-fn describe(kind: u8, index: u8) -> Option<Vec<u8>> {
-    let text = |text: &str| {
-        let mut bytes = vec![2 + 2 * text.len() as u8, 3];
-        bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
-        bytes
-    };
-    Some(match (kind, index) {
-        (1, _) => DEVICE.to_vec(),
-        (2, 0) => CONFIGURATION.to_vec(),
-        (3, 0) => vec![4, 3, 0x09, 0x04], // US English
-        (3, 1) => text("AetherVM"),
-        (3, 2) => text("AetherVM Mouse"),
-        (0x21, _) => CONFIGURATION[18..27].to_vec(),
-        (0x22, _) => REPORT_LAYOUT.to_vec(),
-        _ => return None,
-    })
+/// Describes a name.
+pub fn text(text: &str) -> Vec<u8> {
+    let mut bytes = vec![2 + 2 * text.len() as u8, 3];
+    bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+    bytes
+}
+
+impl UsbMouseDevice {
+    /// Returns the handle for the mouse. `waker` has the controller look for new reports.
+    pub fn handle(&self, waker: Waker) -> UsbMouse {
+        UsbMouse { state: Arc::clone(&self.state), waker }
+    }
+
+    pub fn take_report(&mut self) -> Option<[u8; REPORT_SIZE]> {
+        self.state.lock().unwrap().reports.pop_front().map(Report::to_bytes)
+    }
+}
+
+impl UsbDevice for UsbMouseDevice {
+    fn reset(&mut self) {
+        self.configuration = 0;
+        self.state.lock().unwrap().reports.clear();
+    }
+
+    fn describe(&self, kind: u8, index: u8) -> Option<Vec<u8>> {
+        Some(match (kind, index) {
+            (1, _) => DEVICE.to_vec(),
+            (2, 0) => CONFIGURATION.to_vec(),
+            (3, 0) => vec![4, 3, 0x09, 0x04], // US English
+            (3, 1) => text("AetherVM"),
+            (3, 2) => text("AetherVM Mouse"),
+            (0x21, _) => CONFIGURATION[18..27].to_vec(),
+            (0x22, _) => REPORT_LAYOUT.to_vec(),
+            _ => return None,
+        })
+    }
+
+    fn answer(&mut self, setup: [u8; 8]) -> Result<Vec<u8>, Stall> {
+        let [kind, request, low, ..] = setup;
+        Ok(match (kind, request) {
+            (0x80, 8) => vec![self.configuration],
+            (0x00, 9) => {
+                self.configuration = low;
+                Vec::new()
+            }
+            (0x81, 10) => vec![0], // The interface has no alternatives
+            (0x01, 11) => Vec::new(),
+            (0xA1, 1) => self.state.lock().unwrap().now.to_bytes().to_vec(),
+            (0xA1, 2) => vec![0],
+            (0xA1, 3) => vec![1],
+            (0x21, 9..=11) => Vec::new(),
+            _ => return Err(Stall),
+        })
+    }
 }
 
 #[cfg(test)]

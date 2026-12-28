@@ -55,6 +55,8 @@ struct State {
     running: bool,
     closed: bool,
     buffers: VecDeque<Buffer>,
+    /// Used instead of the buffers if the guest sends at its own pace
+    live: Option<Live>,
     /// Chains to return to the driver: queue, head and number of bytes written
     finished: Vec<(usize, u16, u32)>,
 }
@@ -82,6 +84,7 @@ impl Playback {
             running: false,
             closed: false,
             buffers: VecDeque::new(),
+            live: None,
             finished: Vec::new(),
         };
         Arc::new(Self { state: Mutex::new(state), changed: Condvar::new(), waker })
@@ -95,6 +98,30 @@ impl Playback {
     pub fn playing(&self) -> Option<Format> {
         let state = self.state();
         (state.running && !state.closed).then_some(state.format)
+    }
+
+    /// Starts or stops sound that the guest sends at its own pace, with `push`.
+    pub(super) fn set_live(&self, format: Option<Format>) {
+        let mut state = self.state();
+        state.running = format.is_some();
+        state.live = format.map(|_| Live::default());
+        state.format = format.unwrap_or(state.format);
+        drop(state);
+        self.changed.notify_all();
+    }
+
+    pub(super) fn push(&self, samples: &[u8]) {
+        let mut guard = self.state();
+        let state = &mut *guard;
+        if let Some(live) = &mut state.live {
+            live.push(samples, state.format);
+        }
+    }
+
+    /// The sound card is gone.
+    pub(super) fn close(&self) {
+        self.state().closed = true;
+        self.changed.notify_all();
     }
 
     /// Waits until the guest plays something. Returns `None` once the sound card is gone.
@@ -119,6 +146,9 @@ impl Playback {
         if !state.running {
             return 0;
         }
+        if let Some(live) = &mut state.live {
+            return live.take(output, state.format);
+        }
         let mut taken = 0;
         let returned = state.finished.len();
         while let Some(buffer) = state.buffers.front_mut() {
@@ -139,6 +169,93 @@ impl Playback {
             self.waker.wake();
         }
         taken
+    }
+}
+
+/// Sound that comes at the guest's pace. The clock of the speakers is never quite the same, so
+/// single samples are left out or repeated now and then to stay a little ahead of them.
+struct Live {
+    samples: VecDeque<u8>,
+    /// Whether to wait until there is enough to go on without a gap
+    is_filling: bool,
+    /// The least that was left in the last times
+    lowest: usize,
+    times: u32,
+    /// Whether to leave out samples or repeat some
+    change: Option<Change>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Change {
+    LeaveOut,
+    Repeat,
+}
+
+impl Default for Live {
+    fn default() -> Self {
+        let samples = VecDeque::new();
+        Self { samples, is_filling: true, lowest: usize::MAX, times: 0, change: None }
+    }
+}
+
+impl Live {
+    // In milliseconds
+    /// Fills the speakers' own buffer with something left
+    const START: usize = 35;
+    const LEAST: usize = 5;
+    const ENOUGH: usize = 15;
+    const MOST: usize = 200;
+    /// How often sound is taken until `change` is decided again, which is about a second
+    const TIMES: u32 = 100;
+
+    fn bytes(milliseconds: usize, format: Format) -> usize {
+        format.rate as usize * milliseconds / 1000 * format.frame_size()
+    }
+
+    fn push(&mut self, samples: &[u8], format: Format) {
+        self.samples.extend(samples);
+        if self.samples.len() > Self::bytes(Self::MOST, format) {
+            // Nobody has listened for a while.
+            let too_many = self.samples.len() - Self::bytes(Self::START, format);
+            self.samples.drain(..too_many.next_multiple_of(format.frame_size()));
+        }
+    }
+
+    fn take(&mut self, output: &mut [u8], format: Format) -> usize {
+        if self.is_filling && self.samples.len() < Self::bytes(Self::START, format) {
+            return 0;
+        }
+        self.is_filling = false;
+        let frame = format.frame_size();
+        if self.change == Some(Change::LeaveOut) && self.samples.len() >= frame {
+            self.samples.drain(..frame);
+        }
+        let available = self.samples.len() / frame * frame;
+        let mut count = output.len().min(available);
+        for (to, from) in output.iter_mut().zip(self.samples.drain(..count)) {
+            *to = from;
+        }
+        if self.change == Some(Change::Repeat) && count >= frame && count + frame <= output.len() {
+            output.copy_within(count - frame..count, count);
+            count += frame;
+        } else if self.change == Some(Change::Repeat) && count >= frame {
+            // Played again next time
+            for &byte in output[count - frame..count].iter().rev() {
+                self.samples.push_front(byte);
+            }
+        }
+        self.is_filling = count == 0 && !output.is_empty();
+        self.lowest = self.lowest.min(self.samples.len());
+        self.times += 1;
+        if self.times == Self::TIMES {
+            self.change = match self.lowest {
+                lowest if lowest < Self::bytes(Self::LEAST, format) => Some(Change::Repeat),
+                lowest if lowest > Self::bytes(Self::ENOUGH, format) => Some(Change::LeaveOut),
+                _ => None,
+            };
+            (self.times, self.lowest) = (0, usize::MAX);
+        }
+        count
     }
 }
 
@@ -239,8 +356,7 @@ fn write_chain(mem: &GuestMemory, chain: &[Descriptor], mut bytes: &[u8]) -> u32
 
 impl Drop for VirtioSnd {
     fn drop(&mut self) {
-        self.playback.state().closed = true;
-        self.playback.changed.notify_all();
+        self.playback.close();
     }
 }
 
@@ -344,5 +460,24 @@ mod tests {
         assert_eq!(device.take_finished(), [(PLAYBACK_QUEUE, 7, 8)]);
         assert_eq!((playback.take(&mut output), &output[..2]), (2, &[7, 8][..]));
         assert_eq!(device.take_finished(), [(PLAYBACK_QUEUE, 8, 8)]);
+    }
+
+    #[test]
+    fn live_sound_keeps_up_with_other_clocks() {
+        let format = Format { rate: 48_000, channels: 2 };
+        // The guest sends a little too much or too little for 10 ms each time.
+        for sent in [479, 480, 481] {
+            let mut live = Live::default();
+            live.push(&[0; 35 * 192], format);
+            live.take(&mut [0; 22 * 192], format);
+            let (mut gaps, mut most) = (0, 0);
+            for _ in 0..60_000 {
+                live.push(&vec![1; sent * 4], format);
+                gaps += (live.take(&mut [0; 1920], format) < 1920) as u32;
+                most = most.max(live.samples.len());
+            }
+            assert_eq!(gaps, 0, "{sent}");
+            assert!(most < 30 * 192, "{sent}: {most}");
+        }
     }
 }
