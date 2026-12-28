@@ -5,12 +5,14 @@ use crate::androids;
 use crate::file_dialog;
 use crate::fluent::{self, Align, Canvas, Font, Look, RADIUS, Rect, Theme};
 use crate::gpu;
-use crate::machines::{self, Config, DISK_SIZES, MEMORY_SIZES, SCREENS, Start};
+use crate::machines::{
+    self, Config, Connection, DISK_SIZES, DiskType, MEMORY_SIZES, SCREENS, Start,
+};
 use crate::manager::{to_pixels, window_of};
 use crate::name_box;
 use crate::settings;
 use crate::settings_window;
-use aethervm_core::VirtualMachine;
+use aethervm_core::{BootDevice, NetworkCard, VirtualMachine};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -65,13 +67,17 @@ enum Control {
     Memory,
     Cores,
     Start,
+    BootOrder,
     Screen,
     Follow,
     Gpu,
     OpenGl,
     Disc,
     Disk,
+    DiskType,
     Network,
+    NetworkCard,
+    Adapter,
     Ok,
     Cancel,
     /// A line of the open list
@@ -79,7 +85,7 @@ enum Control {
 }
 
 /// The cards with their section, icon, title and explanation.
-const CARDS: [(Section, Control, char, &str, &str); 11] = [
+const CARDS: [(Section, Control, char, &str, &str); 15] = [
     (Section::General, Control::Name, '\u{E8AC}', "Name", "Shown in the list and on its window"),
     (Section::System, Control::Memory, '\u{E964}', "Memory", "Taken from Windows while it runs"),
     (Section::System, Control::Cores, '\u{E950}', "Processor cores", "Shared with Windows"),
@@ -89,6 +95,13 @@ const CARDS: [(Section, Control, char, &str, &str); 11] = [
         '\u{E7E8}',
         "Start with",
         "Fast start skips the firmware",
+    ),
+    (
+        Section::System,
+        Control::BootOrder,
+        '\u{E8CB}',
+        "Boot order",
+        "Where it looks for a system",
     ),
     (Section::Display, Control::Screen, '\u{E7F4}', "Screen", "Its size when it starts"),
     (
@@ -108,7 +121,16 @@ const CARDS: [(Section, Control, char, &str, &str); 11] = [
     ),
     (Section::Storage, Control::Disc, '\u{E958}', "Disc", "Taken out once it has installed a system"),
     (Section::Storage, Control::Disk, '\u{EDA2}', "Disk", "Its file grows as it fills up"),
-    (Section::Network, Control::Network, '\u{E774}', "Internet", "Uses Windows' connection"),
+    (Section::Storage, Control::DiskType, '\u{E950}', "Disk type", "Windows needs SATA"),
+    (Section::Network, Control::Network, '\u{E774}', "Connection", ""), // See `about_network`
+    (
+        Section::Network,
+        Control::NetworkCard,
+        '\u{E950}',
+        "Network card",
+        "Intel for Windows, Virtio for PXE",
+    ),
+    (Section::Network, Control::Adapter, '\u{E839}', "Bridge to", "The network card of this PC"),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -129,6 +151,10 @@ struct Page {
     is_new: bool,
     /// While a machine runs, only its name can change.
     running: bool,
+    /// Whether the driver for bridged networks is there
+    can_bridge: bool,
+    /// The network cards of the computer
+    adapters: Vec<String>,
     /// Whether the program that draws on the graphics card is there
     has_renderer: bool,
     most_cores: u32,
@@ -155,6 +181,78 @@ const STARTS: [(Start, &str); 3] = [
     (Start::Fast, "Fast start"),
     (Start::Firmware, "Firmware"),
 ];
+
+const BOOT_ORDERS: [&[BootDevice]; 8] = {
+    use BootDevice::*;
+    [
+        &[Disc, Disk],
+        &[Disk, Disc],
+        &[Disc, Disk, Network],
+        &[Disc, Network, Disk],
+        &[Disk, Disc, Network],
+        &[Disk, Network, Disc],
+        &[Network, Disc, Disk],
+        &[Network, Disk, Disc],
+    ]
+};
+
+const DISK_TYPES: [(DiskType, &str); 2] =
+    [(DiskType::Virtio, "Virtio (fastest)"), (DiskType::Sata, "SATA")];
+
+const NETWORK_CARDS: [(NetworkCard, &str); 2] =
+    [(NetworkCard::Virtio, "Virtio (fastest)"), (NetworkCard::Intel, "Intel 82574L")];
+
+pub fn boot_order_text(order: &[BootDevice]) -> String {
+    let name = |device: &BootDevice| match device {
+        BootDevice::Disc => "Disc",
+        BootDevice::Disk => "Disk",
+        BootDevice::Network => "Network",
+    };
+    order.iter().map(name).collect::<Vec<_>>().join(", ")
+}
+
+fn disk_type_text(kind: DiskType) -> String {
+    DISK_TYPES.iter().find(|known| known.0 == kind).map_or("", |known| known.1).into()
+}
+
+fn network_card_text(card: NetworkCard) -> String {
+    NETWORK_CARDS.iter().find(|known| known.0 == card).map_or("", |known| known.1).into()
+}
+
+const CONNECTIONS: [(Connection, &str); 3] = [
+    (Connection::Off, "Off"),
+    (Connection::Shared, "Shared with Windows"),
+    (Connection::Bridged, "Bridged"),
+];
+
+fn connection_text(connection: Connection) -> String {
+    CONNECTIONS.iter().find(|known| known.0 == connection).map_or("", |known| known.1).into()
+}
+
+fn adapter_text(adapter: Option<String>) -> String {
+    adapter.unwrap_or("Automatic".into())
+}
+
+/// Describes what a machine's network card is connected to.
+pub fn network_text(config: &Config) -> String {
+    let mut text = match &config.adapter {
+        Some(adapter) if config.network == Connection::Bridged => format!("Bridged to {adapter}"),
+        _ => connection_text(config.network),
+    };
+    if config.network != Connection::Off && config.network_card == NetworkCard::Intel {
+        text += ", Intel card";
+    }
+    text
+}
+
+fn about_network(connection: Connection, can_bridge: bool) -> &'static str {
+    match connection {
+        _ if !can_bridge => "Bridged needs Npcap from npcap.com",
+        Connection::Off => "No network",
+        Connection::Shared => "Other devices cannot reach it",
+        Connection::Bridged => "A device of its own on your network",
+    }
+}
 
 pub fn start_text(start: Start) -> String {
     STARTS.iter().find(|known| known.0 == start).map_or("", |known| known.1).into()
@@ -199,14 +297,43 @@ impl Page {
         with_current(&(1..=self.most_cores).collect::<Vec<_>>(), self.config.cores)
     }
 
+    /// Bridges only if they can work, or are chosen already.
+    fn connections(&self) -> Vec<Connection> {
+        let is_offered = |&connection: &Connection| {
+            connection != Connection::Bridged
+                || self.can_bridge
+                || self.config.network == Connection::Bridged
+        };
+        CONNECTIONS.map(|known| known.0).into_iter().filter(is_offered).collect()
+    }
+
+    /// The usual orders, and the current one if it is unusual.
+    fn boot_orders(&self) -> Vec<Vec<BootDevice>> {
+        let mut orders = BOOT_ORDERS.map(<[_]>::to_vec).to_vec();
+        if !orders.contains(&self.config.boot_order) {
+            orders.push(self.config.boot_order.clone());
+        }
+        orders
+    }
+
+    fn adapter_choices(&self) -> Vec<Option<String>> {
+        // More would not fit.
+        let mut choices: Vec<_> = self.adapters.iter().take(8).cloned().map(Some).collect();
+        choices.insert(0, None);
+        if !choices.contains(&self.config.adapter) {
+            choices.push(self.config.adapter.clone());
+        }
+        choices
+    }
+
     /// The lines of a control's list, and which one is selected.
     fn lines(&self, control: Control) -> (Vec<String>, usize) {
-        fn list<T: PartialEq + Copy>(
+        fn list<T: PartialEq>(
             values: Vec<T>,
             now: T,
             text: impl Fn(T) -> String,
         ) -> (Vec<String>, usize) {
-            let selected = values.iter().position(|&value| value == now).unwrap_or(0);
+            let selected = values.iter().position(|value| *value == now).unwrap_or(0);
             (values.into_iter().map(text).collect(), selected)
         }
         let config = &self.config;
@@ -216,12 +343,26 @@ impl Page {
             Control::Start => {
                 list(STARTS.map(|known| known.0).to_vec(), config.start, start_text)
             }
+            Control::BootOrder => {
+                list(self.boot_orders(), config.boot_order.clone(), |order| boot_order_text(&order))
+            }
+            Control::DiskType => {
+                list(DISK_TYPES.map(|known| known.0).to_vec(), config.disk_type, disk_type_text)
+            }
+            Control::NetworkCard => {
+                let cards = NETWORK_CARDS.map(|known| known.0).to_vec();
+                list(cards, config.network_card, network_card_text)
+            }
             Control::Screen => {
                 list(with_current(&SCREENS, config.screen), config.screen, screen_text)
             }
             Control::Disk => {
                 let sizes = with_current(&DISK_SIZES, config.disk_gb);
                 list(sizes, config.disk_gb, |size| disk_text(size, None))
+            }
+            Control::Network => list(self.connections(), config.network, connection_text),
+            Control::Adapter => {
+                list(self.adapter_choices(), config.adapter.clone(), adapter_text)
             }
             Control::Disc => {
                 let mut lines = vec![disc_text(None)];
@@ -241,12 +382,17 @@ impl Page {
             Control::Memory => self.config.memory_mb = self.memory_sizes()[line],
             Control::Cores => self.config.cores = self.core_counts()[line],
             Control::Start => self.config.start = STARTS[line].0,
+            Control::BootOrder => self.config.boot_order = self.boot_orders().swap_remove(line),
+            Control::DiskType => self.config.disk_type = DISK_TYPES[line].0,
+            Control::NetworkCard => self.config.network_card = NETWORK_CARDS[line].0,
             Control::Screen => {
                 self.config.screen = with_current(&SCREENS, self.config.screen)[line];
             }
             Control::Disk => {
                 self.config.disk_gb = with_current(&DISK_SIZES, self.config.disk_gb)[line];
             }
+            Control::Network => self.config.network = self.connections()[line],
+            Control::Adapter => self.config.adapter = self.adapter_choices()[line].clone(),
             Control::Disc if line == count - 1 => return Outcome::PickDisc,
             Control::Disc if line == 0 => self.config.disc = None,
             _ => {}
@@ -260,7 +406,6 @@ impl Page {
             Control::Follow => Some(self.config.follow_window),
             Control::Gpu => Some(self.config.gpu),
             Control::OpenGl => Some(self.can_use_opengl() && self.config.opengl),
-            Control::Network => Some(self.config.network),
             _ => None,
         }
     }
@@ -280,6 +425,8 @@ impl Page {
             // Can always be turned off.
             Control::Gpu => self.has_renderer || self.config.gpu,
             Control::OpenGl => self.can_use_opengl(),
+            Control::NetworkCard => self.config.network != Connection::Off,
+            Control::Adapter => self.config.network == Connection::Bridged,
             _ => true,
         }
     }
@@ -373,7 +520,6 @@ impl Page {
             }
             Control::OpenGl => self.config.opengl ^= true,
             Control::Follow => self.config.follow_window ^= true,
-            Control::Network => self.config.network ^= true,
             Control::Ok => return Outcome::Save,
             Control::Cancel => return Outcome::Close,
             Control::Line(line) => {
@@ -452,6 +598,9 @@ impl Page {
             match control {
                 Control::Gpu if !self.has_renderer => {
                     explanation = "Needs the emulator of the Android SDK";
+                }
+                Control::Network => {
+                    explanation = about_network(self.config.network, self.can_bridge);
                 }
                 Control::OpenGl if self.config.start == Start::Firmware => {
                     explanation = "Only works with the fast start";
@@ -553,6 +702,8 @@ pub fn open(owner: HWND, subject: Subject, section: Section, done: fn(&Path)) ->
         disk,
         is_new: matches!(subject, Subject::New { .. }),
         running,
+        can_bridge: aethervm_core::can_bridge(),
+        adapters: aethervm_core::network_adapters(),
         has_renderer: gpu::find_renderer().is_some(),
         most_cores: settings::host_threads().clamp(1, VirtualMachine::MAX_CPUS),
         host_memory_gb: settings::host_memory(),
@@ -825,6 +976,8 @@ mod tests {
             disk: None,
             is_new: false,
             running: false,
+            can_bridge: true,
+            adapters: (1..20).map(|number| format!("Ethernet {number}")).collect(),
             has_renderer: true,
             most_cores: 8,
             host_memory_gb: 16,
@@ -862,9 +1015,14 @@ mod tests {
         pick(&mut page, Control::Memory, "4 GB");
         pick(&mut page, Control::Cores, "1 core");
         pick(&mut page, Control::Start, "Fast start");
+        pick(&mut page, Control::BootOrder, "Network, Disc, Disk");
         pick(&mut page, Control::Disk, "40 GB");
+        pick(&mut page, Control::DiskType, "SATA");
+        pick(&mut page, Control::NetworkCard, "Intel 82574L");
         pick(&mut page, Control::Screen, "1920 × 1080");
-        for control in [Control::Follow, Control::Gpu, Control::OpenGl, Control::Network] {
+        pick(&mut page, Control::Network, "Bridged");
+        pick(&mut page, Control::Adapter, "Ethernet 2");
+        for control in [Control::Follow, Control::Gpu, Control::OpenGl] {
             visit(&mut page, control);
         }
         assert_eq!(pick(&mut page, Control::Disc, "Choose a file..."), Outcome::PickDisc);
@@ -873,13 +1031,17 @@ mod tests {
         pick(&mut page, Control::Disc, "linux.iso");
         let config = Config {
             start: Start::Fast,
+            boot_order: vec![BootDevice::Network, BootDevice::Disc, BootDevice::Disk],
             cores: 1,
             memory_mb: 4096,
             disk_gb: 40,
+            disk_type: DiskType::Sata,
             screen: (1920, 1080),
             follow_window: false,
             disc: Some("C:\\a\\linux.iso".into()),
-            network: false,
+            network: Connection::Bridged,
+            network_card: NetworkCard::Intel,
+            adapter: Some("Ethernet 2".into()),
             gpu: true,
             opengl: true,
         };
@@ -912,6 +1074,21 @@ mod tests {
         visit(&mut page, Control::Gpu);
         visit(&mut page, Control::Gpu);
         assert!(!page.config.gpu);
+    }
+
+    #[test]
+    fn bridges_need_their_driver() {
+        let mut page = page();
+        visit(&mut page, Control::Adapter); // Only for bridges
+        assert_eq!(page.open, None);
+        page.can_bridge = false;
+        assert_eq!(page.lines(Control::Network).0, ["Off", "Shared with Windows"]);
+        // One that is chosen already stays visible.
+        page.config.network = Connection::Bridged;
+        page.config.adapter = Some("Gone".into());
+        assert_eq!(page.lines(Control::Network).1, 2);
+        let (lines, selected) = page.lines(Control::Adapter);
+        assert_eq!(lines[selected], "Gone");
     }
 
     #[test]
@@ -958,7 +1135,7 @@ mod tests {
             page.press_key(key, false);
         }
         assert_eq!(page.config.memory_mb, 3072);
-        for _ in 0..3 {
+        for _ in 0..4 {
             page.press_key(VK_TAB, false);
         }
         assert_eq!(page.press_key(VK_RETURN, false), Outcome::Save);

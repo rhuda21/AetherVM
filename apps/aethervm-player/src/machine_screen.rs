@@ -49,6 +49,8 @@ pub const WM_SWITCH_OFF: u32 = WM_APP + 1;
 const WM_GPU_SCREEN: u32 = WM_APP + 2;
 /// The size of the GPU's pictures or of their visible part has changed.
 const WM_CROP: u32 = WM_APP + 3;
+/// The machine may have changed the size of its screen.
+const WM_NEW_SIZE: u32 = WM_APP + 4;
 const KEY_POWER: u16 = 116;
 
 /// The smallest and largest screen a machine is asked for, in pixels. Its monitor's description has
@@ -103,6 +105,11 @@ impl Shared {
     }
 }
 
+/// Lets the window's thread look at the size of the machine's screen.
+fn announce_size(window: HWND) {
+    let _ = unsafe { PostMessageW(window, WM_NEW_SIZE, WPARAM(0), LPARAM(0)) };
+}
+
 /// Connects the window's input to the machine later on.
 pub struct Input(Arc<Shared>);
 
@@ -119,6 +126,12 @@ thread_local! {
     static GPU_VIEW: RefCell<Option<GpuView>> = const { RefCell::new(None) };
     /// The size of the window's inside that the machine knows about, or that it started with
     static KNOWN_SIZE: Cell<(u32, u32)> = const { Cell::new((0, 0)) };
+    /// The size of the machine's screen that the window was last fitted to
+    static FITTED_SIZE: Cell<(u32, u32)> = const { Cell::new((0, 0)) };
+    /// Whether the user is moving the window or changing its size
+    static IN_USERS_HAND: Cell<bool> = const { Cell::new(false) };
+    /// Whether the window should be fitted once it can change its size again
+    static FIT_LATER: Cell<bool> = const { Cell::new(false) };
     /// The picture that was drawn last
     static DRAWN: RefCell<Picture> = RefCell::default();
     static BAR: Cell<HWND> = Cell::new(HWND::default());
@@ -195,11 +208,15 @@ impl Display for Screen {
 
     fn present(&mut self, width: u32, height: u32, pixels: &[u8]) {
         let mut picture = self.shared.picture.lock().unwrap();
-        picture.size = (width, height);
+        let before = std::mem::replace(&mut picture.size, (width, height));
         picture.pixels.clear();
         picture.pixels.extend_from_slice(pixels);
         drop(picture);
-        let _ = unsafe { InvalidateRect(HWND(self.window as *mut _), None, false) };
+        let window = HWND(self.window as *mut _);
+        if before != (width, height) {
+            announce_size(window);
+        }
+        let _ = unsafe { InvalidateRect(window, None, false) };
     }
 
     fn present_rows(&mut self, width: u32, height: u32, pixels: &[u8], changed: Range<usize>) {
@@ -217,9 +234,14 @@ impl Display for Screen {
 
     fn crop_gpu_screen(&mut self, picture: (u32, u32), visible: (u32, u32)) {
         *self.shared.crop.lock().unwrap() = (picture, visible);
-        self.shared.picture.lock().unwrap().size = visible;
+        let mut shown = self.shared.picture.lock().unwrap();
+        let before = std::mem::replace(&mut shown.size, visible);
+        drop(shown);
         let window = HWND(self.window as *mut _);
         let _ = unsafe { PostMessageW(window, WM_CROP, WPARAM(0), LPARAM(0)) };
+        if before != visible {
+            announce_size(window);
+        }
     }
 
     fn is_described(&self) -> bool {
@@ -279,6 +301,7 @@ fn create(shared: Arc<Shared>) -> Result<HWND> {
         BAR.set(machine_bar::create(window, bar_state, act)?);
         place_bar(window);
         KNOWN_SIZE.set(client_size(window));
+        FITTED_SIZE.set(shared.size());
         SHARED.set(Some(shared));
         fluent::colour_title_bar(window);
         let _ = ShowWindow(window, SW_SHOW);
@@ -365,17 +388,75 @@ fn use_original_size(window: HWND, shared: &Shared) {
     if FULL_SCREEN.get().is_some() {
         toggle_full_screen(window, shared);
     }
-    let (width, height) = shared.size();
-    unsafe {
-        let _ = ShowWindow(window, SW_RESTORE);
-        let bottom = height as i32 + bar_height(window);
-        let mut outer = RECT { left: 0, top: 0, right: width as i32, bottom };
-        let dpi = GetDpiForWindow(window);
-        let _ = AdjustWindowRectExForDpi(&mut outer, STYLE, false, WINDOW_EX_STYLE(0), dpi);
-        let (width, height) = (outer.right - outer.left, outer.bottom - outer.top);
-        let flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE;
-        let _ = SetWindowPos(window, None, 0, 0, width, height, flags);
+    let _ = unsafe { ShowWindow(window, SW_RESTORE) };
+    fit_window(window, shared.size());
+}
+
+/// Gives the window the size of the machine's new screen, so that each of its pixels gets one of
+/// the monitor's.
+fn follow_machine(window: HWND, shared: &Shared) {
+    let screen = shared.size();
+    if screen == FITTED_SIZE.get() && !FIT_LATER.get() {
+        return;
     }
+    let follows_window = shared.follow_window.load(Ordering::Relaxed);
+    let is_minimised = unsafe { IsIconic(window) }.as_bool();
+    let is_filling = FULL_SCREEN.get().is_some() || unsafe { IsZoomed(window) }.as_bool();
+    if is_minimised || is_filling || IN_USERS_HAND.get() {
+        // A machine that follows the window gets the size for that when it stops filling the monitor.
+        FIT_LATER.set(is_minimised || !is_filling || !follows_window);
+        FITTED_SIZE.set(screen);
+        return;
+    }
+    FIT_LATER.set(false);
+    FITTED_SIZE.set(screen);
+    // The machine is about to be asked for another size, so this one is out of date.
+    if !follows_window || client_size(window) == KNOWN_SIZE.get() {
+        fit_window(window, screen);
+    }
+}
+
+/// Makes the window as large as `screen`, or as close to it as the monitor allows.
+fn fit_window(window: HWND, screen: (u32, u32)) {
+    let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let (mut frame, mut place) = (RECT::default(), RECT::default());
+    unsafe {
+        let monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+        let dpi = GetDpiForWindow(window);
+        if !GetMonitorInfoW(monitor, &mut info).as_bool()
+            || GetWindowRect(window, &mut place).is_err()
+            || AdjustWindowRectExForDpi(&mut frame, STYLE, false, WINDOW_EX_STYLE(0), dpi).is_err()
+        {
+            return;
+        }
+        let around = (frame.right - frame.left, frame.bottom - frame.top + bar_height(window));
+        let (x, y, width, height) = fitted_place(screen, around, (place.left, place.top), info.rcWork);
+        let flags = SWP_NOZORDER | SWP_NOACTIVATE;
+        let _ = SetWindowPos(window, None, x, y, width, height, flags);
+    }
+    // The machine need not follow this change.
+    KNOWN_SIZE.set(client_size(window));
+}
+
+/// The position and size of a window for `screen` with a frame and bar `around` it. It stays where
+/// it is `now` unless it would leave the desktop.
+fn fitted_place(
+    screen: (u32, u32),
+    around: (i32, i32),
+    now: (i32, i32),
+    desktop: RECT,
+) -> (i32, i32, i32, i32) {
+    let screen = (screen.0.max(1) as i64, screen.1.max(1) as i64);
+    let space = (
+        (desktop.right - desktop.left - around.0).max(1) as i64,
+        (desktop.bottom - desktop.top - around.1).max(1) as i64,
+    );
+    let is_too_large = screen.0 > space.0 || screen.1 > space.1;
+    let inside = if is_too_large { fit(screen, space) } else { screen };
+    let (width, height) = (inside.0 as i32 + around.0, inside.1 as i32 + around.1);
+    let x = now.0.min(desktop.right - width).max(desktop.left);
+    let y = now.1.min(desktop.bottom - height).max(desktop.top);
+    (x, y, width, height)
 }
 
 /// What the menus of the bar show.
@@ -681,6 +762,15 @@ extern "system" fn screen_proc(window: HWND, message: u32, w: WPARAM, l: LPARAM)
             WM_SIZE => {
                 lay_out(window, &shared);
                 plan_resize(window, &shared);
+                if FIT_LATER.get() && w.0 as u32 == SIZE_RESTORED {
+                    announce_size(window);
+                }
+            }
+            WM_NEW_SIZE => follow_machine(window, &shared),
+            WM_ENTERSIZEMOVE => IN_USERS_HAND.set(true),
+            WM_EXITSIZEMOVE => {
+                IN_USERS_HAND.set(false);
+                announce_size(window);
             }
             WM_CROP => place_gpu_view(window, &shared),
             WM_TIMER if w.0 == RESIZE_TIMER => resize_machine(window, &shared),
@@ -882,5 +972,16 @@ mod tests {
         assert_eq!(screen_for((1367, 771)), (1367, 771));
         assert_eq!(screen_for((200, 900)), (640, 900));
         assert_eq!(screen_for((5120, 1440)), (4095, 1440));
+    }
+
+    #[test]
+    fn the_window_fits_the_screen_and_stays_on_the_desktop() {
+        let desktop = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
+        let place = |screen, now| fitted_place(screen, (16, 80), now, desktop);
+        assert_eq!(place((1024, 768), (100, 50)), (100, 50, 1040, 848));
+        // Moved back when it grows beyond the edge
+        assert_eq!(place((1280, 800), (900, 500)), (624, 160, 1296, 880));
+        // Made smaller with the same proportions, and never beyond the top left corner
+        assert_eq!(place((3840, 1920), (-20, 300)), (0, 8, 1920, 1032));
     }
 }

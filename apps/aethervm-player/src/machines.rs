@@ -12,7 +12,8 @@ use crate::linux_boot::{self, Linux};
 use crate::machine_screen::Screen;
 use crate::manager::start_with_output;
 use aethervm_core::boot::load_linux_bzimage;
-use aethervm_core::{Exit, VirtualMachine};
+use aethervm_core::devices::cd_drive::CdDrive;
+use aethervm_core::{BootDevice, Exit, NetworkCard, VirtualMachine};
 use std::env;
 use std::error::Error;
 use std::fs::{self, File};
@@ -55,24 +56,86 @@ pub enum Start {
 }
 
 impl Start {
+    const NAMES: [(Self, &str); 3] = [
+        (Self::Automatic, "automatic"),
+        (Self::Fast, "fast"),
+        (Self::Firmware, "firmware"),
+    ];
+}
+
+/// How a machine's disk is connected.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DiskType {
+    /// The fastest, but Windows has no driver for it
+    Virtio,
+    /// Known to every system since Windows Vista
+    Sata,
+}
+
+const DISK_TYPES: [(DiskType, &str); 2] = [(DiskType::Virtio, "virtio"), (DiskType::Sata, "sata")];
+const NETWORK_CARDS: [(NetworkCard, &str); 2] =
+    [(NetworkCard::Virtio, "virtio"), (NetworkCard::Intel, "intel")];
+const BOOT_DEVICES: [(BootDevice, &str); 3] =
+    [(BootDevice::Disc, "disc"), (BootDevice::Disk, "disk"), (BootDevice::Network, "network")];
+
+/// Finds the value with a name in the file.
+fn named<T: Copy>(names: &[(T, &str)], name: &str) -> Option<T> {
+    names.iter().find(|known| known.1 == name).map(|known| known.0)
+}
+
+fn name_of<T: PartialEq>(names: &[(T, &'static str)], value: T) -> &'static str {
+    names.iter().find(|known| known.0 == value).map_or("", |known| known.1)
+}
+
+/// Reads an order like "disc, disk". Each device can be in it once.
+fn parse_boot_order(text: &str) -> Option<Vec<BootDevice>> {
+    let mut order = Vec::new();
+    for name in text.split(',') {
+        let device = named(&BOOT_DEVICES, name.trim())?;
+        if order.contains(&device) {
+            return None;
+        }
+        order.push(device);
+    }
+    Some(order)
+}
+
+/// What a machine's network card is connected to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Connection {
+    Off,
+    /// Goes through Windows, hidden from the other devices on the network
+    Shared,
+    /// A device of its own on the network
+    Bridged,
+}
+
+impl Connection {
+    /// "on" is from before there were bridges.
     const NAMES: [(Self, &str); 3] =
-        [(Self::Automatic, "automatic"), (Self::Fast, "fast"), (Self::Firmware, "firmware")];
+        [(Self::Off, "off"), (Self::Shared, "on"), (Self::Bridged, "bridged")];
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
     pub start: Start,
+    /// Where to look for a system. What is not in it is not tried.
+    pub boot_order: Vec<BootDevice>,
     pub cores: u32,
     pub memory_mb: u32,
     /// How large the disk is made at the first start
     pub disk_gb: u32,
+    pub disk_type: DiskType,
     /// The size of the screen when it starts
     pub screen: (u32, u32),
     /// Whether the screen gets the size of the window when the user changes that
     pub follow_window: bool,
     /// The image of the CD or DVD in the drive
     pub disc: Option<PathBuf>,
-    pub network: bool,
+    pub network: Connection,
+    pub network_card: NetworkCard,
+    /// The computer's network card for the bridge, or the one with the internet connection
+    pub adapter: Option<String>,
     /// Whether Linux may draw on this computer's graphics card
     pub gpu: bool,
     /// Whether OpenGL and the desktop use the graphics card too, not only Vulkan. It needs `gpu`,
@@ -84,13 +147,17 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             start: Start::Automatic,
+            boot_order: vec![BootDevice::Disc, BootDevice::Disk],
             cores: 2,
             memory_mb: 2048,
             disk_gb: 20,
+            disk_type: DiskType::Virtio,
             screen: (1280, 800),
             follow_window: true,
             disc: None,
-            network: true,
+            network: Connection::Shared,
+            network_card: NetworkCard::Virtio,
+            adapter: None,
             gpu: false,
             opengl: false,
         }
@@ -118,9 +185,14 @@ impl Config {
             let Some((key, value)) = line.split_once('=') else { continue };
             let value = value.trim();
             match key.trim() {
-                "start" => {
-                    let known = Start::NAMES.iter().find(|known| known.1 == value);
-                    config.start = known.map_or(config.start, |known| known.0);
+                // From before there was a boot order
+                "start" if value == "network" => {
+                    config.start = Start::Firmware;
+                    config.boot_order.insert(0, BootDevice::Network);
+                }
+                "start" => config.start = named(&Start::NAMES, value).unwrap_or(config.start),
+                "boot_order" => {
+                    config.boot_order = parse_boot_order(value).unwrap_or(config.boot_order);
                 }
                 "cores" => {
                     set(&mut config.cores, value, |n| (1..=VirtualMachine::MAX_CPUS).contains(n));
@@ -130,6 +202,9 @@ impl Config {
                     set(&mut config.memory_mb, value, |n| (256..=most).contains(n));
                 }
                 "disk_gb" => set(&mut config.disk_gb, value, |n| (1..=2000).contains(n)),
+                "disk_type" => {
+                    config.disk_type = named(&DISK_TYPES, value).unwrap_or(config.disk_type);
+                }
                 "screen" => {
                     let size = value.split_once('x');
                     let size = size.and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)));
@@ -140,7 +215,14 @@ impl Config {
                 }
                 "follow_window" => config.follow_window = value != "off",
                 "disc" => config.disc = (!value.is_empty()).then(|| value.into()),
-                "network" => config.network = value != "off",
+                "network" => {
+                    config.network = named(&Connection::NAMES, value).unwrap_or(config.network);
+                }
+                "network_card" => {
+                    let card = named(&NETWORK_CARDS, value);
+                    config.network_card = card.unwrap_or(config.network_card);
+                }
+                "adapter" => config.adapter = (!value.is_empty()).then(|| value.into()),
                 "gpu" => config.gpu = value == "on",
                 "opengl" => config.opengl = value == "on",
                 _ => {}
@@ -152,14 +234,21 @@ impl Config {
     fn to_text(&self) -> String {
         let Self { cores, memory_mb, disk_gb, disc, .. } = self;
         let (width, height) = self.screen;
-        let start = Start::NAMES.iter().find(|known| known.0 == self.start).unwrap().1;
+        let start = name_of(&Start::NAMES, self.start);
+        let order: Vec<_> =
+            self.boot_order.iter().map(|&device| name_of(&BOOT_DEVICES, device)).collect();
+        let order = order.join(", ");
+        let disk_type = name_of(&DISK_TYPES, self.disk_type);
+        let card = name_of(&NETWORK_CARDS, self.network_card);
         let disc = disc.as_ref().map(|disc| disc.display().to_string()).unwrap_or_default();
-        let switches = [self.follow_window, self.network, self.gpu, self.opengl];
-        let [follow, network, gpu, opengl] = switches.map(|on| if on { "on" } else { "off" });
+        let network = name_of(&Connection::NAMES, self.network);
+        let adapter = self.adapter.as_deref().unwrap_or_default();
+        let switches = [self.follow_window, self.gpu, self.opengl];
+        let [follow, gpu, opengl] = switches.map(|on| if on { "on" } else { "off" });
         format!(
-            "start = {start}\ncores = {cores}\nmemory_mb = {memory_mb}\ndisk_gb = {disk_gb}\n\
-             screen = {width}x{height}\nfollow_window = {follow}\ndisc = {disc}\n\
-             network = {network}\ngpu = {gpu}\nopengl = {opengl}\n"
+            "start = {start}\nboot_order = {order}\ncores = {cores}\nmemory_mb = {memory_mb}\n\
+             disk_gb = {disk_gb}\ndisk_type = {disk_type}\nscreen = {width}x{height}\nfollow_window = {follow}\ndisc = {disc}\n\
+             network = {network}\nnetwork_card = {card}\nadapter = {adapter}\ngpu = {gpu}\nopengl = {opengl}\n"
         )
     }
 }
@@ -220,21 +309,27 @@ pub fn run(folder: &Path) -> Result<(), Box<dyn Error>> {
     let _lock = androids::lock_soon(folder).map_err(|_| "It is already running.")?;
     let mut config = Config::load(folder);
     let disk = folder.join(androids::DISK);
-    let start_from = |image: &Path| {
-        linux_boot::find(image).map_err(|e| format!("{} cannot be read: {e}", image.display()))
+    let was_installed = linux_boot::has_system(&disk);
+    let linux = match config.start {
+        Start::Firmware => None,
+        _ => match fast_source(&config, &disk, was_installed) {
+            Some(image) => linux_boot::find(image)
+                .map_err(|e| format!("{} cannot be read: {e}", image.display()))?,
+            None => None,
+        },
     };
-    let linux = match &config.disc {
-        _ if config.start == Start::Firmware => None,
-        Some(disc) => start_from(disc)?,
-        None if !disk.exists() => return Err(NO_SYSTEM.into()),
-        None => start_from(&disk)?,
-    };
+    let can_use_network = config.start == Start::Automatic
+        && config.network != Connection::Off
+        && config.boot_order.contains(&BootDevice::Network);
+    let is_empty = config.disc.is_none() && !disk.exists();
+    if config.start != Start::Firmware && is_empty && !can_use_network {
+        return Err(NO_SYSTEM.into());
+    }
     if linux.is_none() && config.start == Start::Fast {
         let missing = "There is no Linux that AetherVM can start by itself. In the settings, under \
                        System, let the machine start with firmware.";
         return Err(missing.into());
     }
-    let was_installed = linux_boot::has_system(&disk);
     // Only now, as its size is final.
     if !disk.exists() {
         disk_image::create_blank(&disk, config.disk_gb as u64 * GB)?;
@@ -245,13 +340,21 @@ pub fn run(folder: &Path) -> Result<(), Box<dyn Error>> {
     if has_firmware {
         install_firmware(&mut vm, folder)?;
     }
-    crate::attach_disk(&mut vm, &disk, false)?;
-    let mut tray = None;
+    let sata_disk = (config.disk_type == DiskType::Sata).then_some(disk.as_path());
+    if sata_disk.is_none() {
+        crate::attach_disk(&mut vm, &disk, false)?;
+    }
+    let mut drive = None;
     if has_firmware {
-        let drive = vm.attach_disc_drive(config.disc.as_deref());
         let name = || config.disc.clone().unwrap_or_default();
-        tray = Some(drive.map_err(|e| format!("{} cannot be read: {e}", name().display()))?);
-    } else if let Some(disc) = &config.disc {
+        let new = CdDrive::new(config.disc.as_deref());
+        drive = Some(new.map_err(|e| format!("{} cannot be read: {e}", name().display()))?);
+    }
+    let tray = drive.as_ref().map(CdDrive::tray);
+    vm.attach_sata(drive, sata_disk)
+        .map_err(|e| format!("cannot open disk {}: {e}", disk.display()))?;
+    vm.set_boot_order(&config.boot_order);
+    if let Some(disc) = config.disc.as_ref().filter(|_| !has_firmware) {
         crate::attach_disk(&mut vm, disc, true)?;
     }
     let screen = Screen::open(config.screen, config.follow_window, folder.into(), tray)?;
@@ -259,8 +362,14 @@ pub fn run(folder: &Path) -> Result<(), Box<dyn Error>> {
     let has_gpu = attach_screen(&mut vm, screen, config.gpu, folder);
     input.connect(vm.attach_keyboard(), vm.attach_mouse());
     vm.attach_rng();
-    if config.network {
-        vm.attach_network_card(true)?;
+    match config.network {
+        Connection::Off => {}
+        Connection::Shared => vm.attach_shared_card(config.network_card)?,
+        Connection::Bridged => {
+            let (card, mac) = (config.network_card, own_mac(folder));
+            let result = vm.attach_bridged_card(card, mac, config.adapter.as_deref());
+            result.map_err(|e| format!("The bridged network does not work: {e}."))?;
+        }
     }
     if let Err(e) = vm.attach_sound_card() {
         eprintln!("[AetherVM] No sound: {e}");
@@ -289,6 +398,25 @@ pub fn run(folder: &Path) -> Result<(), Box<dyn Error>> {
     std::process::exit(0)
 }
 
+/// The image that comes first in the boot order, for the start without firmware. The disk only
+/// counts if there is a system on it. There is none if the network comes earlier, which needs the
+/// firmware.
+fn fast_source<'a>(config: &'a Config, disk: &'a Path, has_system: bool) -> Option<&'a Path> {
+    for device in &config.boot_order {
+        match device {
+            BootDevice::Disc if config.disc.is_some() => return config.disc.as_deref(),
+            BootDevice::Disk if has_system => return Some(disk),
+            BootDevice::Network
+                if config.start == Start::Automatic && config.network != Connection::Off =>
+            {
+                return None;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Puts Linux in the machine's memory, so that it starts right there.
 fn load_linux(
     vm: &VirtualMachine,
@@ -306,6 +434,19 @@ fn load_linux(
     let start = load_linux_bzimage(&vm.memory, &kernel, initrd.as_deref(), &options)?;
     vm.init_long_mode(start.entry_rip, 0x80000, start.boot_params_rsi)?;
     Ok(())
+}
+
+/// An address for a machine's network card. It stays the same, so that a router can always give
+/// the machine the same IP address, and differs from those of other machines.
+fn own_mac(folder: &Path) -> [u8; 6] {
+    let computer = env::var("COMPUTERNAME").unwrap_or_default();
+    let identity = format!("{computer} {}", folder.display()).to_lowercase();
+    // FNV-1a, as the standard library's hashes may change with its version
+    let hash = identity.bytes().fold(0xCBF2_9CE4_8422_2325u64, |hash, byte| {
+        (hash ^ byte as u64).wrapping_mul(0x100_0000_01B3)
+    });
+    let [a, b, c, d, e, ..] = hash.to_be_bytes();
+    [0x02, a, b, c, d, e] // Locally administered
 }
 
 /// Lets the machine start with firmware, which finds the system by itself.
@@ -355,20 +496,52 @@ mod tests {
     fn settings_survive_saving() {
         let config = Config {
             start: Start::Firmware,
+            boot_order: vec![BootDevice::Network, BootDevice::Disk],
             cores: 3,
             memory_mb: 4096,
             disk_gb: 40,
+            disk_type: DiskType::Sata,
             screen: (1920, 1080),
             follow_window: false,
             disc: Some("C:\\My discs\\a=b.iso".into()),
-            network: false,
+            network: Connection::Bridged,
+            network_card: NetworkCard::Intel,
+            adapter: Some("Ethernet 2".into()),
             gpu: true,
             opengl: true,
         };
         assert_eq!(Config::parse(&config.to_text()), config);
         assert_eq!(Config::parse(&Config::default().to_text()), Config::default());
-        let wrong = "cores = 0\nmemory_mb = 999999\nscreen = 5x5\ndisk_gb = x\nnonsense";
+        let wrong = "cores = 0\nmemory_mb = 999999\nscreen = 5x5\ndisk_gb = x\nnonsense\n\
+                     boot_order = disk, disk\ndisk_type = ide";
         assert_eq!(Config::parse(wrong), Config::default());
+        assert_eq!(Config::parse("network = on").network, Connection::Shared);
+        assert_eq!(Config::parse("network = off").network, Connection::Off);
+        let old = Config::parse("start = network");
+        let order = vec![BootDevice::Network, BootDevice::Disc, BootDevice::Disk];
+        assert_eq!((old.start, old.boot_order), (Start::Firmware, order));
+    }
+
+    #[test]
+    fn the_fast_start_follows_the_boot_order() {
+        let (disc, disk) = (Path::new("a.iso"), Path::new("disk"));
+        let mut config = Config { disc: Some(disc.into()), ..Config::default() };
+        assert_eq!(fast_source(&config, disk, true), Some(disc));
+        config.boot_order = vec![BootDevice::Disk, BootDevice::Disc];
+        assert_eq!(fast_source(&config, disk, true), Some(disk));
+        assert_eq!(fast_source(&config, disk, false), Some(disc));
+        config.boot_order.insert(0, BootDevice::Network);
+        assert_eq!(fast_source(&config, disk, true), None);
+        config.start = Start::Fast;
+        assert_eq!(fast_source(&config, disk, true), Some(disk));
+    }
+
+    #[test]
+    fn every_machine_has_its_own_address() {
+        let [one, two] = ["C:\\m\\1", "C:\\m\\2"].map(|folder| own_mac(folder.as_ref()));
+        assert_ne!(one, two);
+        assert_eq!(one, own_mac("c:\\M\\1".as_ref()));
+        assert_eq!(one[0], 2);
     }
 
     #[test]

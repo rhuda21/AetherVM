@@ -1,12 +1,12 @@
-//! A SATA controller (AHCI) with a CD/DVD drive. Every system can use one, also the small programs
-//! on a disc that start it.
+//! A SATA controller (AHCI) with a CD/DVD drive, a hard disk or both. Every system can use one, also
+//! the small programs on a disc that start it.
 
 use super::cd_drive::{CdDrive, COMMAND_SIZE};
+use super::hard_disk::{write_text, Answer, HardDisk, Parts, ERROR_ABORTED};
 use super::pci::{ConfigSpace, Msi, PciDevice};
 use crate::memory::GuestMemory;
 
 const MSI_CAP: usize = 0x80;
-const MSI_ENABLE: u16 = 1;
 const WINDOW_SIZE: u32 = 0x1000;
 
 // Registers of the controller
@@ -20,21 +20,23 @@ const CONTROL_RESET: u32 = 1 << 0;
 const CONTROL_INTERRUPTS: u32 = 1 << 1;
 const CONTROL_AHCI: u32 = 1 << 31;
 
-// Registers of the only port
+/// Where the ports' registers start, and how many bytes each has
 const PORT: u32 = 0x100;
-const LIST: u32 = PORT;
-const LIST_HIGH: u32 = PORT + 0x04;
-const RECEIVED: u32 = PORT + 0x08;
-const RECEIVED_HIGH: u32 = PORT + 0x0C;
-const PORT_STATUS: u32 = PORT + 0x10;
-const PORT_ENABLE: u32 = PORT + 0x14;
-const PORT_COMMAND: u32 = PORT + 0x18;
-const TASK_FILE: u32 = PORT + 0x20;
-const SIGNATURE: u32 = PORT + 0x24;
-const LINK_STATUS: u32 = PORT + 0x28;
-const LINK_CONTROL: u32 = PORT + 0x2C;
-const LINK_ERROR: u32 = PORT + 0x30;
-const ISSUE: u32 = PORT + 0x38;
+const PORT_SIZE: u32 = 0x80;
+
+// Registers of a port
+const LIST: u32 = 0x00;
+const LIST_HIGH: u32 = 0x04;
+const RECEIVED: u32 = 0x08;
+const RECEIVED_HIGH: u32 = 0x0C;
+const PORT_STATUS: u32 = 0x10;
+const PORT_ENABLE: u32 = 0x14;
+const PORT_COMMAND: u32 = 0x18;
+const TASK_FILE: u32 = 0x20;
+const SIGNATURE: u32 = 0x24;
+const LINK_STATUS: u32 = 0x28;
+const LINK_CONTROL: u32 = 0x2C;
+const ISSUE: u32 = 0x38;
 
 const COMMAND_START: u32 = 1 << 0;
 const COMMAND_RECEIVE: u32 = 1 << 4;
@@ -45,6 +47,7 @@ const COMMAND_KEPT: u32 = 0x0F00_0017;
 
 const LINK_UP: u32 = 0x133; // A device, 6 Gbit/s, active
 const DRIVE_SIGNATURE: u32 = 0xEB14_0101;
+const DISK_SIGNATURE: u32 = 0x0000_0101;
 
 // What a port reports
 const GOT_REGISTERS: u32 = 1 << 0;
@@ -53,19 +56,59 @@ const FAILED: u32 = 1 << 30;
 
 const STATUS_READY: u8 = 0x50;
 const STATUS_ERROR: u8 = 0x01;
-const ERROR_ABORTED: u8 = 0x04;
 
 pub struct Ahci {
     config: ConfigSpace,
-    drive: CdDrive,
     control: u32,
     interrupt_status: u32,
-    port: Port,
+    ports: Vec<Port>,
     has_interrupt: bool,
 }
 
-#[derive(Default)]
+/// What is connected to a port.
+pub enum Unit {
+    Drive(CdDrive),
+    Disk(HardDisk),
+}
+
+impl Unit {
+    fn signature(&self) -> u32 {
+        match self {
+            Self::Drive(_) => DRIVE_SIGNATURE,
+            Self::Disk(_) => DISK_SIGNATURE,
+        }
+    }
+
+    /// Carries out a command. Fails with the value for the error register.
+    fn execute(
+        &mut self,
+        command: &[u8; 20],
+        packet: &[u8; COMMAND_SIZE],
+        parts: &Parts,
+        mem: &GuestMemory,
+    ) -> Result<Answer, u8> {
+        let drive = match self {
+            Self::Disk(disk) => return disk.execute(command, parts, mem),
+            Self::Drive(drive) => drive,
+        };
+        match command[2] {
+            0xA0 => {
+                let result = drive.execute(packet).map(Answer::Data);
+                result.map_err(|sense| sense.key << 4 | ERROR_ABORTED)
+            }
+            0xA1 => Ok(Answer::Data(identity())),
+            0xEF | 0x08 | 0xE0..=0xE3 => Ok(Answer::Done(0)), // Settings, reset, sleeping
+            _ => Err(ERROR_ABORTED),
+        }
+    }
+}
+
 struct Port {
+    unit: Unit,
+    registers: Registers,
+}
+
+struct Registers {
     list: u64,
     received: u64,
     status: u32,
@@ -74,42 +117,95 @@ struct Port {
     /// Error and status of the last command
     task_file: u32,
     link_control: u32,
+    /// The commands that wait, one bit for each slot of the list
+    issued: u32,
+    /// The slot of the last command
+    slot: u32,
+    /// After a failure the port waits until the system has stopped and started it.
+    has_failed: bool,
 }
 
-/// Where a command's data goes: address and size of each part
-type Parts = Vec<(u64, u32)>;
+impl Default for Registers {
+    fn default() -> Self {
+        Self {
+            list: 0,
+            received: 0,
+            status: 0,
+            enable: 0,
+            command: 0,
+            task_file: STATUS_READY as u32,
+            link_control: 0,
+            issued: 0,
+            slot: 0,
+            has_failed: false,
+        }
+    }
+}
 
 impl Ahci {
-    pub fn new(drive: CdDrive) -> Self {
+    /// Makes a controller with a port for each unit.
+    pub fn new(units: Vec<Unit>) -> Self {
+        assert!((1..=32).contains(&units.len()));
         let mut config = ConfigSpace::new(0x8086, 0x2922, 0x01_0601);
         config.set_writable(0x04, &0x0406u16.to_le_bytes()); // Memory, bus master, INTx disable
         config.set(0x06, &0x0010u16.to_le_bytes()); // Status: has capability list
         config.set_writable(0x24, &(!(WINDOW_SIZE - 1)).to_le_bytes());
         config.set(0x34, &[MSI_CAP as u8]);
         config.set_writable(0x3C, &[0xFF]);
-        config.set(MSI_CAP, &[0x05, 0, 0x80, 0]); // One message with a 64-bit address
-        config.set_writable(MSI_CAP + 2, &[MSI_ENABLE as u8]);
-        config.set_writable(MSI_CAP + 4, &[0xFC, 0xFF, 0xFF, 0xFF]);
-        config.set_writable(MSI_CAP + 8, &[0xFF; 6]);
+        config.add_msi(MSI_CAP, 0);
+        let ports = units.into_iter().map(|unit| Port { unit, registers: Registers::default() });
         Self {
             config,
-            drive,
             control: CONTROL_AHCI,
             interrupt_status: 0,
-            port: Port { task_file: STATUS_READY as u32, ..Port::default() },
+            ports: ports.collect(),
             has_interrupt: false,
         }
     }
 
     fn read_register(&self, register: u32) -> u32 {
-        let port = &self.port;
+        let last_port = self.ports.len() as u32 - 1;
         match register {
-            // 64-bit addresses, 6 Gbit/s, AHCI only, 32 commands at once, 1 port
-            CAPABILITIES => 1 << 31 | 3 << 20 | 1 << 18 | 31 << 8,
+            // 64-bit addresses, 6 Gbit/s, AHCI only, 32 commands at once
+            CAPABILITIES => 1 << 31 | 3 << 20 | 1 << 18 | 31 << 8 | last_port,
             CONTROL => self.control,
             INTERRUPT_STATUS => self.interrupt_status,
-            PORTS => 1,
+            PORTS => (2 << last_port) - 1,
             VERSION => 0x0001_0300,
+            PORT.. => {
+                let port = self.ports.get(((register - PORT) / PORT_SIZE) as usize);
+                port.map_or(0, |port| port.read(register % PORT_SIZE))
+            }
+            _ => 0,
+        }
+    }
+
+    fn write_register(&mut self, register: u32, val: u32, mem: &GuestMemory) {
+        match register {
+            CONTROL if val & CONTROL_RESET != 0 => {
+                self.control = CONTROL_AHCI;
+                self.interrupt_status = 0;
+                self.ports.iter_mut().for_each(|port| port.registers = Registers::default());
+            }
+            CONTROL => self.control = CONTROL_AHCI | val & CONTROL_INTERRUPTS,
+            INTERRUPT_STATUS => self.interrupt_status &= !val,
+            PORT.. => {
+                let index = (register - PORT) / PORT_SIZE;
+                let Some(port) = self.ports.get_mut(index as usize) else { return };
+                if port.write(register % PORT_SIZE, val, mem) {
+                    self.interrupt_status |= 1 << index;
+                    self.has_interrupt |= self.control & CONTROL_INTERRUPTS != 0;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Port {
+    fn read(&self, register: u32) -> u32 {
+        let port = &self.registers;
+        match register {
             LIST => port.list as u32,
             LIST_HIGH => (port.list >> 32) as u32,
             RECEIVED => port.received as u32,
@@ -120,125 +216,135 @@ impl Ahci {
                 let starts = port.command & COMMAND_START != 0;
                 let receives = port.command & COMMAND_RECEIVE != 0;
                 port.command
+                    | port.slot << 8
                     | if starts { COMMAND_RUNS } else { 0 }
                     | if receives { COMMAND_RECEIVES } else { 0 }
             }
             TASK_FILE => port.task_file,
-            SIGNATURE => DRIVE_SIGNATURE,
+            SIGNATURE => self.unit.signature(),
             LINK_STATUS if port.link_control & 0xF == 0 => LINK_UP,
             LINK_CONTROL => port.link_control,
-            _ => 0, // Includes the commands under way: each is finished at once
+            ISSUE => port.issued, // Each is finished at once, so these failed or came after that.
+            _ => 0,
         }
     }
 
-    fn write_register(&mut self, register: u32, val: u32, mem: &GuestMemory) {
+    /// Returns whether there is something the system wants to be interrupted for.
+    fn write(&mut self, register: u32, val: u32, mem: &GuestMemory) -> bool {
         let low = |old: u64, val: u32| old & !0xFFFF_FFFF | val as u64;
         let high = |old: u64, val: u32| old & 0xFFFF_FFFF | (val as u64) << 32;
-        let port = &mut self.port;
+        let port = &mut self.registers;
         match register {
-            CONTROL if val & CONTROL_RESET != 0 => {
-                self.control = CONTROL_AHCI;
-                self.interrupt_status = 0;
-                self.port = Port { task_file: STATUS_READY as u32, ..Port::default() };
-            }
-            CONTROL => self.control = CONTROL_AHCI | val & CONTROL_INTERRUPTS,
-            INTERRUPT_STATUS => self.interrupt_status &= !val,
             LIST => port.list = low(port.list, val & !0x3FF),
             LIST_HIGH => port.list = high(port.list, val),
             RECEIVED => port.received = low(port.received, val & !0xFF),
             RECEIVED_HIGH => port.received = high(port.received, val),
             PORT_STATUS => port.status &= !val,
             PORT_ENABLE => port.enable = val,
-            PORT_COMMAND => port.command = val & COMMAND_KEPT,
+            PORT_COMMAND => {
+                port.command = val & COMMAND_KEPT;
+                if val & COMMAND_START == 0 {
+                    (port.issued, port.slot, port.has_failed) = (0, 0, false);
+                }
+            }
             LINK_CONTROL => {
                 if port.link_control & 0xF != 0 && val & 0xF == 0 {
                     port.task_file = STATUS_READY as u32;
                 }
                 port.link_control = val;
             }
-            LINK_ERROR => {}
             ISSUE if port.command & COMMAND_START != 0 => {
-                for slot in (0..32).filter(|slot| val & 1 << slot != 0) {
-                    self.run(slot, mem);
+                port.issued |= val;
+                let mut events = 0;
+                while self.registers.issued != 0 && !self.registers.has_failed {
+                    self.registers.slot = self.registers.issued.trailing_zeros();
+                    events |= self.run(self.registers.slot, mem);
+                    if events & FAILED != 0 {
+                        self.registers.has_failed = true;
+                    } else {
+                        self.registers.issued &= !(1 << self.registers.slot);
+                    }
                 }
+                self.registers.status |= events;
+                return events & self.registers.enable != 0;
             }
             _ => {}
         }
+        false
     }
 
-    /// Carries out the command in a slot of the list.
-    fn run(&mut self, slot: u64, mem: &GuestMemory) {
-        let header = self.port.list + slot * 32;
+    /// Carries out the command in a slot of the list, and returns what there is to report.
+    fn run(&mut self, slot: u32, mem: &GuestMemory) -> u32 {
+        let header = self.registers.list + slot as u64 * 32;
         let Some((command, packet, parts)) = read_command(header, mem) else {
-            eprintln!("[AetherVM] A command for the disc drive is not in memory.");
-            return self.report(FAILED);
+            eprintln!("[AetherVM] A command for a SATA drive is not in memory.");
+            return FAILED;
         };
         const IS_COMMAND: u8 = 0x80;
         if command[1] & IS_COMMAND == 0 {
             // Only used to reset the drive, which then introduces itself.
-            return self.finish(mem, 1, 0);
+            return self.finish(mem, 1, 0, None);
         }
-        // The error register, or the data
-        let result = match command[2] {
-            0xA0 => {
-                self.drive.execute(&packet).map_err(|sense| sense.key << 4 | ERROR_ABORTED)
-            }
-            0xA1 => Ok(identity()),
-            0xEF | 0x08 | 0xE0..=0xE3 => Ok(Vec::new()), // Settings, reset, sleeping
-            _ => Err(ERROR_ABORTED),
-        };
+        let result = self.unit.execute(&command, &packet, &parts, mem);
+        let moved = |count: u32| mem.write_u32(header as usize + 4, count);
         match result {
-            Ok(data) => {
+            Ok(Answer::Data(data)) => {
                 let count = write_parts(&parts, &data, mem);
-                mem.write_u32(header as usize + 4, count);
-                if !data.is_empty() {
-                    self.send_data_setup(mem, count);
-                }
-                self.finish(mem, 0, 0);
+                moved(count);
+                let events = if data.is_empty() { 0 } else { self.send_data_setup(mem, count) };
+                events | self.finish(mem, 0, 0, Some(0))
+            }
+            Ok(Answer::Moved(count)) => {
+                moved(count);
+                self.finish(mem, 0, 0, Some(0))
+            }
+            Ok(Answer::Done(sectors)) => {
+                moved(0);
+                self.finish(mem, 0, 0, Some(sectors))
             }
             Err(error) => {
-                mem.write_u32(header as usize + 4, 0);
-                self.finish(mem, error, STATUS_ERROR);
+                moved(0);
+                self.finish(mem, error, STATUS_ERROR, Some(0))
             }
         }
     }
 
     /// Tells that data has come.
-    fn send_data_setup(&mut self, mem: &GuestMemory, count: u32) {
+    fn send_data_setup(&self, mem: &GuestMemory, count: u32) -> u32 {
         let mut message = [0; 20];
         (message[0], message[1], message[2]) = (0x5F, 0x60, STATUS_READY | 0x08);
         message[15] = STATUS_READY;
         message[16..18].copy_from_slice(&(count as u16).to_le_bytes());
         self.send(mem, 0x20, &message);
-        self.report(GOT_DATA);
+        GOT_DATA
     }
 
-    /// Tells that a command has ended.
-    fn finish(&mut self, mem: &GuestMemory, error: u8, status: u8) {
+    /// Tells that a command has ended, with a value for the number of sectors, or that the drive
+    /// was reset.
+    fn finish(&mut self, mem: &GuestMemory, error: u8, status: u8, sectors: Option<u8>) -> u32 {
         let status = STATUS_READY | status;
-        self.port.task_file = (error as u32) << 8 | status as u32;
+        self.registers.task_file = (error as u32) << 8 | status as u32;
         let mut message = [0; 20];
         (message[0], message[1], message[2], message[3]) = (0x34, 0x40, status, error);
-        let [count, low, middle, high] = DRIVE_SIGNATURE.to_le_bytes();
-        (message[4], message[5], message[6]) = (low, middle, high);
-        message[12] = if error == 0 { 3 } else { count }; // 3: no more data
+        let [count, low, middle, high] = self.unit.signature().to_le_bytes();
+        let is_drive = matches!(self.unit, Unit::Drive(_));
+        if is_drive || sectors.is_none() {
+            (message[4], message[5], message[6]) = (low, middle, high);
+        }
+        message[12] = match sectors {
+            Some(_) if is_drive => 3, // No more data
+            Some(sectors) => sectors,
+            None => count,
+        };
         self.send(mem, 0x40, &message);
-        self.report(GOT_REGISTERS | if status & STATUS_ERROR != 0 { FAILED } else { 0 });
+        GOT_REGISTERS | if status & STATUS_ERROR != 0 { FAILED } else { 0 }
     }
 
     fn send(&self, mem: &GuestMemory, offset: u64, message: &[u8]) {
-        let address = self.port.received + offset;
-        let receives = self.port.command & COMMAND_RECEIVE != 0;
+        let address = self.registers.received + offset;
+        let receives = self.registers.command & COMMAND_RECEIVE != 0;
         if receives && mem.contains(address, message.len() as u64) {
             mem.write_bytes(address as usize, message);
-        }
-    }
-
-    fn report(&mut self, events: u32) {
-        self.port.status |= events;
-        if events & self.port.enable != 0 {
-            self.interrupt_status |= 1;
-            self.has_interrupt |= self.control & CONTROL_INTERRUPTS != 0;
         }
     }
 }
@@ -281,18 +387,12 @@ fn write_parts(parts: &Parts, data: &[u8], mem: &GuestMemory) -> u32 {
     (data.len() - rest.len()) as u32
 }
 
-/// What the drive says about itself. Texts have the letters of each pair swapped.
+/// What the disc drive says about itself.
 fn identity() -> Vec<u8> {
     let mut words = [0u16; 256];
-    let mut text = |at: usize, text: &str, len: usize| {
-        let padded = format!("{text:len$}");
-        for (word, pair) in words[at..].iter_mut().zip(padded.as_bytes().chunks(2)) {
-            *word = u16::from_be_bytes([pair[0], pair[1]]);
-        }
-    };
-    text(10, "1", 20);
-    text(23, "1.0", 8);
-    text(27, "AetherVM DVD Drive", 40);
+    write_text(&mut words[10..20], "1");
+    write_text(&mut words[23..27], "1.0");
+    write_text(&mut words[27..47], "AetherVM DVD Drive");
     words[0] = 0x8580; // A disc drive with removable discs, 12-byte commands
     words[49] = 0x0300; // Can write to memory itself
     words[53] = 0x0006;
@@ -347,14 +447,7 @@ impl PciDevice for Ahci {
     fn poll(&mut self, _mem: &GuestMemory) {}
 
     fn take_msi(&mut self) -> Option<Msi> {
-        if !std::mem::take(&mut self.has_interrupt) {
-            return None;
-        }
-        let is_on = self.config.read_u16(MSI_CAP + 2) & MSI_ENABLE != 0;
-        is_on.then(|| Msi {
-            address: self.config.read_u32(MSI_CAP + 4),
-            data: self.config.read_u16(MSI_CAP + 12) as u32,
-        })
+        std::mem::take(&mut self.has_interrupt).then(|| self.config.msi(MSI_CAP)).flatten()
     }
 }
 
@@ -366,14 +459,14 @@ mod tests {
     fn a_command_brings_data_and_an_interrupt() {
         let image = std::env::temp_dir().join(format!("aethervm sata {}", std::process::id()));
         std::fs::write(&image, vec![7; 4096]).unwrap();
-        let mut ahci = Ahci::new(CdDrive::new(Some(&image)).unwrap());
+        let mut ahci = Ahci::new(vec![Unit::Drive(CdDrive::new(Some(&image)).unwrap())]);
         let mem = GuestMemory::for_tests(0x10000);
         let mut set = |register, val| ahci.write(register, 4, val, &mem);
-        set(LIST, 0x1000);
-        set(RECEIVED, 0x2000);
-        set(PORT_ENABLE, GOT_REGISTERS as u64);
+        set(PORT + LIST, 0x1000);
+        set(PORT + RECEIVED, 0x2000);
+        set(PORT + PORT_ENABLE, GOT_REGISTERS as u64);
         set(CONTROL, CONTROL_INTERRUPTS as u64);
-        set(PORT_COMMAND, (COMMAND_START | COMMAND_RECEIVE) as u64);
+        set(PORT + PORT_COMMAND, (COMMAND_START | COMMAND_RECEIVE) as u64);
         // Slot 1: read one sector from the disc into two places.
         mem.write_u32(0x1020, 2 << 16 | 1 << 5 | 5);
         mem.write_u64(0x1028, 0x3000);
@@ -383,12 +476,43 @@ mod tests {
             mem.write_u64(part, address);
             mem.write_u32(part + 12, size - 1);
         }
-        set(ISSUE, 2);
+        set(PORT + ISSUE, 2);
         assert_eq!((mem.read_u32(0x1024), mem.read_u32(0x51FC)), (2048, 0x0707_0707));
         assert_eq!((mem.read_u32(0x4200), mem.read_u16(0x2040)), (0, 0x4034));
         assert!(ahci.has_interrupt);
-        assert_eq!(ahci.read(ISSUE, 4), 0);
-        assert_eq!(ahci.read(TASK_FILE, 1) as u8, STATUS_READY);
+        assert_eq!(ahci.read(PORT + ISSUE, 4), 0);
+        assert_eq!(ahci.read(PORT + TASK_FILE, 1) as u8, STATUS_READY);
+        std::fs::remove_file(image).unwrap();
+    }
+
+    #[test]
+    fn a_disk_keeps_what_is_written_and_stops_after_a_failure() {
+        let image = std::env::temp_dir().join(format!("aethervm disk {}", std::process::id()));
+        std::fs::write(&image, vec![0; 512 * 8]).unwrap();
+        let mut ahci = Ahci::new(vec![Unit::Disk(HardDisk::open(&image).unwrap())]);
+        let mem = GuestMemory::for_tests(0x10000);
+        ahci.write(PORT + LIST, 4, 0x1000, &mem);
+        ahci.write(PORT + PORT_COMMAND, 4, COMMAND_START as u64, &mem);
+        // Slot 0 writes sector 2, slot 1 reads it, slot 2 reads behind the end.
+        for (slot, command, sector, address) in
+            [(0, 0x35, 2, 0x8000), (1, 0x25, 2, 0x9000), (2, 0x25, 8, 0x9000)]
+        {
+            let (header, table) = (0x1000 + slot * 32, 0x3000 + slot * 0x100);
+            mem.write_u32(header, 1 << 16 | 5);
+            mem.write_u64(header + 8, table as u64);
+            mem.write_bytes(table, &[0x27, 0x80, command, 0, sector, 0, 0, 0x40, 0, 0, 0, 0, 1, 0]);
+            mem.write_u64(table + 0x80, address);
+            mem.write_u32(table + 0x8C, 511);
+        }
+        mem.write_bytes(0x8000, &[9; 512]);
+        ahci.write(PORT + ISSUE, 4, 0b111, &mem);
+        assert_eq!((mem.read_u32(0x91FC), mem.read_u32(0x1024)), (0x0909_0909, 512));
+        assert_eq!(ahci.read(PORT + ISSUE, 4), 0b100);
+        assert_eq!(ahci.read(PORT + TASK_FILE, 4), 0x1051);
+        ahci.write(PORT + PORT_COMMAND, 4, 0, &mem);
+        assert_eq!(ahci.read(PORT + ISSUE, 4), 0);
+        drop(ahci);
+        assert_eq!(std::fs::read(&image).unwrap()[1024..1536], [9; 512]);
         std::fs::remove_file(image).unwrap();
     }
 }

@@ -16,6 +16,7 @@ pub const SHARED_MEMORY_SIZE: u64 = 0x2_0000_0000;
 const CONFIG_ADDRESS: u16 = 0xCF8;
 const CONFIG_DATA: u16 = 0xCFC;
 const SLOT_COUNT: usize = 32;
+const MSI_ENABLE: u16 = 1;
 /// Where a PC with Intel's Q35 board keeps the settings of all PCI devices in memory, and how much
 /// that is.
 const Q35_CONFIG_BASE: u64 = 0xE000_0000;
@@ -65,6 +66,21 @@ impl ConfigSpace {
         u32::from_le_bytes(self.data[offset..offset + 4].try_into().unwrap())
     }
 
+    /// Adds the ability to send one kind of interrupt as a message. `next` is where the next ability
+    /// is described, or 0.
+    pub fn add_msi(&mut self, at: usize, next: u8) {
+        self.set(at, &[0x05, next, 0x80, 0]); // One message with a 64-bit address
+        self.set_writable(at + 2, &[MSI_ENABLE as u8]);
+        self.set_writable(at + 4, &[0xFC, 0xFF, 0xFF, 0xFF]);
+        self.set_writable(at + 8, &[0xFF; 6]);
+    }
+
+    /// The interrupt from `add_msi`, if the guest has switched it on.
+    pub fn msi(&self, at: usize) -> Option<Msi> {
+        (self.read_u16(at + 2) & MSI_ENABLE != 0)
+            .then(|| Msi { address: self.read_u32(at + 4), data: self.read_u16(at + 12) as u32 })
+    }
+
     fn read_byte(&self, offset: usize) -> u8 {
         self.data[offset]
     }
@@ -98,6 +114,8 @@ pub struct PciBus {
     /// The part of a Q35 board that connects old devices, if this is one
     isa_bridge: Option<Mutex<ConfigSpace>>,
     slots: Vec<Slot>,
+    /// Where the next device's window can be
+    next_window: u32,
     sink: MsiSink,
 }
 
@@ -135,6 +153,7 @@ impl PciBus {
             host_bridge: Mutex::new(ConfigSpace::new(0x1B36, 0x0008, 0x06_0000)),
             isa_bridge: None,
             slots: Vec::new(),
+            next_window: MMIO_BASE,
             sink,
         }
     }
@@ -158,9 +177,8 @@ impl PciBus {
         self.isa_bridge = Some(Mutex::new(isa_bridge));
     }
 
-    /// Plugs `device` into the next free slot and assigns its BAR.
-    /// If there is a `doorbell`, new buffers only ring it, and `poll` handles them.
-    /// Attaches a device to the next free slot, whose number it returns.
+    /// Plugs `device` into the next free slot, whose number it returns, and assigns its BAR.
+    /// If there is a `doorbell`, new virtio buffers only ring it, and `poll` handles them.
     pub fn attach(
         &mut self,
         device: impl PciDevice + 'static,
@@ -186,7 +204,9 @@ impl PciBus {
         doorbell: Option<Waker>,
     ) {
         let window_size = device.window_size();
-        device.set_window(MMIO_BASE + self.slots.len() as u32 * window_size);
+        let window = self.next_window.next_multiple_of(window_size);
+        self.next_window = window + window_size;
+        device.set_window(window);
         let device: Mutex<Box<dyn PciDevice>> = Mutex::new(Box::new(device));
         let bar = AtomicU32::new(UNMAPPED);
         self.slots.push(Slot { location, window_size, bar, device, doorbell });

@@ -1,9 +1,11 @@
 pub(crate) mod ahci;
 pub mod cd_drive;
+pub(crate) mod e1000e;
 mod edid;
 pub(crate) mod gfxstream;
 pub(crate) mod flash;
 pub(crate) mod fw_cfg;
+pub(crate) mod hard_disk;
 pub mod ioapic;
 pub mod pci;
 pub(crate) mod ps2;

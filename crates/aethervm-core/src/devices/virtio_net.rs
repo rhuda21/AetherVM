@@ -32,6 +32,10 @@ pub trait Network: Send + Sync {
     fn receive(&self, frame: Vec<u8>);
     /// The network card is gone.
     fn disconnect(&self);
+    /// Whether the guest may leave checksums and the cutting up of TCP segments to `receive`.
+    fn finishes_frames(&self) -> bool {
+        true
+    }
 }
 
 /// Tells the guest's driver how to cut up a long TCP segment. The frame must carry IPv4 and TCP
@@ -88,7 +92,7 @@ impl Cable {
         self.frames.lock().unwrap().len()
     }
 
-    #[cfg(test)]
+    /// Takes the next frame for a card that does not know the long segments.
     pub fn take(&self) -> Option<Vec<u8>> {
         self.frames.lock().unwrap().pop_front().map(|(_, frame)| frame)
     }
@@ -173,7 +177,11 @@ impl VirtioDevice for VirtioNet {
     }
 
     fn features(&self) -> u64 {
-        F_CSUM | F_GUEST_CSUM | F_MAC | F_GUEST_TSO4 | F_HOST_TSO4 | F_STATUS
+        let always = F_MAC | F_STATUS;
+        if self.network.as_ref().is_some_and(|network| !network.finishes_frames()) {
+            return always;
+        }
+        always | F_CSUM | F_GUEST_CSUM | F_GUEST_TSO4 | F_HOST_TSO4
     }
 
     fn accept_features(&mut self, features: u64) {

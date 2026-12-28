@@ -6,7 +6,7 @@ use crate::androids;
 use crate::fluent::{self, Align, Canvas, Font, Look, RADIUS, Rect, Theme};
 use crate::machine_screen::{WM_SHUT_DOWN, WM_SWITCH_OFF};
 use crate::machine_settings::{self, SECTIONS, Section, Subject};
-use crate::machines::{self, Config};
+use crate::machines::{self, Config, DiskType};
 use crate::manager::{bring_to_front, start_program, to_pixels, window_of};
 use crate::settings;
 use crate::settings_window;
@@ -134,6 +134,7 @@ impl Machine {
                 ("Memory", machine_settings::memory_text(config.memory_mb)),
                 ("Processor", machine_settings::cores_text(config.cores)),
                 ("Start with", machine_settings::start_text(config.start)),
+                ("Boot order", machine_settings::boot_order_text(&config.boot_order)),
             ],
             Section::Display => {
                 let acceleration = match (config.gpu, config.opengl) {
@@ -150,12 +151,18 @@ impl Machine {
                     ("3D acceleration", acceleration.into()),
                 ]
             }
-            Section::Storage => vec![
-                ("Disc", machine_settings::disc_text(config.disc.as_deref())),
-                ("Disk", machine_settings::disk_text(config.disk_gb, self.disk)),
-            ],
+            Section::Storage => {
+                let mut disk = machine_settings::disk_text(config.disk_gb, self.disk);
+                if config.disk_type == DiskType::Sata {
+                    disk += ", SATA";
+                }
+                vec![
+                    ("Disc", machine_settings::disc_text(config.disc.as_deref())),
+                    ("Disk", disk),
+                ]
+            }
             Section::Network => {
-                vec![("Internet", if config.network { "On" } else { "Off" }.into())]
+                vec![("Connection", machine_settings::network_text(config))]
             }
         }
     }

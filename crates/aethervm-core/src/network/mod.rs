@@ -4,7 +4,10 @@
 //! guest's connections here and continues it with an ordinary socket on the host. Only IPv4 is
 //! supported, and services on the host's own loopback interface are out of reach.
 
+pub mod bridge;
+pub(crate) mod offload;
 mod packet;
+mod pcap;
 mod sys;
 mod tcp;
 

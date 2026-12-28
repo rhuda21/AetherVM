@@ -1,12 +1,16 @@
 //! Windows networking calls that the standard library lacks.
 
+use std::ffi::OsString;
 use std::io;
-use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
+use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::{AsRawSocket, FromRawSocket};
+use std::path::PathBuf;
 use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS};
 use windows::Win32::NetworkManagement::IpHelper::*;
 use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows::Win32::Networking::WinSock::*;
+use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 
 /// Starts connecting without waiting for the result. The stream becomes writable or fails later.
 /// The standard library must have opened a socket before.
@@ -76,33 +80,104 @@ impl Poll {
     }
 }
 
-/// The DNS server Windows uses, which can change when the computer changes networks.
-pub fn dns_server() -> Option<SocketAddr> {
-    let flags = GAA_FLAG_INCLUDE_GATEWAYS
-        | GAA_FLAG_SKIP_ANYCAST
-        | GAA_FLAG_SKIP_MULTICAST
-        | GAA_FLAG_SKIP_FRIENDLY_NAME;
-    let mut size = 16 * 1024u32;
-    let mut buffer: Vec<u64>;
-    loop {
-        buffer = vec![0; size.div_ceil(8) as usize];
-        let list = buffer.as_mut_ptr().cast();
-        let result = unsafe {
-            GetAdaptersAddresses(AF_UNSPEC.0 as u32, flags, None, Some(list), &mut size)
-        };
-        if result == ERROR_SUCCESS.0 {
-            break;
-        }
-        if result != ERROR_BUFFER_OVERFLOW.0 {
-            return None;
+/// Windows' list of network cards. Its entries all lie in the buffer.
+struct AdapterList(Vec<u64>);
+
+impl AdapterList {
+    fn new() -> Option<Self> {
+        let flags = GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST;
+        let mut size = 16 * 1024u32;
+        loop {
+            let mut buffer = vec![0u64; size.div_ceil(8) as usize];
+            let list = buffer.as_mut_ptr().cast();
+            let result = unsafe {
+                GetAdaptersAddresses(AF_UNSPEC.0 as u32, flags, None, Some(list), &mut size)
+            };
+            if result == ERROR_SUCCESS.0 {
+                return Some(Self(buffer));
+            }
+            if result != ERROR_BUFFER_OVERFLOW.0 {
+                return None;
+            }
         }
     }
 
+    fn iter(&self) -> impl Iterator<Item = &IP_ADAPTER_ADDRESSES_LH> {
+        let first = unsafe { self.0.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>().as_ref() };
+        std::iter::successors(first, |adapter| unsafe { adapter.Next.as_ref() })
+    }
+}
+
+/// A network card of the computer.
+#[derive(Clone)]
+pub struct Adapter {
+    /// As in `{01234567-...}`
+    pub id: String,
+    /// As the user sees it in Windows
+    pub name: String,
+    pub mac: [u8; 6],
+    pub is_wifi: bool,
+    pub has_gateway: bool,
+    pub addresses: Vec<Ipv4Addr>,
+}
+
+/// The Ethernet and Wi-Fi cards, the one Windows prefers first.
+pub fn adapters() -> Vec<Adapter> {
+    let Some(list) = AdapterList::new() else { return Vec::new() };
+    let mut found = Vec::new();
+    for adapter in list.iter() {
+        let kind = adapter.IfType;
+        if ![IF_TYPE_ETHERNET_CSMACD, IF_TYPE_IEEE80211].contains(&kind)
+            || adapter.PhysicalAddressLength != 6
+        {
+            continue;
+        }
+        let (id, name, about) = unsafe {
+            let id = adapter.AdapterName.to_string();
+            (id, adapter.FriendlyName.to_string(), adapter.Description.to_string())
+        };
+        let (Ok(id), Ok(name), Ok(about)) = (id, name, about) else { continue };
+        // These only serve Windows itself.
+        if about.contains("Wi-Fi Direct") || about.contains("Bluetooth") {
+            continue;
+        }
+        let mut addresses = Vec::new();
+        let mut entry = adapter.FirstUnicastAddress;
+        while let Some(address) = unsafe { entry.as_ref() } {
+            entry = address.Next;
+            if let Some(SocketAddr::V4(v4)) = unsafe { socket_address(&address.Address) } {
+                addresses.push(*v4.ip());
+            }
+        }
+        let is_up = adapter.OperStatus == IfOperStatusUp;
+        let metric = adapter.Ipv4Metric;
+        let has_gateway = is_up && !adapter.FirstGatewayAddress.is_null();
+        let adapter = Adapter {
+            id,
+            name,
+            mac: adapter.PhysicalAddress[..6].try_into().unwrap(),
+            is_wifi: kind == IF_TYPE_IEEE80211,
+            has_gateway,
+            addresses,
+        };
+        found.push(((!has_gateway, !is_up, metric), adapter));
+    }
+    found.sort_by_key(|(rank, _)| *rank);
+    found.into_iter().map(|(_, adapter)| adapter).collect()
+}
+
+/// Windows' folder for libraries.
+pub fn system_directory() -> Option<PathBuf> {
+    let mut path = [0u16; 260];
+    let len = unsafe { GetSystemDirectoryW(Some(&mut path)) } as usize;
+    (1..path.len()).contains(&len).then(|| OsString::from_wide(&path[..len]).into())
+}
+
+/// The DNS server Windows uses, which can change when the computer changes networks.
+pub fn dns_server() -> Option<SocketAddr> {
+    let list = AdapterList::new()?;
     let mut best: Option<((bool, u32, bool), SocketAddr)> = None;
-    let mut next = buffer.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
-    // The list's entries all lie in `buffer`.
-    while let Some(adapter) = unsafe { next.as_ref() } {
-        next = adapter.Next;
+    for adapter in list.iter() {
         if adapter.OperStatus != IfOperStatusUp {
             continue;
         }
@@ -122,7 +197,7 @@ pub fn dns_server() -> Option<SocketAddr> {
     best.map(|(_, address)| address)
 }
 
-/// Reads a DNS server's address, with port 53.
+/// Reads an address, with the port for DNS servers.
 unsafe fn socket_address(address: &SOCKET_ADDRESS) -> Option<SocketAddr> {
     const DNS_PORT: u16 = 53;
     let generic = address.lpSockaddr.as_ref()?;

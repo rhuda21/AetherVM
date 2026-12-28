@@ -15,9 +15,11 @@ pub type Result<T> = windows::core::Result<T>;
 use cpu::Vcpu;
 use devices::flash::Flash;
 use devices::fw_cfg::FwCfg;
+use devices::hard_disk::HardDisk;
 use devices::pci::PciBus;
-use devices::ahci::Ahci;
-use devices::cd_drive::{CdDrive, DiscTray};
+use devices::ahci::{Ahci, Unit};
+use devices::cd_drive::CdDrive;
+use devices::e1000e::E1000e;
 use devices::ps2::Ps2Keyboard;
 use devices::virtio_blk::VirtioBlk;
 use devices::virtio_console::{ConsoleInput, VirtioConsole};
@@ -25,7 +27,7 @@ use devices::gfxstream::Gfxstream;
 use devices::virtio_gpu::{Display, VirtioGpu};
 use devices::virtio_gpu_3d::VirtioGpu3d;
 use devices::virtio_input::{Keyboard, Mouse, Touchscreen, VirtioInput};
-use devices::virtio_net::{Cable, VirtioNet};
+use devices::virtio_net::{Cable, Network, VirtioNet};
 use devices::virtio_pci::{VirtioDevice, VirtioPci};
 use devices::virtio_rng::VirtioRng;
 use devices::virtio_snd::{Playback, VirtioSnd};
@@ -33,6 +35,7 @@ use devices::vmware::HostClocks;
 use machine::{FirmwareDevices, Machine};
 pub use machine::Exit;
 use memory::GuestMemory;
+pub use network::bridge::{adapters as network_adapters, is_available as can_bridge};
 pub use network::GuestNetwork;
 use std::io::Write;
 use std::path::Path;
@@ -47,6 +50,27 @@ const PD_BASE_ADDR: usize = 0xB000;
 /// How long the firmware waits for a key that opens its menu, in milliseconds
 const FIRMWARE_WAIT: u16 = 1000;
 
+/// The speed of the APIC timers that OVMF is built for
+const FIRMWARE_APIC_HZ: u64 = 1_000_000_000;
+
+/// Where the firmware can look for a system.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BootDevice {
+    Disc,
+    Disk,
+    /// A PXE server
+    Network,
+}
+
+/// The kinds of network cards.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NetworkCard {
+    /// The fastest, but not every system has a driver for it
+    Virtio,
+    /// An Intel 82574L, which Windows 10 and 11 know
+    Intel,
+}
+
 /// What starts the machine if it is not started inside a kernel
 struct Firmware {
     flash: Mutex<Flash>,
@@ -60,8 +84,10 @@ pub struct VirtualMachine {
     pci: PciBus,
     pub memory: GuestMemory,
     firmware: Option<Firmware>,
-    /// The disks and discs in the order the firmware should try them, by their place
-    start_order: Vec<String>,
+    /// The kinds of devices in the order the firmware should try them
+    boot_order: Vec<BootDevice>,
+    /// The devices it can start from, by their place
+    boot_places: Vec<(BootDevice, String)>,
     clocks: HostClocks,
     wake_queue: Arc<WakeQueue>,
     /// Queues of the devices that have their own thread.
@@ -122,7 +148,19 @@ impl VirtualMachine {
             // 4. Present the VMware CPUID leaves. Guests then ask for the TSC and APIC timer
             //    frequencies through the VMware backdoor port (see devices/vmware.rs), which they
             //    need because there is no PIT or HPET to calibrate against.
-            let clocks = HostClocks::query()?;
+            let mut clocks = HostClocks::query()?;
+            // The firmware does not ask, and takes this speed for granted. With Windows' usual
+            // 200 MHz all its waiting takes five times as long.
+            let speed = WHV_PARTITION_PROPERTY { InterruptClockFrequency: FIRMWARE_APIC_HZ };
+            let result = WHvSetPartitionProperty(
+                partition,
+                WHvPartitionPropertyCodeInterruptClockFrequency,
+                &speed as *const _ as *const _,
+                std::mem::size_of::<u64>() as u32,
+            );
+            if result.is_ok() {
+                clocks.apic_hz = FIRMWARE_APIC_HZ;
+            }
             let cpuid_results = [
                 WHV_X64_CPUID_RESULT {
                     Function: 0x4000_0000,
@@ -161,7 +199,8 @@ impl VirtualMachine {
                 vcpus,
                 pci: PciBus::new(machine::interrupt_sink(partition)),
                 firmware: None,
-                start_order: Vec::new(),
+                boot_order: vec![BootDevice::Disc, BootDevice::Disk],
+                boot_places: Vec::new(),
                 clocks,
                 wake_queue: Arc::default(),
                 device_queues: Vec::new(),
@@ -185,20 +224,41 @@ impl VirtualMachine {
         let serial = format!("aethervm-disk{}", self.pci.device_count());
         let disk = VirtioBlk::open(path, read_only, &serial)?;
         let slot = self.pci.attach(VirtioPci::new(Box::new(disk)), None);
-        self.start_order.push(format!("/pci@i0cf8/scsi@{slot:x}/disk@0,0"));
+        self.boot_places.push((BootDevice::Disk, format!("/pci@i0cf8/scsi@{slot:x}/disk@0,0")));
         Ok(())
     }
 
-    /// Attaches a CD/DVD drive with a disc image in it, or none. It needs the firmware's
-    /// kind of machine.
-    pub fn attach_disc_drive(&mut self, image: Option<&Path>) -> std::io::Result<DiscTray> {
-        const SATA_FUNCTION: u32 = 2;
-        let drive = CdDrive::new(image)?;
-        let tray = drive.tray();
-        self.pci.attach_to_board(SATA_FUNCTION, Ahci::new(drive));
-        // Before the disks, as systems are installed from discs
-        self.start_order.insert(0, "/pci@i0cf8/pci8086,2922@1f,2/drive@0/disk@0".to_owned());
-        Ok(tray)
+    /// Attaches a SATA controller with a CD/DVD drive, a raw disk image (`/dev/sda`) or both. Every
+    /// system has a driver for it.
+    pub fn attach_sata(
+        &mut self,
+        drive: Option<CdDrive>,
+        disk: Option<&Path>,
+    ) -> std::io::Result<()> {
+        const FUNCTION: u32 = 2;
+        let drive = drive.map(|drive| (BootDevice::Disc, Unit::Drive(drive)));
+        let disk = disk.map(HardDisk::open).transpose()?;
+        let disk = disk.map(|disk| (BootDevice::Disk, Unit::Disk(disk)));
+        let (kinds, units): (Vec<_>, Vec<_>) = [drive, disk].into_iter().flatten().unzip();
+        if units.is_empty() {
+            return Ok(());
+        }
+        let controller = Ahci::new(units);
+        if self.firmware.is_none() {
+            self.pci.attach(controller, None);
+            return Ok(());
+        }
+        self.pci.attach_to_board(FUNCTION, controller);
+        for (port, kind) in kinds.into_iter().enumerate() {
+            let place = format!("/pci@i0cf8/pci8086,2922@1f,{FUNCTION}/drive@{port}/disk@0");
+            self.boot_places.push((kind, place));
+        }
+        Ok(())
+    }
+
+    /// Tells the firmware where to look for a system, and in which order.
+    pub fn set_boot_order(&mut self, order: &[BootDevice]) {
+        self.boot_order = order.to_vec();
     }
 
     /// Attaches a screen like `attach_display`, with 3D acceleration on the host's GPU. `renderer`
@@ -265,17 +325,63 @@ impl VirtualMachine {
         &mut self,
         connected: bool,
     ) -> std::io::Result<Option<GuestNetwork>> {
+        let mac = self.usual_mac();
+        self.attach_card(NetworkCard::Virtio, mac, |cable| {
+            let network = if connected { Some(network::start_router(cable)?) } else { None };
+            Ok((network.as_ref().map(GuestNetwork::network), network))
+        })
+    }
+
+    /// Attaches an Ethernet card of a `kind` that uses the host's internet connection.
+    pub fn attach_shared_card(&mut self, kind: NetworkCard) -> std::io::Result<()> {
+        let mac = self.usual_mac();
+        self.attach_card(kind, mac, |cable| {
+            Ok((Some(network::start_router(cable)?.network()), ()))
+        })
+    }
+
+    /// Attaches an Ethernet card that is on the same network as the computer, with an address of
+    /// its own there. It uses the host's `adapter` of that name, or the one with the internet
+    /// connection. `mac` must differ from that of everything else on the network.
+    pub fn attach_bridged_card(
+        &mut self,
+        kind: NetworkCard,
+        mac: [u8; 6],
+        adapter: Option<&str>,
+    ) -> std::io::Result<()> {
+        self.attach_card(kind, mac, |cable| {
+            Ok((Some(network::bridge::start(cable, mac, adapter)?), ()))
+        })
+    }
+
+    /// An address for a card that nobody but this computer sees.
+    fn usual_mac(&self) -> [u8; 6] {
+        // Locally administered
+        [0x02, 0x41, 0x56, 0x4D, 0x00, self.pci.device_count() as u8]
+    }
+
+    fn attach_card<T>(
+        &mut self,
+        kind: NetworkCard,
+        mac: [u8; 6],
+        connect: impl FnOnce(Arc<Cable>) -> std::io::Result<(Option<Arc<dyn Network>>, T)>,
+    ) -> std::io::Result<T> {
         let index = self.pci.device_count();
         let queue = Arc::new(WakeQueue::default());
         let cable = Cable::new(Waker::new(&queue, index));
-        let network =
-            if connected { Some(network::start_router(Arc::clone(&cable))?) } else { None };
-        let mac = [0x02, 0x41, 0x56, 0x4D, 0x00, index as u8]; // Locally administered
-        let router = network.as_ref().map(GuestNetwork::network);
-        let device = VirtioPci::new(Box::new(VirtioNet::new(mac, cable, router)));
-        self.pci.attach(device, Some(Waker::new(&queue, index)));
+        let (network, result) = connect(Arc::clone(&cable))?;
+        let waker = Waker::new(&queue, index);
+        let slot = match kind {
+            NetworkCard::Virtio => {
+                let device = VirtioPci::new(Box::new(VirtioNet::new(mac, cable, network)));
+                self.pci.attach(device, Some(waker))
+            }
+            NetworkCard::Intel => self.pci.attach(E1000e::new(mac, cable, network, waker), None),
+        };
+        let place = format!("/pci@i0cf8/ethernet@{slot:x}/ethernet-phy@0");
+        self.boot_places.push((BootDevice::Network, place));
         self.device_queues.push(queue);
-        Ok(network)
+        Ok(result)
     }
 
     /// Attaches a sound card that plays on the host's default output device.
@@ -346,9 +452,14 @@ impl VirtualMachine {
         let ram = self.memory.regions().flat_map(|(start, size)| {
             [&start.to_le_bytes()[..], &size.to_le_bytes(), &RAM.to_le_bytes()].concat()
         });
+        let mut places = Vec::new();
+        for kind in &self.boot_order {
+            let of_kind = self.boot_places.iter().filter(|(known, _)| known == kind);
+            places.extend(of_kind.map(|(_, place)| place.as_str()));
+        }
         let mut files = vec![
             ("etc/e820", ram.collect()),
-            ("bootorder", (self.start_order.join("\n") + "\0").into_bytes()),
+            ("bootorder", (places.join("\n") + "\0").into_bytes()),
             ("etc/boot-menu-wait", FIRMWARE_WAIT.to_le_bytes().to_vec()),
         ];
         files.extend(acpi::firmware_files(&self.memory, cpu_count));
