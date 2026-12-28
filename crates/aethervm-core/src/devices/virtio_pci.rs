@@ -1,4 +1,4 @@
-use super::pci::{self, ConfigSpace, Msi};
+use super::pci::{self, ConfigSpace, Msi, PciDevice};
 use super::virtqueue::{Descriptor, Virtqueue, QUEUE_SIZE_MAX};
 use crate::memory::GuestMemory;
 
@@ -63,6 +63,13 @@ pub trait VirtioDevice: Send {
     fn shared_memory(&self) -> Option<SharedMemory> {
         None
     }
+    /// Tells the address of that window, which the firmware may change.
+    fn place_shared_memory(&mut self, _address: u64) {}
+    /// Whether the configuration space has changed since the last call, so that the driver has to
+    /// look at it.
+    fn take_config_change(&mut self) -> bool {
+        false
+    }
     /// Forgets everything the driver set up, including unfinished chains.
     fn reset(&mut self, _mem: &GuestMemory) {}
 }
@@ -87,7 +94,7 @@ impl Queue {
 
 /// Modern (virtio 1.x) virtio-pci function with MSI-X interrupts. There is no INTx fallback.
 pub struct VirtioPci {
-    pub config: ConfigSpace,
+    config: ConfigSpace,
     device: Box<dyn VirtioDevice>,
     device_features_sel: u32,
     driver_features_sel: u32,
@@ -168,15 +175,6 @@ impl VirtioPci {
         }
     }
 
-    pub fn set_bar(&mut self, address: u32) {
-        self.config.set(0x10, &address.to_le_bytes());
-    }
-
-    /// The BAR address, if memory decoding is enabled.
-    pub fn mapped_bar(&self) -> Option<u32> {
-        ((self.config.read_u16(0x04) & 2) != 0).then(|| self.config.read_u32(0x10))
-    }
-
     /// Resets the virtio state; MSI-X setup belongs to PCI and survives.
     fn reset(&mut self, mem: &GuestMemory) {
         self.device.reset(mem);
@@ -195,72 +193,6 @@ impl VirtioPci {
         self.isr |= cause;
         if let Some(pending) = self.msix_pending.get_mut(vector as usize) {
             *pending = true;
-        }
-    }
-
-    pub fn take_msi(&mut self) -> Option<Msi> {
-        let control = self.config.read_u16(MSIX_CAP as usize + 2);
-        if (control & (MSIX_ENABLE | MSIX_FUNCTION_MASK)) != MSIX_ENABLE {
-            return None;
-        }
-        let vector = (0..self.msix_table.len())
-            .find(|&v| self.msix_pending[v] && (self.msix_table[v][3] & MSIX_ENTRY_MASKED) == 0)?;
-        self.msix_pending[vector] = false;
-        let [address, _, data, _] = self.msix_table[vector];
-        Some(Msi { address, data })
-    }
-
-    pub fn bar_read(&mut self, offset: u32, size: u8) -> u64 {
-        let reg = offset % PAGE;
-        match offset - reg {
-            COMMON_CFG if size == 8 => {
-                self.common_read(reg) as u64 | (self.common_read(reg + 4) as u64) << 32
-            }
-            COMMON_CFG => self.common_read(reg) as u64,
-            ISR_CFG if reg == 0 => std::mem::take(&mut self.isr) as u64,
-            DEVICE_CFG => read_bytes(self.device.config(), reg, size),
-            MSIX_TABLE => {
-                let table: Vec<u8> = self
-                    .msix_table
-                    .iter()
-                    .flatten()
-                    .flat_map(|word| word.to_le_bytes())
-                    .collect();
-                read_bytes(&table, reg, size)
-            }
-            MSIX_PBA => {
-                let bits = self
-                    .msix_pending
-                    .iter()
-                    .enumerate()
-                    .fold(0u64, |acc, (i, &p)| acc | (p as u64) << i);
-                read_bytes(&bits.to_le_bytes(), reg, size)
-            }
-            _ => 0,
-        }
-    }
-
-    pub fn bar_write(&mut self, offset: u32, size: u8, val: u64, mem: &GuestMemory) {
-        let reg = offset % PAGE;
-        match offset - reg {
-            COMMON_CFG => {
-                self.common_write(reg, val as u32, mem);
-                if size == 8 {
-                    self.common_write(reg + 4, (val >> 32) as u32, mem);
-                }
-            }
-            DEVICE_CFG => {
-                let bytes = val.to_le_bytes();
-                self.device.write_config(reg as usize, &bytes[..size.min(8) as usize]);
-            }
-            NOTIFY_CFG => self.process_queue(val as u16 as usize, mem),
-            MSIX_TABLE => {
-                self.msix_table_write(reg, val as u32);
-                if size == 8 {
-                    self.msix_table_write(reg + 4, (val >> 32) as u32);
-                }
-            }
-            _ => {}
         }
     }
 
@@ -357,6 +289,9 @@ impl VirtioPci {
             return;
         }
         self.status = val;
+        let shared_memory = self.config.read_u32(0x18) as u64 & !0xF;
+        let shared_memory = shared_memory | (self.config.read_u32(0x1C) as u64) << 32;
+        self.device.place_shared_memory(shared_memory);
         let offered = self.device.features() | VIRTIO_F_VERSION_1;
         let acceptable = (self.driver_features & !offered) == 0
             && (self.driver_features & VIRTIO_F_VERSION_1) != 0;
@@ -370,22 +305,6 @@ impl VirtioPci {
     /// Whether a write to this BAR offset announces new buffers.
     pub fn is_notification(offset: u32) -> bool {
         offset / PAGE == NOTIFY_CFG / PAGE
-    }
-
-    /// Handles waiting buffers and delivers any new input to the driver.
-    pub fn poll(&mut self, mem: &GuestMemory) {
-        for (index, head, written) in self.device.take_finished() {
-            if let Some(queue) = self.queues.get(index).filter(|q| q.ring.ready) {
-                queue.ring.push_used(mem, head, written);
-                let vector = queue.vector;
-                self.raise(ISR_QUEUE, vector);
-            }
-        }
-        if (self.status & STATUS_DRIVER_OK) != 0 {
-            for index in 0..self.queues.len() {
-                self.process_queue(index, mem);
-            }
-        }
     }
 
     fn process_queue(&mut self, index: usize, mem: &GuestMemory) {
@@ -420,6 +339,108 @@ impl VirtioPci {
             self.status |= STATUS_NEEDS_RESET;
             self.raise(ISR_CONFIG, self.config_vector);
         }
+    }
+}
+
+impl PciDevice for VirtioPci {
+    fn config(&mut self) -> &mut ConfigSpace {
+        &mut self.config
+    }
+
+    fn window_size(&self) -> u32 {
+        Self::BAR_SIZE
+    }
+
+    fn set_window(&mut self, address: u32) {
+        self.config.set(0x10, &address.to_le_bytes());
+    }
+
+    fn window(&self) -> Option<u32> {
+        ((self.config.read_u16(0x04) & 2) != 0).then(|| self.config.read_u32(0x10))
+    }
+
+    fn read(&mut self, offset: u32, size: u8) -> u64 {
+        let reg = offset % PAGE;
+        match offset - reg {
+            COMMON_CFG if size == 8 => {
+                self.common_read(reg) as u64 | (self.common_read(reg + 4) as u64) << 32
+            }
+            COMMON_CFG => self.common_read(reg) as u64,
+            ISR_CFG if reg == 0 => std::mem::take(&mut self.isr) as u64,
+            DEVICE_CFG => read_bytes(self.device.config(), reg, size),
+            MSIX_TABLE => {
+                let table: Vec<u8> = self
+                    .msix_table
+                    .iter()
+                    .flatten()
+                    .flat_map(|word| word.to_le_bytes())
+                    .collect();
+                read_bytes(&table, reg, size)
+            }
+            MSIX_PBA => {
+                let bits = self
+                    .msix_pending
+                    .iter()
+                    .enumerate()
+                    .fold(0u64, |acc, (i, &p)| acc | (p as u64) << i);
+                read_bytes(&bits.to_le_bytes(), reg, size)
+            }
+            _ => 0,
+        }
+    }
+
+    fn write(&mut self, offset: u32, size: u8, val: u64, mem: &GuestMemory) {
+        let reg = offset % PAGE;
+        match offset - reg {
+            COMMON_CFG => {
+                self.common_write(reg, val as u32, mem);
+                if size == 8 {
+                    self.common_write(reg + 4, (val >> 32) as u32, mem);
+                }
+            }
+            DEVICE_CFG => {
+                let bytes = val.to_le_bytes();
+                self.device.write_config(reg as usize, &bytes[..size.min(8) as usize]);
+            }
+            NOTIFY_CFG => self.process_queue(val as u16 as usize, mem),
+            MSIX_TABLE => {
+                self.msix_table_write(reg, val as u32);
+                if size == 8 {
+                    self.msix_table_write(reg + 4, (val >> 32) as u32);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn poll(&mut self, mem: &GuestMemory) {
+        for (index, head, written) in self.device.take_finished() {
+            if let Some(queue) = self.queues.get(index).filter(|q| q.ring.ready) {
+                queue.ring.push_used(mem, head, written);
+                let vector = queue.vector;
+                self.raise(ISR_QUEUE, vector);
+            }
+        }
+        if (self.status & STATUS_DRIVER_OK) != 0 {
+            if self.device.take_config_change() {
+                self.raise(ISR_CONFIG, self.config_vector);
+            }
+            for index in 0..self.queues.len() {
+                self.process_queue(index, mem);
+            }
+        }
+    }
+
+    fn take_msi(&mut self) -> Option<Msi> {
+        let control = self.config.read_u16(MSIX_CAP as usize + 2);
+        if (control & (MSIX_ENABLE | MSIX_FUNCTION_MASK)) != MSIX_ENABLE {
+            return None;
+        }
+        let vector = (0..self.msix_table.len())
+            .find(|&v| self.msix_pending[v] && (self.msix_table[v][3] & MSIX_ENTRY_MASKED) == 0)?;
+        self.msix_pending[vector] = false;
+        let [address, _, data, _] = self.msix_table[vector];
+        Some(Msi { address, data })
     }
 }
 

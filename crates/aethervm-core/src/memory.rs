@@ -42,6 +42,14 @@ impl GuestMemory {
         Ok(memory)
     }
 
+    /// Memory that no VM can see.
+    #[cfg(test)]
+    pub fn for_tests(size: usize) -> Self {
+        let start = unsafe { VirtualAlloc(None, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        let ptr = NonNull::new(start.cast()).unwrap();
+        Self { partition: WHV_PARTITION_HANDLE::default(), ptr, low_size: size, high_size: 0 }
+    }
+
     /// The start and size of each part of RAM.
     pub fn regions(&self) -> impl Iterator<Item = (u64, u64)> + use<> {
         [(0, self.low_size as u64), (HIGH_START as u64, self.high_size as u64)]
@@ -72,6 +80,20 @@ impl GuestMemory {
         size: u64,
     ) -> windows::core::Result<()> {
         let access = WHvMapGpaRangeFlagRead | WHvMapGpaRangeFlagWrite;
+        WHvMapGpaRange(self.partition, address, gpa, size, access)
+    }
+
+    /// Like `map_host_memory`, but the guest can only read and run it. Its writes go to `Machine`.
+    ///
+    /// # Safety
+    /// The memory must stay valid until `unmap_host_memory`.
+    pub unsafe fn map_rom(
+        &self,
+        gpa: u64,
+        address: *mut std::ffi::c_void,
+        size: u64,
+    ) -> windows::core::Result<()> {
+        let access = WHvMapGpaRangeFlagRead | WHvMapGpaRangeFlagExecute;
         WHvMapGpaRange(self.partition, address, gpa, size, access)
     }
 

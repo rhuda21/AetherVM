@@ -2,26 +2,42 @@
 //! the window is in front.
 
 use crate::androids;
+use crate::controls;
+use crate::file_dialog;
 use crate::fluent;
+use crate::gpu_view::{Area, GpuView};
 use crate::key_map::pc_key;
-use crate::manager::FOLDER_PROPERTY;
+use crate::machine_bar::{self, Action};
+use crate::machine_settings::{self, Section, Subject};
+use crate::machines::{self, Config};
+use crate::manager::{self, FOLDER_PROPERTY};
+use crate::rotation::Rotation;
+use crate::screenshot;
+use crate::settings::Settings;
 use crate::window::{fit, set_title};
-use aethervm_core::devices::virtio_gpu::Display;
+use aethervm_core::devices::cd_drive::DiscTray;
+use aethervm_core::devices::virtio_gpu::{Display, GpuScreen};
 use aethervm_core::devices::virtio_input::{Keyboard, Mouse, MouseButton};
 use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PW_CLIENTONLY, PrintWindow};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem,
+    GetDpiForWindow,
     SetThreadDpiAwarenessContext,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_MENU, VK_RETURN,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{PCWSTR, Result, w};
+use windows::core::{HSTRING, PCWSTR, Result, w};
 
 const CLASS: PCWSTR = w!("AetherVM machine");
 /// Asks the machine to switch itself off, like its power button. The second time switches it off at
@@ -29,12 +45,47 @@ const CLASS: PCWSTR = w!("AetherVM machine");
 pub const WM_SHUT_DOWN: u32 = WM_APP;
 /// Switches the machine off at once.
 pub const WM_SWITCH_OFF: u32 = WM_APP + 1;
+/// Shows the GPU's own picture from now on.
+const WM_GPU_SCREEN: u32 = WM_APP + 2;
+/// The size of the GPU's pictures or of their visible part has changed.
+const WM_CROP: u32 = WM_APP + 3;
 const KEY_POWER: u16 = 116;
 
-struct Shared {
+/// The smallest and largest screen a machine is asked for, in pixels. Its monitor's description has
+/// no room for a larger one.
+const SMALLEST: (u32, u32) = (640, 480);
+const LARGEST: (u32, u32) = (4095, 4095);
+const RESIZE_TIMER: usize = 1;
+/// How long the window has to keep its size before the machine is asked to follow, in ms.
+const RESIZE_TIME: u32 = 250;
+const NOTICE_TIMER: usize = 2;
+/// How long to tell that something was done, in ms.
+const NOTICE_TIME: u32 = 4000;
+
+const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_OVERLAPPEDWINDOW.0 | WS_CLIPCHILDREN.0);
+const FULL_SCREEN_STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_POPUP.0 | WS_CLIPCHILDREN.0);
+
+#[derive(Default)]
+struct Picture {
     size: (u32, u32),
     /// Empty until the machine shows something
-    pixels: Mutex<Vec<u8>>,
+    pixels: Vec<u8>,
+}
+
+struct Shared {
+    /// The size the machine should give its screen
+    wanted: Mutex<(u32, u32)>,
+    /// Whether that is the window's
+    follow_window: AtomicBool,
+    /// The drive whose disc can be changed while the machine runs
+    tray: Option<DiscTray>,
+    /// Tells the machine to look at `wanted`
+    announce: OnceLock<Box<dyn Fn() + Send + Sync>>,
+    picture: Mutex<Picture>,
+    /// On its way to the window's thread
+    gpu_screen: Mutex<Option<GpuScreen>>,
+    /// See `Display::crop_gpu_screen`
+    crop: Mutex<((u32, u32), (u32, u32))>,
     input: OnceLock<(Keyboard, Mouse)>,
     folder: PathBuf,
 }
@@ -43,6 +94,13 @@ struct Shared {
 pub struct Screen {
     shared: Arc<Shared>,
     window: isize,
+}
+
+impl Shared {
+    /// The size of the machine's screen as it is now
+    fn size(&self) -> (u32, u32) {
+        self.picture.lock().unwrap().size
+    }
 }
 
 /// Connects the window's input to the machine later on.
@@ -57,6 +115,17 @@ impl Input {
 thread_local! {
     // Used by the window's thread only.
     static SHARED: RefCell<Option<Arc<Shared>>> = const { RefCell::new(None) };
+    /// Shows the picture instead of `Shared::pixels` when the GPU draws it
+    static GPU_VIEW: RefCell<Option<GpuView>> = const { RefCell::new(None) };
+    /// The size of the window's inside that the machine knows about, or that it started with
+    static KNOWN_SIZE: Cell<(u32, u32)> = const { Cell::new((0, 0)) };
+    /// The picture that was drawn last
+    static DRAWN: RefCell<Picture> = RefCell::default();
+    static BAR: Cell<HWND> = Cell::new(HWND::default());
+    /// Where the window was before it became as large as the monitor
+    static FULL_SCREEN: Cell<Option<WINDOWPLACEMENT>> = const { Cell::new(None) };
+    /// Whether the bar is there although the window is as large as the monitor
+    static BAR_SHOWN: Cell<bool> = const { Cell::new(false) };
     static CLOSING: Cell<bool> = const { Cell::new(false) };
     static KEYS_DOWN: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
     static BUTTONS_DOWN: RefCell<Vec<MouseButton>> = const { RefCell::new(Vec::new()) };
@@ -65,9 +134,25 @@ thread_local! {
 }
 
 impl Screen {
-    pub fn open(size: (u32, u32), folder: PathBuf) -> Result<Self> {
-        let shared =
-            Arc::new(Shared { size, pixels: Mutex::default(), input: OnceLock::new(), folder });
+    /// Opens the window for a screen of this size. If `follow_window` is set, the machine is asked
+    /// to change its screen whenever the user changes the window.
+    pub fn open(
+        size: (u32, u32),
+        follow_window: bool,
+        folder: PathBuf,
+        tray: Option<DiscTray>,
+    ) -> Result<Self> {
+        let shared = Arc::new(Shared {
+            wanted: Mutex::new(size),
+            follow_window: AtomicBool::new(follow_window),
+            tray,
+            announce: OnceLock::new(),
+            picture: Mutex::new(Picture { size, pixels: Vec::new() }),
+            gpu_screen: Mutex::default(),
+            crop: Mutex::new(((1, 1), (1, 1))),
+            input: OnceLock::new(),
+            folder,
+        });
         let (sender, receiver) = mpsc::channel();
         let for_window = Arc::clone(&shared);
         thread::spawn(move || match create(for_window) {
@@ -76,6 +161,13 @@ impl Screen {
                 let mut message = MSG::default();
                 unsafe {
                     while GetMessageW(&mut message, None, 0, 0).0 > 0 {
+                        if machine_settings::take_key(&message) {
+                            continue;
+                        }
+                        // The machine gets keys, not letters.
+                        if message.hwnd != window {
+                            let _ = TranslateMessage(&message);
+                        }
                         DispatchMessageW(&message);
                     }
                 }
@@ -94,26 +186,51 @@ impl Screen {
 
 impl Display for Screen {
     fn size(&self) -> (u32, u32) {
-        self.shared.size
+        *self.shared.wanted.lock().unwrap()
+    }
+
+    fn on_resize(&mut self, announce: Box<dyn Fn() + Send + Sync>) {
+        let _ = self.shared.announce.set(announce);
     }
 
     fn present(&mut self, width: u32, height: u32, pixels: &[u8]) {
-        let (screen_width, screen_height) = self.shared.size;
-        let mut screen = self.shared.pixels.lock().unwrap();
-        screen.clear();
-        if (width, height) == self.shared.size {
-            screen.extend_from_slice(pixels);
-        } else {
-            // The machine chose a smaller picture; the rest stays black.
-            screen.resize(screen_width as usize * screen_height as usize * 4, 0);
-            let row = width.min(screen_width) as usize * 4;
-            let rows = screen.chunks_mut(screen_width as usize * 4);
-            for (to, from) in rows.zip(pixels.chunks(width.max(1) as usize * 4)) {
-                to[..row].copy_from_slice(&from[..row]);
-            }
-        }
-        drop(screen);
+        let mut picture = self.shared.picture.lock().unwrap();
+        picture.size = (width, height);
+        picture.pixels.clear();
+        picture.pixels.extend_from_slice(pixels);
+        drop(picture);
         let _ = unsafe { InvalidateRect(HWND(self.window as *mut _), None, false) };
+    }
+
+    fn present_rows(&mut self, width: u32, height: u32, pixels: &[u8], changed: Range<usize>) {
+        let mut picture = self.shared.picture.lock().unwrap();
+        if picture.size != (width, height) || picture.pixels.len() != pixels.len() {
+            drop(picture);
+            return self.present(width, height, pixels);
+        }
+        let line = pixels.len() / height as usize;
+        let bytes = changed.start * line..changed.end * line;
+        picture.pixels[bytes.clone()].copy_from_slice(&pixels[bytes]);
+        drop(picture);
+        let _ = unsafe { InvalidateRect(HWND(self.window as *mut _), None, false) };
+    }
+
+    fn crop_gpu_screen(&mut self, picture: (u32, u32), visible: (u32, u32)) {
+        *self.shared.crop.lock().unwrap() = (picture, visible);
+        self.shared.picture.lock().unwrap().size = visible;
+        let window = HWND(self.window as *mut _);
+        let _ = unsafe { PostMessageW(window, WM_CROP, WPARAM(0), LPARAM(0)) };
+    }
+
+    fn is_described(&self) -> bool {
+        true
+    }
+
+    fn use_gpu_screen(&mut self, screen: GpuScreen) -> bool {
+        *self.shared.gpu_screen.lock().unwrap() = Some(screen);
+        // The window's thread must create the view, and does so before this returns.
+        let window = HWND(self.window as *mut _);
+        unsafe { SendMessageW(window, WM_GPU_SCREEN, WPARAM(0), LPARAM(0)).0 != 0 }
     }
 }
 
@@ -135,18 +252,19 @@ fn create(shared: Arc<Shared>) -> Result<HWND> {
         let area = Some(&mut desktop as *mut _ as *mut _);
         SystemParametersInfoW(SPI_GETWORKAREA, 0, area, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0))?;
         let most = |length: i32| (length * 9 / 10) as i64;
-        let screen = (shared.size.0 as i64, shared.size.1 as i64);
+        let screen = (shared.size().0 as i64, shared.size().1 as i64);
         let space = (most(desktop.right - desktop.left), most(desktop.bottom - desktop.top));
         // Never larger than the screen itself, which looks best
         let (width, height) = fit(screen, (screen.0.min(space.0), screen.1.min(space.1)));
-        let mut outer = RECT { left: 0, top: 0, right: width as i32, bottom: height as i32 };
         let dpi = GetDpiForSystem();
-        AdjustWindowRectExForDpi(&mut outer, WS_OVERLAPPEDWINDOW, false, WINDOW_EX_STYLE(0), dpi)?;
+        let bottom = height as i32 + machine_bar::height(dpi);
+        let mut outer = RECT { left: 0, top: 0, right: width as i32, bottom };
+        AdjustWindowRectExForDpi(&mut outer, STYLE, false, WINDOW_EX_STYLE(0), dpi)?;
         let window = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
             None,
-            WS_OVERLAPPEDWINDOW,
+            STYLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             outer.right - outer.left,
@@ -158,6 +276,9 @@ fn create(shared: Arc<Shared>) -> Result<HWND> {
         )?;
         set_title(window, &shared.folder, "");
         SetPropW(window, FOLDER_PROPERTY, androids::mark(&shared.folder))?;
+        BAR.set(machine_bar::create(window, bar_state, act)?);
+        place_bar(window);
+        KNOWN_SIZE.set(client_size(window));
         SHARED.set(Some(shared));
         fluent::colour_title_bar(window);
         let _ = ShowWindow(window, SW_SHOW);
@@ -165,19 +286,368 @@ fn create(shared: Arc<Shared>) -> Result<HWND> {
     }
 }
 
+/// The size of the window's inside without the bar. Nothing if it is minimised
+fn client_size(window: HWND) -> (u32, u32) {
+    let mut client = RECT::default();
+    let _ = unsafe { GetClientRect(window, &mut client) };
+    // In full screen the bar comes and goes, which the machine should not follow.
+    let bar = if FULL_SCREEN.get().is_some() { 0 } else { bar_height(window) };
+    (client.right as u32, (client.bottom - bar).max(0) as u32)
+}
+
+/// How much of the window's height the bar takes.
+fn bar_height(window: HWND) -> i32 {
+    let is_hidden = FULL_SCREEN.get().is_some() && !BAR_SHOWN.get();
+    if is_hidden { 0 } else { machine_bar::height(unsafe { GetDpiForWindow(window) }) }
+}
+
+fn place_bar(window: HWND) {
+    let mut client = RECT::default();
+    unsafe {
+        let _ = GetClientRect(window, &mut client);
+        let flags = SWP_NOZORDER | SWP_NOACTIVATE;
+        let height = bar_height(window);
+        let _ = SetWindowPos(BAR.get(), None, 0, 0, client.right, height, flags);
+    }
+}
+
+/// Gives the bar and the picture their places in the window.
+fn lay_out(window: HWND, shared: &Shared) {
+    place_bar(window);
+    place_gpu_view(window, shared);
+    let _ = unsafe { InvalidateRect(window, None, false) };
+}
+
+fn toggle_full_screen(window: HWND, shared: &Shared) {
+    BAR_SHOWN.set(false);
+    unsafe {
+        if let Some(before) = FULL_SCREEN.take() {
+            SetWindowLongPtrW(window, GWL_STYLE, (STYLE | WS_VISIBLE).0 as isize);
+            let _ = SetWindowPlacement(window, &before);
+            let flags = SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER;
+            let _ = SetWindowPos(window, None, 0, 0, 0, 0, flags);
+        } else {
+            let length = size_of::<WINDOWPLACEMENT>() as u32;
+            let mut before = WINDOWPLACEMENT { length, ..Default::default() };
+            let mut info =
+                MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+            let monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+            if GetWindowPlacement(window, &mut before).is_err()
+                || !GetMonitorInfoW(monitor, &mut info).as_bool()
+            {
+                return;
+            }
+            FULL_SCREEN.set(Some(before));
+            SetWindowLongPtrW(window, GWL_STYLE, (FULL_SCREEN_STYLE | WS_VISIBLE).0 as isize);
+            let RECT { left, top, right, bottom } = info.rcMonitor;
+            let (width, height) = (right - left, bottom - top);
+            let _ = SetWindowPos(window, HWND_TOP, left, top, width, height, SWP_FRAMECHANGED);
+        }
+    }
+    lay_out(window, shared);
+    plan_resize(window, shared);
+}
+
+/// In full screen the bar is only there while the mouse is at the top edge.
+fn show_bar_at_edge(window: HWND, shared: &Shared, l: LPARAM) {
+    if FULL_SCREEN.get().is_none() || BUTTONS_DOWN.with_borrow(|buttons| !buttons.is_empty()) {
+        return;
+    }
+    // Over the bar, the mouse's messages go to the bar instead.
+    let show = (l.0 >> 16) as i16 <= 0;
+    if BAR_SHOWN.replace(show) != show {
+        lay_out(window, shared);
+    }
+}
+
+/// Makes the window as large as the machine's screen.
+fn use_original_size(window: HWND, shared: &Shared) {
+    if FULL_SCREEN.get().is_some() {
+        toggle_full_screen(window, shared);
+    }
+    let (width, height) = shared.size();
+    unsafe {
+        let _ = ShowWindow(window, SW_RESTORE);
+        let bottom = height as i32 + bar_height(window);
+        let mut outer = RECT { left: 0, top: 0, right: width as i32, bottom };
+        let dpi = GetDpiForWindow(window);
+        let _ = AdjustWindowRectExForDpi(&mut outer, STYLE, false, WINDOW_EX_STYLE(0), dpi);
+        let (width, height) = (outer.right - outer.left, outer.bottom - outer.top);
+        let flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE;
+        let _ = SetWindowPos(window, None, 0, 0, width, height, flags);
+    }
+}
+
+/// What the menus of the bar show.
+fn bar_state() -> machine_bar::State {
+    let Some(shared) = SHARED.with_borrow(Clone::clone) else { return Default::default() };
+    let disc = match &shared.tray {
+        Some(tray) => tray.disc(),
+        None => Config::load(&shared.folder).disc,
+    };
+    machine_bar::State {
+        full_screen: FULL_SCREEN.get().is_some(),
+        follows_window: shared.follow_window.load(Ordering::Relaxed),
+        disc: disc.map(|disc| machine_settings::disc_text(Some(&disc))),
+        changes_disc_now: shared.tray.is_some(),
+    }
+}
+
+/// Carries out what the user has chosen in the bar.
+fn act(action: Action) {
+    let Some(shared) = SHARED.with_borrow(Clone::clone) else { return };
+    let window = unsafe { GetParent(BAR.get()) }.unwrap_or_default();
+    let name = androids::title(&shared.folder);
+    let result = match action {
+        Action::None => Ok(()),
+        Action::Settings => {
+            let disk = machines::disk_usage(&shared.folder);
+            let subject = Subject::Existing { folder: shared.folder.clone(), disk, running: true };
+            let opened = machine_settings::open(window, subject, Section::General, |_| ());
+            opened.map_err(|e| format!("The settings cannot be shown: {e}"))
+        }
+        Action::Manager => manager::start_program(&["--machines".as_ref()])
+            .map_err(|e| format!("The list cannot be shown: {e}")),
+        Action::Screenshot => {
+            let folder = Settings::default().screenshots_folder();
+            let saved = take_screenshot(window, &shared, &folder);
+            saved.map(|name| tell(window, &shared, &format!("Saved {name} in {}", folder.display())))
+        }
+        Action::Restart => {
+            let question = format!(
+                "Restart {name} at once?\n\nThis is like its reset button: whatever is not saved \
+                 in it is lost."
+            );
+            if ask(window, &question) {
+                controls::start_again();
+                let _ = unsafe { DestroyWindow(window) };
+            }
+            Ok(())
+        }
+        Action::ShutDown => {
+            // Asking twice must not switch it off, unlike closing the window twice.
+            if !CLOSING.get() {
+                close(window, &shared);
+            }
+            Ok(())
+        }
+        Action::SwitchOff => {
+            let question = format!(
+                "Switch {name} off at once?\n\nThis is like pulling the plug: whatever is not \
+                 saved in it is lost."
+            );
+            if ask(window, &question) {
+                let _ = unsafe { DestroyWindow(window) };
+            }
+            Ok(())
+        }
+        Action::FullScreen => {
+            toggle_full_screen(window, &shared);
+            Ok(())
+        }
+        Action::OriginalSize => {
+            use_original_size(window, &shared);
+            Ok(())
+        }
+        Action::Follow => {
+            let follow = !shared.follow_window.fetch_xor(true, Ordering::Relaxed);
+            plan_resize(window, &shared);
+            change_config(&shared, |config| config.follow_window = follow)
+        }
+        Action::Keys(keys) => {
+            if let Some((keyboard, _)) = shared.input.get() {
+                keys.iter().for_each(|&key| keyboard.key(key, true));
+                keys.iter().rev().for_each(|&key| keyboard.key(key, false));
+            }
+            Ok(())
+        }
+        Action::InsertDisc => match file_dialog::pick_disc(window) {
+            Some(disc) if may_take_disc(window, &shared, &name) => insert_disc(&shared, disc),
+            _ => Ok(()),
+        },
+        Action::EjectDisc if !may_take_disc(window, &shared, &name) => Ok(()),
+        Action::EjectDisc => {
+            shared.tray.iter().for_each(DiscTray::eject);
+            change_config(&shared, |config| config.disc = None)
+        }
+    };
+    if let Err(text) = result {
+        let text = HSTRING::from(text);
+        unsafe { MessageBoxW(window, &text, w!("AetherVM"), MB_OK | MB_ICONWARNING) };
+    }
+}
+
+/// Asks before a disc is taken out that the system needs, like one it was started from.
+fn may_take_disc(window: HWND, shared: &Shared, name: &str) -> bool {
+    let question = format!(
+        "{name} is using the disc in its drive.\n\nIf its system runs from that disc, it will stop \
+         working. Take the disc out anyway?"
+    );
+    !shared.tray.as_ref().is_some_and(DiscTray::is_in_use) || ask(window, &question)
+}
+
+fn insert_disc(shared: &Shared, disc: PathBuf) -> std::result::Result<(), String> {
+    if let Some(tray) = &shared.tray {
+        let inserted = tray.insert(&disc);
+        inserted.map_err(|e| format!("{} cannot be used: {e}", disc.display()))?;
+    }
+    change_config(shared, |config| config.disc = Some(disc))
+}
+
+/// Changes the machine's settings for the next start.
+fn change_config(
+    shared: &Shared,
+    change: impl FnOnce(&mut Config),
+) -> std::result::Result<(), String> {
+    let mut config = Config::load(&shared.folder);
+    change(&mut config);
+    config.save(&shared.folder).map_err(|e| format!("The settings cannot be saved: {e}"))
+}
+
+fn ask(window: HWND, question: &str) -> bool {
+    let buttons = MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2;
+    unsafe { MessageBoxW(window, &HSTRING::from(question), w!("AetherVM"), buttons) == IDYES }
+}
+
+/// Tells something in the title for a while.
+fn tell(window: HWND, shared: &Shared, text: &str) {
+    set_title(window, &shared.folder, text);
+    unsafe { SetTimer(window, NOTICE_TIMER, NOTICE_TIME, None) };
+}
+
+fn show_state(window: HWND, shared: &Shared) {
+    let _ = unsafe { KillTimer(window, NOTICE_TIMER) };
+    let state = if CLOSING.get() { "Shutting down... Close again to switch it off" } else { "" };
+    set_title(window, &shared.folder, state);
+}
+
+/// Saves a picture of the machine's screen and returns its name.
+fn take_screenshot(
+    window: HWND,
+    shared: &Shared,
+    folder: &Path,
+) -> std::result::Result<String, String> {
+    let on_gpu = GPU_VIEW.with_borrow(Option::is_some);
+    let (size, pixels) = if on_gpu {
+        copy_from_window(window, shared).ok_or("The screen cannot be copied.")?
+    } else {
+        let picture = shared.picture.lock().unwrap();
+        (picture.size, picture.pixels.clone())
+    };
+    if pixels.is_empty() {
+        return Err("There is nothing on the screen yet.".into());
+    }
+    let fail = |e: String| format!("The screenshot cannot be saved in {}: {e}", folder.display());
+    let file = screenshot::new_file(folder).map_err(|e| fail(e.to_string()))?;
+    screenshot::save(&file, size, &pixels).map_err(|e| fail(e.to_string()))?;
+    Ok(file.file_name().unwrap_or_default().to_string_lossy().into())
+}
+
+/// Copies what the window shows of the machine's screen: its size and pixels.
+fn copy_from_window(window: HWND, shared: &Shared) -> Option<((u32, u32), Vec<u8>)> {
+    /// Includes what the GPU shows
+    const FULL_CONTENT: u32 = 2;
+    let (x, y, width, height) = placement(window, shared.size())?;
+    let mut client = RECT::default();
+    unsafe {
+        GetClientRect(window, &mut client).ok()?;
+        let header = BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: client.right,
+            biHeight: -client.bottom, // Top-down
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        };
+        let info = BITMAPINFO { bmiHeader: header, ..Default::default() };
+        let mut bits = std::ptr::null_mut();
+        let bitmap = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+        let dc = CreateCompatibleDC(None);
+        let before = SelectObject(dc, bitmap);
+        let is_copied =
+            PrintWindow(window, dc, PRINT_WINDOW_FLAGS(PW_CLIENTONLY.0 | FULL_CONTENT)).as_bool();
+        let _ = GdiFlush();
+        let line = client.right as usize * 4;
+        let all = std::slice::from_raw_parts(bits as *const u8, line * client.bottom as usize);
+        let (left, right) = (x as usize * 4, (x + width) as usize * 4);
+        let lines = all.chunks_exact(line).skip(y as usize).take(height as usize);
+        let pixels = lines.flat_map(|line| &line[left..right]).copied().collect();
+        SelectObject(dc, before);
+        let _ = DeleteDC(dc);
+        let _ = DeleteObject(bitmap);
+        is_copied.then_some(((width as u32, height as u32), pixels))
+    }
+}
+
+/// The screen a machine is asked for if its window is this large inside.
+fn screen_for((width, height): (u32, u32)) -> (u32, u32) {
+    (width.clamp(SMALLEST.0, LARGEST.0), height.clamp(SMALLEST.1, LARGEST.1))
+}
+
+/// Asks the machine to follow the window's new size, once the user has finished changing it.
+fn plan_resize(window: HWND, shared: &Shared) {
+    let size = client_size(window);
+    if shared.follow_window.load(Ordering::Relaxed) && size != (0, 0) && size != KNOWN_SIZE.get() {
+        // Starts anew if it is already running.
+        unsafe { SetTimer(window, RESIZE_TIMER, RESIZE_TIME, None) };
+    }
+}
+
+fn resize_machine(window: HWND, shared: &Shared) {
+    let _ = unsafe { KillTimer(window, RESIZE_TIMER) };
+    let size = client_size(window);
+    if size == (0, 0) || size == KNOWN_SIZE.replace(size) {
+        return;
+    }
+    *shared.wanted.lock().unwrap() = screen_for(size);
+    if let Some(announce) = shared.announce.get() {
+        announce();
+    }
+}
+
 /// Where the picture is in the window: position and size.
 fn placement(window: HWND, size: (u32, u32)) -> Option<(i32, i32, i32, i32)> {
     let mut client = RECT::default();
     unsafe { GetClientRect(window, &mut client).ok()? };
-    let space = (client.right as i64, client.bottom as i64);
+    let bar = bar_height(window);
+    let space = (client.right as i64, (client.bottom - bar) as i64);
     let (width, height) = fit((size.0 as i64, size.1 as i64), space);
     let (x, y) = ((space.0 - width) / 2, (space.1 - height) / 2);
-    (width > 0 && height > 0).then_some((x as i32, y as i32, width as i32, height as i32))
+    (width > 0 && height > 0).then_some((x as i32, y as i32 + bar, width as i32, height as i32))
+}
+
+fn create_gpu_view(window: HWND, shared: &Shared) -> bool {
+    let screen = shared.gpu_screen.lock().unwrap().take();
+    let place = placement(window, shared.size());
+    let (Some(screen), Some((x, y, width, height))) = (screen, place) else { return false };
+    match GpuView::new(window, screen, Area { x, y, width, height }, Rotation::None) {
+        Ok(view) => {
+            GPU_VIEW.set(Some(view));
+            true
+        }
+        Err(e) => {
+            eprintln!("[AetherVM] Copying frames from the GPU: {e}");
+            false
+        }
+    }
+}
+
+fn place_gpu_view(window: HWND, shared: &Shared) {
+    let Some((x, y, width, height)) = placement(window, shared.size()) else { return };
+    let (picture, visible) = *shared.crop.lock().unwrap();
+    GPU_VIEW.with_borrow_mut(|view| {
+        if let Some(view) = view {
+            view.crop(picture, visible);
+            let _ = view.place(Area { x, y, width, height }, Rotation::None);
+        }
+    });
 }
 
 /// Shuts the machine down like its power button, or switches it off the second time.
 fn close(window: HWND, shared: &Shared) {
-    let has_started = !shared.pixels.lock().unwrap().is_empty();
+    let on_gpu = GPU_VIEW.with_borrow(Option::is_some);
+    let has_started = on_gpu || !shared.picture.lock().unwrap().pixels.is_empty();
     match shared.input.get() {
         Some((keyboard, _)) if has_started && !CLOSING.replace(true) => {
             set_title(window, &shared.folder, "Shutting down... Close again to switch it off");
@@ -204,11 +674,28 @@ extern "system" fn screen_proc(window: HWND, message: u32, w: WPARAM, l: LPARAM)
                 let _ = EndPaint(window, &paint);
             }
             WM_ERASEBKGND => return LRESULT(1), // WM_PAINT covers everything
-            WM_SETTINGCHANGE => fluent::colour_title_bar(window),
+            WM_SETTINGCHANGE => {
+                fluent::colour_title_bar(window);
+                machine_bar::refresh();
+            }
+            WM_SIZE => {
+                lay_out(window, &shared);
+                plan_resize(window, &shared);
+            }
+            WM_CROP => place_gpu_view(window, &shared),
+            WM_TIMER if w.0 == RESIZE_TIMER => resize_machine(window, &shared),
+            WM_TIMER if w.0 == NOTICE_TIMER => show_state(window, &shared),
+            WM_KEYDOWN | WM_SYSKEYDOWN if is_full_screen_key(w, l) => {
+                toggle_full_screen(window, &shared);
+            }
+            WM_GPU_SCREEN => return LRESULT(create_gpu_view(window, &shared) as isize),
             WM_CLOSE | WM_SHUT_DOWN => close(window, &shared),
             WM_SWITCH_OFF => drop(DestroyWindow(window)),
             WM_DESTROY => PostQuitMessage(0),
             _ => {
+                if message == WM_MOUSEMOVE {
+                    show_bar_at_edge(window, &shared, l);
+                }
                 let handled = shared
                     .input
                     .get()
@@ -222,6 +709,14 @@ extern "system" fn screen_proc(window: HWND, message: u32, w: WPARAM, l: LPARAM)
         }
     }
     LRESULT(0)
+}
+
+/// Whether a pressed key is Ctrl+Alt+Enter, which the machine does not get.
+fn is_full_screen_key(w: WPARAM, l: LPARAM) -> bool {
+    let is_repeated = l.0 & 1 << 30 != 0;
+    let is_held = |key: i32| unsafe { GetKeyState(key) } < 0;
+    let is_enter = w.0 == VK_RETURN.0 as usize && !is_repeated;
+    is_enter && is_held(VK_CONTROL.0 as i32) && is_held(VK_MENU.0 as i32)
 }
 
 /// Passes keyboard messages on. Returns whether the message was one.
@@ -262,7 +757,7 @@ fn use_mouse(
 ) -> bool {
     let (button, down) = match message {
         WM_MOUSEMOVE => {
-            if let Some((x, y, width, height)) = placement(window, shared.size) {
+            if let Some((x, y, width, height)) = placement(window, shared.size()) {
                 let scale = |at: i32, size: i32| {
                     let range = Mouse::RANGE as i64;
                     ((at as i64 * range + range / 2) / size as i64).clamp(0, range - 1) as u32
@@ -312,13 +807,24 @@ fn use_mouse(
 }
 
 unsafe fn draw(window: HWND, dc: HDC, shared: &Shared) {
-    let (guest_width, guest_height) = shared.size;
-    let pixels = shared.pixels.lock().unwrap();
+    DRAWN.with_borrow_mut(|drawn| {
+        let picture = shared.picture.lock().unwrap();
+        drawn.size = picture.size;
+        drawn.pixels.clone_from(&picture.pixels);
+        // The machine waits for the lock, and drawing takes much longer than copying.
+        drop(picture);
+        unsafe { draw_picture(window, dc, drawn) }
+    })
+}
+
+unsafe fn draw_picture(window: HWND, dc: HDC, picture: &Picture) {
+    let Picture { size, pixels } = picture;
+    let (guest_width, guest_height) = *size;
     unsafe {
         let mut client = RECT::default();
         let _ = GetClientRect(window, &mut client);
         let black = HBRUSH(GetStockObject(BLACK_BRUSH).0);
-        let Some((x, y, width, height)) = placement(window, shared.size) else { return };
+        let Some((x, y, width, height)) = placement(window, *size) else { return };
         if pixels.is_empty() {
             FillRect(dc, &client, black);
             SetTextColor(dc, COLORREF(0x00C0_C0C0));
@@ -347,7 +853,8 @@ unsafe fn draw(window: HWND, dc: HDC, shared: &Shared) {
             },
             ..Default::default()
         };
-        SetStretchBltMode(dc, HALFTONE);
+        let is_scaled = (width, height) != (guest_width as i32, guest_height as i32);
+        SetStretchBltMode(dc, if is_scaled { HALFTONE } else { COLORONCOLOR });
         StretchDIBits(
             dc,
             x,
@@ -363,5 +870,17 @@ unsafe fn draw(window: HWND, dc: HDC, shared: &Shared) {
             DIB_RGB_COLORS,
             SRCCOPY,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_screen_is_as_large_as_the_window_within_limits() {
+        assert_eq!(screen_for((1367, 771)), (1367, 771));
+        assert_eq!(screen_for((200, 900)), (640, 900));
+        assert_eq!(screen_for((5120, 1440)), (4095, 1440));
     }
 }

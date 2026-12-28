@@ -1,6 +1,12 @@
+pub(crate) mod ahci;
+pub mod cd_drive;
+mod edid;
 pub(crate) mod gfxstream;
+pub(crate) mod flash;
+pub(crate) mod fw_cfg;
 pub mod ioapic;
 pub mod pci;
+pub(crate) mod ps2;
 pub mod rtc;
 pub mod serial;
 pub mod virtio_blk;

@@ -2,6 +2,7 @@ pub mod acpi;
 pub mod boot;
 pub mod cpu;
 pub mod devices;
+mod emulator;
 pub mod memory;
 mod machine;
 mod mmio;
@@ -12,7 +13,12 @@ mod wake;
 pub type Result<T> = windows::core::Result<T>;
 
 use cpu::Vcpu;
+use devices::flash::Flash;
+use devices::fw_cfg::FwCfg;
 use devices::pci::PciBus;
+use devices::ahci::Ahci;
+use devices::cd_drive::{CdDrive, DiscTray};
+use devices::ps2::Ps2Keyboard;
 use devices::virtio_blk::VirtioBlk;
 use devices::virtio_console::{ConsoleInput, VirtioConsole};
 use devices::gfxstream::Gfxstream;
@@ -24,13 +30,13 @@ use devices::virtio_pci::{VirtioDevice, VirtioPci};
 use devices::virtio_rng::VirtioRng;
 use devices::virtio_snd::{Playback, VirtioSnd};
 use devices::vmware::HostClocks;
-use machine::Machine;
+use machine::{FirmwareDevices, Machine};
 pub use machine::Exit;
 use memory::GuestMemory;
 pub use network::GuestNetwork;
 use std::io::Write;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use wake::{WakeQueue, Waker};
 use windows::Win32::System::Hypervisor::*;
 
@@ -38,12 +44,24 @@ const PML4_ADDR: usize = 0x9000;
 const PDPT_ADDR: usize = 0xA000;
 const PD_BASE_ADDR: usize = 0xB000;
 
+/// How long the firmware waits for a key that opens its menu, in milliseconds
+const FIRMWARE_WAIT: u16 = 1000;
+
+/// What starts the machine if it is not started inside a kernel
+struct Firmware {
+    flash: Mutex<Flash>,
+    keyboard: Ps2Keyboard,
+}
+
 pub struct VirtualMachine {
     partition: WHV_PARTITION_HANDLE,
     vcpus: Vec<Vcpu>,
     /// Dropped before the memory, which devices may still refer to.
     pci: PciBus,
     pub memory: GuestMemory,
+    firmware: Option<Firmware>,
+    /// The disks and discs in the order the firmware should try them, by their place
+    start_order: Vec<String>,
     clocks: HostClocks,
     wake_queue: Arc<WakeQueue>,
     /// Queues of the devices that have their own thread.
@@ -142,6 +160,8 @@ impl VirtualMachine {
                 memory,
                 vcpus,
                 pci: PciBus::new(machine::interrupt_sink(partition)),
+                firmware: None,
+                start_order: Vec::new(),
                 clocks,
                 wake_queue: Arc::default(),
                 device_queues: Vec::new(),
@@ -149,12 +169,36 @@ impl VirtualMachine {
         }
     }
 
+    /// Makes the machine start like a real PC, with UEFI firmware (OVMF): `code` is its program, and
+    /// `settings` the file with what it remembers. Call this before attaching devices.
+    pub fn install_firmware(&mut self, code: &[u8], settings: &Path) -> std::io::Result<()> {
+        assert_eq!(self.pci.device_count(), 0);
+        self.pci.become_q35();
+        let flash = Mutex::new(Flash::new(&self.memory, code, settings)?);
+        let keyboard = Ps2Keyboard::new(Waker::new(&self.wake_queue, machine::LEGACY_SOURCE));
+        self.firmware = Some(Firmware { flash, keyboard });
+        Ok(())
+    }
+
     /// Attaches a raw disk image as the next virtio-blk device (`/dev/vda`, `/dev/vdb`, ...).
     pub fn attach_disk(&mut self, path: &Path, read_only: bool) -> std::io::Result<()> {
         let serial = format!("aethervm-disk{}", self.pci.device_count());
         let disk = VirtioBlk::open(path, read_only, &serial)?;
-        self.attach(disk);
+        let slot = self.pci.attach(VirtioPci::new(Box::new(disk)), None);
+        self.start_order.push(format!("/pci@i0cf8/scsi@{slot:x}/disk@0,0"));
         Ok(())
+    }
+
+    /// Attaches a CD/DVD drive with a disc image in it, or none. It needs the firmware's
+    /// kind of machine.
+    pub fn attach_disc_drive(&mut self, image: Option<&Path>) -> std::io::Result<DiscTray> {
+        const SATA_FUNCTION: u32 = 2;
+        let drive = CdDrive::new(image)?;
+        let tray = drive.tray();
+        self.pci.attach_to_board(SATA_FUNCTION, Ahci::new(drive));
+        // Before the disks, as systems are installed from discs
+        self.start_order.insert(0, "/pci@i0cf8/pci8086,2922@1f,2/drive@0/disk@0".to_owned());
+        Ok(tray)
     }
 
     /// Attaches a screen like `attach_display`, with 3D acceleration on the host's GPU. `renderer`
@@ -171,6 +215,9 @@ impl VirtualMachine {
             Ok(renderer) => renderer,
             Err(e) => return Err((display, e)),
         };
+        let mut display = display;
+        let resized = waker();
+        display.on_resize(Box::new(move || resized.wake()));
         let device = VirtioPci::new(Box::new(VirtioGpu3d::new(display, renderer)));
         let doorbell = waker();
         self.pci.attach(device, Some(doorbell));
@@ -179,12 +226,15 @@ impl VirtualMachine {
     }
 
     /// Attaches a screen (`/dev/dri/card0` in the guest).
-    pub fn attach_display(&mut self, display: Box<dyn Display>) {
+    pub fn attach_display(&mut self, mut display: Box<dyn Display>) {
+        let resized = self.next_waker();
+        display.on_resize(Box::new(move || resized.wake()));
         self.attach(VirtioGpu::new(display));
     }
 
     pub fn attach_keyboard(&mut self) -> Keyboard {
-        let (device, keyboard) = VirtioInput::keyboard(self.next_waker());
+        let old = self.firmware.as_ref().map(|firmware| firmware.keyboard.clone());
+        let (device, keyboard) = VirtioInput::keyboard(self.next_waker(), old);
         self.attach(device);
         keyboard
     }
@@ -289,8 +339,32 @@ impl VirtualMachine {
             .setup_long_mode(PML4_ADDR as u64, entry_rip, stack_rsp, rsi)
     }
 
+    /// What the firmware needs to know about the machine.
+    fn describe_to_firmware(&self) -> FwCfg {
+        let cpu_count = self.vcpus.len() as u32;
+        const RAM: u32 = 1;
+        let ram = self.memory.regions().flat_map(|(start, size)| {
+            [&start.to_le_bytes()[..], &size.to_le_bytes(), &RAM.to_le_bytes()].concat()
+        });
+        let mut files = vec![
+            ("etc/e820", ram.collect()),
+            ("bootorder", (self.start_order.join("\n") + "\0").into_bytes()),
+            ("etc/boot-menu-wait", FIRMWARE_WAIT.to_le_bytes().to_vec()),
+        ];
+        files.extend(acpi::firmware_files(&self.memory, cpu_count));
+        FwCfg::new(cpu_count as u16, files)
+    }
+
     /// Runs the guest until it stops, and tells why it did.
     pub fn boot(&mut self) -> Result<Exit> {
+        if self.firmware.is_some() {
+            self.vcpus[0].setup_reset()?;
+        }
+        let firmware = self.firmware.as_ref().map(|firmware| FirmwareDevices {
+            flash: &firmware.flash,
+            config: Mutex::new(self.describe_to_firmware()),
+            keyboard: &firmware.keyboard,
+        });
         let machine = Machine::new(
             self.partition,
             &self.memory,
@@ -298,6 +372,7 @@ impl VirtualMachine {
             &self.clocks,
             &self.wake_queue,
             &self.device_queues,
+            firmware,
         );
         machine.run(&self.vcpus)?;
         Ok(machine.exit())

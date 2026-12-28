@@ -1,11 +1,13 @@
 //! Virtual machines for other systems than Android. Each one is a folder in `images/machines` with
 //! its disk and a file with its settings.
 //!
-//! They run Linux, from a disc image or from their own disk; see `linux_boot`.
+//! They run Linux, from a disc image or from their own disk; see `linux_boot`. Other systems, and
+//! Linux where that does not find it, start with firmware like on a real PC.
 
 use crate::androids;
 use crate::controls;
 use crate::disk_image;
+use crate::gpu;
 use crate::linux_boot::{self, Linux};
 use crate::machine_screen::Screen;
 use crate::manager::start_with_output;
@@ -22,8 +24,17 @@ const MACHINES_FOLDER: &str = "machines";
 pub const CONFIG_FILE: &str = "machine.txt";
 /// What the machine writes to its serial port, and what AetherVM has to say about it
 pub const LOG_FILE: &str = "log.txt";
+/// The firmware: its program, and the settings it has in a new machine
+const FIRMWARE_FOLDER: &str = "firmware";
+const FIRMWARE_CODE: &str = "OVMF_CODE_4M.fd";
+const FIRMWARE_SETTINGS: &str = "OVMF_VARS_4M.fd";
+/// The settings of a machine's own firmware
+const OWN_FIRMWARE_SETTINGS: &str = "firmware settings.fd";
 const NO_SYSTEM: &str = "There is no system on the disk yet. Choose the disc image (ISO) of a Linux, \
                          and install it from there.";
+/// Makes systemd tell all programs to draw OpenGL with Vulkan, the desktop's own included. Mesa does
+/// not do so by itself.
+const OPENGL_OPTION: &str = "systemd.setenv=MESA_LOADER_DRIVER_OVERRIDE=zink";
 const MB: usize = 1 << 20;
 const GB: u64 = 1 << 30;
 
@@ -32,27 +43,56 @@ pub const DISK_SIZES: [u32; 7] = [5, 10, 20, 40, 60, 100, 200];
 pub const SCREENS: [(u32, u32); 5] =
     [(1024, 768), (1280, 720), (1280, 800), (1600, 900), (1920, 1080)];
 
+/// How a machine starts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Start {
+    /// Fast if that is possible
+    Automatic,
+    /// Straight into the kernel of a Linux
+    Fast,
+    /// Like a real PC
+    Firmware,
+}
+
+impl Start {
+    const NAMES: [(Self, &str); 3] =
+        [(Self::Automatic, "automatic"), (Self::Fast, "fast"), (Self::Firmware, "firmware")];
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
+    pub start: Start,
     pub cores: u32,
     pub memory_mb: u32,
     /// How large the disk is made at the first start
     pub disk_gb: u32,
+    /// The size of the screen when it starts
     pub screen: (u32, u32),
+    /// Whether the screen gets the size of the window when the user changes that
+    pub follow_window: bool,
     /// The image of the CD or DVD in the drive
     pub disc: Option<PathBuf>,
     pub network: bool,
+    /// Whether Linux may draw on this computer's graphics card
+    pub gpu: bool,
+    /// Whether OpenGL and the desktop use the graphics card too, not only Vulkan. It needs `gpu`,
+    /// and Mesa 25.2 or newer in Linux: with an older one the desktop stays black.
+    pub opengl: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
+            start: Start::Automatic,
             cores: 2,
             memory_mb: 2048,
             disk_gb: 20,
             screen: (1280, 800),
+            follow_window: true,
             disc: None,
             network: true,
+            gpu: false,
+            opengl: false,
         }
     }
 }
@@ -78,6 +118,10 @@ impl Config {
             let Some((key, value)) = line.split_once('=') else { continue };
             let value = value.trim();
             match key.trim() {
+                "start" => {
+                    let known = Start::NAMES.iter().find(|known| known.1 == value);
+                    config.start = known.map_or(config.start, |known| known.0);
+                }
                 "cores" => {
                     set(&mut config.cores, value, |n| (1..=VirtualMachine::MAX_CPUS).contains(n));
                 }
@@ -94,8 +138,11 @@ impl Config {
                         config.screen = (width, height);
                     }
                 }
+                "follow_window" => config.follow_window = value != "off",
                 "disc" => config.disc = (!value.is_empty()).then(|| value.into()),
                 "network" => config.network = value != "off",
+                "gpu" => config.gpu = value == "on",
+                "opengl" => config.opengl = value == "on",
                 _ => {}
             }
         }
@@ -103,12 +150,16 @@ impl Config {
     }
 
     fn to_text(&self) -> String {
-        let Self { cores, memory_mb, disk_gb, screen: (width, height), disc, network } = self;
+        let Self { cores, memory_mb, disk_gb, disc, .. } = self;
+        let (width, height) = self.screen;
+        let start = Start::NAMES.iter().find(|known| known.0 == self.start).unwrap().1;
         let disc = disc.as_ref().map(|disc| disc.display().to_string()).unwrap_or_default();
-        let network = if *network { "on" } else { "off" };
+        let switches = [self.follow_window, self.network, self.gpu, self.opengl];
+        let [follow, network, gpu, opengl] = switches.map(|on| if on { "on" } else { "off" });
         format!(
-            "cores = {cores}\nmemory_mb = {memory_mb}\ndisk_gb = {disk_gb}\n\
-             screen = {width}x{height}\ndisc = {disc}\nnetwork = {network}\n"
+            "start = {start}\ncores = {cores}\nmemory_mb = {memory_mb}\ndisk_gb = {disk_gb}\n\
+             screen = {width}x{height}\nfollow_window = {follow}\ndisc = {disc}\n\
+             network = {network}\ngpu = {gpu}\nopengl = {opengl}\n"
         )
     }
 }
@@ -133,10 +184,16 @@ pub fn free_name(home: &Path, wish: &str) -> String {
     [wish.to_string()].into_iter().chain(numbered).find(is_free).unwrap()
 }
 
+/// How large a machine's disk is and what its file takes, in bytes, once there is one.
+pub fn disk_usage(folder: &Path) -> Option<(u64, u64)> {
+    let disk = folder.join(androids::DISK).metadata().ok()?;
+    Some((disk.len(), androids::size(folder)))
+}
+
 /// Adds a machine that nobody has started yet.
-pub fn create(home: &Path, name: &str) -> io::Result<PathBuf> {
+pub fn create(home: &Path, name: &str, config: &Config) -> io::Result<PathBuf> {
     let folder = androids::create_folder(home)?;
-    Config::default().save(&folder)?;
+    config.save(&folder)?;
     androids::rename(&folder, name)?;
     Ok(folder)
 }
@@ -158,6 +215,8 @@ pub fn start(folder: &Path) -> io::Result<()> {
 
 /// Runs a machine until it is switched off.
 pub fn run(folder: &Path) -> Result<(), Box<dyn Error>> {
+    // Windows' file dialog changes the current folder while it is open.
+    let folder = &std::path::absolute(folder)?;
     let _lock = androids::lock_soon(folder).map_err(|_| "It is already running.")?;
     let mut config = Config::load(folder);
     let disk = folder.join(androids::DISK);
@@ -165,28 +224,39 @@ pub fn run(folder: &Path) -> Result<(), Box<dyn Error>> {
         linux_boot::find(image).map_err(|e| format!("{} cannot be read: {e}", image.display()))
     };
     let linux = match &config.disc {
-        Some(disc) => start_from(disc)?.ok_or(
-            "There is no Linux on the disc that AetherVM can start. Windows and other systems \
-             do not work yet.",
-        )?,
+        _ if config.start == Start::Firmware => None,
+        Some(disc) => start_from(disc)?,
         None if !disk.exists() => return Err(NO_SYSTEM.into()),
-        None => start_from(&disk)?.ok_or(NO_SYSTEM)?,
+        None => start_from(&disk)?,
     };
-    let has_system = |disk: &Path| linux_boot::find(disk).is_ok_and(|linux| linux.is_some());
-    let was_installed = has_system(&disk);
+    if linux.is_none() && config.start == Start::Fast {
+        let missing = "There is no Linux that AetherVM can start by itself. In the settings, under \
+                       System, let the machine start with firmware.";
+        return Err(missing.into());
+    }
+    let was_installed = linux_boot::has_system(&disk);
     // Only now, as its size is final.
     if !disk.exists() {
         disk_image::create_blank(&disk, config.disk_gb as u64 * GB)?;
     }
 
     let mut vm = VirtualMachine::new(config.memory_mb as usize * MB, config.cores)?;
+    let has_firmware = linux.is_none();
+    if has_firmware {
+        install_firmware(&mut vm, folder)?;
+    }
     crate::attach_disk(&mut vm, &disk, false)?;
-    if let Some(disc) = &config.disc {
+    let mut tray = None;
+    if has_firmware {
+        let drive = vm.attach_disc_drive(config.disc.as_deref());
+        let name = || config.disc.clone().unwrap_or_default();
+        tray = Some(drive.map_err(|e| format!("{} cannot be read: {e}", name().display()))?);
+    } else if let Some(disc) = &config.disc {
         crate::attach_disk(&mut vm, disc, true)?;
     }
-    let screen = Screen::open(config.screen, folder.into())?;
+    let screen = Screen::open(config.screen, config.follow_window, folder.into(), tray)?;
     let input = screen.input();
-    vm.attach_display(Box::new(screen));
+    let has_gpu = attach_screen(&mut vm, screen, config.gpu, folder);
     input.connect(vm.attach_keyboard(), vm.attach_mouse());
     vm.attach_rng();
     if config.network {
@@ -195,16 +265,16 @@ pub fn run(folder: &Path) -> Result<(), Box<dyn Error>> {
     if let Err(e) = vm.attach_sound_card() {
         eprintln!("[AetherVM] No sound: {e}");
     }
-    let Linux { kernel, initrd, options } = linux;
-    println!("[AetherVM] Linux options: {options}");
-    let start = load_linux_bzimage(&vm.memory, &kernel, initrd.as_deref(), &options)?;
-    drop((kernel, initrd));
-    vm.init_long_mode(start.entry_rip, 0x80000, start.boot_params_rsi)?;
+    if let Some(linux) = linux {
+        load_linux(&vm, linux, config.opengl, has_gpu)?;
+    }
     match vm.boot()? {
         Exit::PowerOff => {}
         Exit::Reboot => {
+            // The user may have changed it meanwhile.
+            config = Config::load(folder);
             // The disc has installed a system, so its work is done.
-            if config.disc.is_some() && !was_installed && has_system(&disk) {
+            if config.disc.is_some() && !was_installed && linux_boot::has_system(&disk) {
                 config.disc = None;
                 config.save(folder)?;
             }
@@ -219,6 +289,64 @@ pub fn run(folder: &Path) -> Result<(), Box<dyn Error>> {
     std::process::exit(0)
 }
 
+/// Puts Linux in the machine's memory, so that it starts right there.
+fn load_linux(
+    vm: &VirtualMachine,
+    linux: Linux,
+    opengl: bool,
+    has_gpu: bool,
+) -> Result<(), Box<dyn Error>> {
+    let Linux { kernel, initrd, mut options } = linux;
+    if opengl && has_gpu {
+        options = format!("{OPENGL_OPTION} {options}");
+    } else if opengl {
+        println!("[AetherVM] OpenGL stays on the CPU, as the machine does not use the GPU.");
+    }
+    println!("[AetherVM] Linux options: {options}");
+    let start = load_linux_bzimage(&vm.memory, &kernel, initrd.as_deref(), &options)?;
+    vm.init_long_mode(start.entry_rip, 0x80000, start.boot_params_rsi)?;
+    Ok(())
+}
+
+/// Lets the machine start with firmware, which finds the system by itself.
+fn install_firmware(vm: &mut VirtualMachine, folder: &Path) -> Result<(), String> {
+    let source = home().with_file_name(FIRMWARE_FOLDER);
+    let fail = |e| format!("The firmware in {} cannot be used: {e}", source.display());
+    let code = fs::read(source.join(FIRMWARE_CODE)).map_err(fail)?;
+    let settings = folder.join(OWN_FIRMWARE_SETTINGS);
+    if !settings.exists() {
+        fs::copy(source.join(FIRMWARE_SETTINGS), &settings).map_err(fail)?;
+    }
+    println!("[AetherVM] Starting with firmware");
+    vm.install_firmware(&code, &settings).map_err(fail)
+}
+
+/// Returns whether Linux can draw on the graphics card.
+fn attach_screen(vm: &mut VirtualMachine, screen: Screen, gpu: bool, folder: &Path) -> bool {
+    let renderer = if gpu { gpu::find_renderer() } else { None };
+    let Some(renderer) = renderer else {
+        if gpu {
+            println!("[AetherVM] Drawing on the CPU: no Android SDK with the emulator was found.");
+        }
+        vm.attach_display(Box::new(screen));
+        return false;
+    };
+    if let Err(e) = gpu::add_linux_layer(folder) {
+        println!("[AetherVM] Linux programs may not reach the GPU: {e}");
+    }
+    match vm.attach_accelerated_display(Box::new(screen), &renderer) {
+        Ok(()) => {
+            println!("[AetherVM] Drawing on the GPU with {}", renderer.display());
+            true
+        }
+        Err((screen, e)) => {
+            println!("[AetherVM] Drawing on the CPU: cannot use {}: {e}", renderer.display());
+            vm.attach_display(screen);
+            false
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -226,12 +354,16 @@ mod tests {
     #[test]
     fn settings_survive_saving() {
         let config = Config {
+            start: Start::Firmware,
             cores: 3,
             memory_mb: 4096,
             disk_gb: 40,
             screen: (1920, 1080),
+            follow_window: false,
             disc: Some("C:\\My discs\\a=b.iso".into()),
             network: false,
+            gpu: true,
+            opengl: true,
         };
         assert_eq!(Config::parse(&config.to_text()), config);
         assert_eq!(Config::parse(&Config::default().to_text()), Config::default());
@@ -243,8 +375,8 @@ mod tests {
     fn machines_come_and_go() {
         let home = env::temp_dir().join(format!("aethervm machines {}", std::process::id()));
         let _ = fs::remove_dir_all(&home);
-        let first = create(&home, "Alpine").unwrap();
-        create(&home, "Debian").unwrap();
+        let first = create(&home, "Alpine", &Config::default()).unwrap();
+        create(&home, "Debian", &Config::default()).unwrap();
         assert_eq!(free_name(&home, "Linux"), "Linux");
         assert_eq!(free_name(&home, "Debian"), "Debian 2");
         assert_eq!(Config::load(&first), Config::default());

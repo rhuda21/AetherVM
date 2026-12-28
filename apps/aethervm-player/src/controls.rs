@@ -1,6 +1,7 @@
 //! Carries out what the toolbar and the window ask of Android, over the debugging connection.
 
 use crate::adb::{self, Adb};
+use crate::screenshot;
 use crate::settings::Settings;
 use crate::sharing;
 use crate::window::Notices;
@@ -13,7 +14,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::time::Duration;
 use std::{env, fs, io, thread};
-use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{HSTRING, w};
@@ -156,12 +156,7 @@ fn take_screenshot(mut adb: Adb<TcpStream>, folder: &Path) -> io::Result<String>
     if !picture.starts_with(b"\x89PNG") {
         return Err(io::Error::other(String::from_utf8_lossy(&picture).into_owned()));
     }
-    fs::create_dir_all(folder)?;
-    let t = unsafe { GetLocalTime() };
-    let name = format!(
-        "Screenshot {}-{:02}-{:02} {:02}.{:02}.{:02}.{:03}.png",
-        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds
-    );
-    fs::write(folder.join(&name), picture)?;
-    Ok(name)
+    let file = screenshot::new_file(folder)?;
+    fs::write(&file, picture)?;
+    Ok(file.file_name().unwrap_or_default().to_string_lossy().into())
 }

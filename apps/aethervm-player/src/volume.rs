@@ -71,6 +71,40 @@ pub fn partitions(disk: &Source) -> Vec<u64> {
     places
 }
 
+/// Whether a disk has a partition with a system the firmware can start: a FAT volume with the folder
+/// `EFI` in it.
+pub fn has_boot_partition(disk: &Source) -> bool {
+    let has_folder = |start| {
+        let volume = Source { start, ..disk.clone() };
+        has_efi_folder(&volume).unwrap_or(false)
+    };
+    partitions(disk).into_iter().skip(1).any(has_folder)
+}
+
+fn has_efi_folder(volume: &Source) -> io::Result<bool> {
+    const ENTRY_SIZE: u64 = 32;
+    const FOLDER: u8 = 0x10;
+    let head = volume.read(0, 512)?;
+    let is_fat = &head[82..85] == b"FAT" || &head[54..57] == b"FAT";
+    if !is_fat || head[510..] != [0x55, 0xAA] {
+        return Ok(false);
+    }
+    let sector = le16(&head, 11) as u64;
+    let cluster = head[13] as u64 * sector;
+    let tables = le16(&head, 14) as u64 * sector;
+    let (small_table, root_entries) = (le16(&head, 22) as u64, le16(&head, 17) as u64);
+    let (root, size) = if small_table != 0 {
+        (tables + head[16] as u64 * small_table * sector, root_entries * ENTRY_SIZE)
+    } else {
+        // FAT32 keeps it among the files. Its first part is enough.
+        let files = tables + head[16] as u64 * le32(&head, 36) as u64 * sector;
+        (files + (le32(&head, 44) as u64).saturating_sub(2) * cluster, cluster)
+    };
+    let entries = volume.read(root, size)?;
+    let mut entries = entries.chunks_exact(ENTRY_SIZE as usize);
+    Ok(entries.any(|entry| &entry[..11] == b"EFI        " && entry[11] & FOLDER != 0))
+}
+
 pub fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
@@ -90,4 +124,35 @@ pub fn le32(data: &[u8], at: usize) -> u32 {
 
 pub fn le64(data: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(data[at..at + 8].try_into().unwrap())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_boot_partition_is_recognised_by_its_folder() {
+        const PARTITION: usize = 4 * 512;
+        let mut image = vec![0; 32 * 512];
+        image[446 + 4] = 0xEF;
+        image[446 + 8] = 4;
+        image[510..512].copy_from_slice(&[0x55, 0xAA]);
+        let fat = &mut image[PARTITION..];
+        fat[11..13].copy_from_slice(&512u16.to_le_bytes());
+        // One sector per cluster, two reserved, two tables of three sectors; the root is cluster 2.
+        (fat[13], fat[14], fat[16], fat[36], fat[44]) = (1, 2, 2, 3, 2);
+        fat[82..87].copy_from_slice(b"FAT32");
+        fat[510..512].copy_from_slice(&[0x55, 0xAA]);
+        let path = std::env::temp_dir().join(format!("aethervm boot {}", std::process::id()));
+        let check = |image: &[u8]| {
+            std::fs::write(&path, image).unwrap();
+            let file = Arc::new(File::open(&path).unwrap());
+            has_boot_partition(&Source { file, start: 0 })
+        };
+        assert!(!check(&image));
+        let entry = PARTITION + 8 * 512 + 32;
+        image[entry..entry + 12].copy_from_slice(b"EFI        \x10");
+        assert!(check(&image));
+        std::fs::remove_file(path).unwrap();
+    }
 }

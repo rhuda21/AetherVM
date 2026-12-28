@@ -16,6 +16,12 @@ pub const SHARED_MEMORY_SIZE: u64 = 0x2_0000_0000;
 const CONFIG_ADDRESS: u16 = 0xCF8;
 const CONFIG_DATA: u16 = 0xCFC;
 const SLOT_COUNT: usize = 32;
+/// Where a PC with Intel's Q35 board keeps the settings of all PCI devices in memory, and how much
+/// that is.
+const Q35_CONFIG_BASE: u64 = 0xE000_0000;
+const Q35_CONFIG_SIZE: u64 = 0x1000_0000;
+/// The slot of that board's own devices
+const Q35_SLOT: usize = 31;
 /// Android's ranchu fstab expects its first disk at 00:03.0 and metadata at 00:06.0.
 const FIRST_DEVICE_SLOT: usize = 3;
 
@@ -69,21 +75,40 @@ impl ConfigSpace {
     }
 }
 
+/// A device on the bus. It has one window in memory.
+pub trait PciDevice: Send {
+    fn config(&mut self) -> &mut ConfigSpace;
+    fn window_size(&self) -> u32;
+    fn set_window(&mut self, address: u32);
+    /// The address of the window, if the guest has switched it on.
+    fn window(&self) -> Option<u32>;
+    fn read(&mut self, offset: u32, size: u8) -> u64;
+    fn write(&mut self, offset: u32, size: u8, val: u64, mem: &GuestMemory);
+    /// Handles waiting buffers and delivers any new input to the driver.
+    fn poll(&mut self, mem: &GuestMemory);
+    fn take_msi(&mut self) -> Option<Msi>;
+}
+
 /// PCI bus 0, reached through configuration mechanism #1 (ports 0xCF8/0xCFC).
 ///
 /// Each device has its own lock, so CPUs using different devices do not wait for each other.
 pub struct PciBus {
     address: AtomicU32,
     host_bridge: Mutex<ConfigSpace>,
+    /// The part of a Q35 board that connects old devices, if this is one
+    isa_bridge: Option<Mutex<ConfigSpace>>,
     slots: Vec<Slot>,
     sink: MsiSink,
 }
 
 struct Slot {
+    /// The slot and function number, as in an address
+    location: u32,
+    window_size: u32,
     /// Copy of the device's BAR address, or `UNMAPPED`. Finding the device behind an address
     /// must not wait for devices that are busy.
     bar: AtomicU32,
-    device: Mutex<VirtioPci>,
+    device: Mutex<Box<dyn PciDevice>>,
     /// Wakes the thread that handles the device's buffers, if it has its own.
     doorbell: Option<Waker>,
 }
@@ -93,9 +118,9 @@ const UNMAPPED: u32 = u32::MAX;
 impl Slot {
     /// Runs `access`, then sends the interrupts it caused. They are sent before unlocking so
     /// that none arrives after another CPU has masked it.
-    fn with_device<T>(&self, sink: &MsiSink, access: impl FnOnce(&mut VirtioPci) -> T) -> T {
+    fn with_device<T>(&self, sink: &MsiSink, access: impl FnOnce(&mut dyn PciDevice) -> T) -> T {
         let mut device = self.device.lock().unwrap();
-        let result = access(&mut device);
+        let result = access(&mut **device);
         while let Some(msi) = device.take_msi() {
             sink(&msi);
         }
@@ -108,19 +133,63 @@ impl PciBus {
         Self {
             address: AtomicU32::new(0),
             host_bridge: Mutex::new(ConfigSpace::new(0x1B36, 0x0008, 0x06_0000)),
+            isa_bridge: None,
             slots: Vec::new(),
             sink,
         }
     }
 
+    /// Makes this the bus of a Q35 board, the kind of PC that the firmware knows.
+    pub fn become_q35(&mut self) {
+        let mut host_bridge = ConfigSpace::new(0x8086, 0x29C0, 0x06_0000);
+        // Memory window for these settings, and the write protection of the old BIOS area. They are
+        // kept, but change nothing here.
+        host_bridge.set_writable(0x60, &[0xFF; 8]);
+        host_bridge.set_writable(0x90, &[0xFF; 7]);
+        let mut isa_bridge = ConfigSpace::new(0x8086, 0x2918, 0x06_0100);
+        isa_bridge.set(0x0E, &[0x80]); // The slot has several functions
+        isa_bridge.set_writable(0x04, &[0x07]);
+        isa_bridge.set(0x40, &[1]); // Port of the power management: see acpi.rs
+        isa_bridge.set_writable(0x40, &[0x80, 0xFF, 0, 0, 0xFF]);
+        for (start, len) in [(0x60, 4), (0x68, 4), (0x80, 16), (0xF0, 4)] {
+            isa_bridge.set_writable(start, &[0xFF; 16][..len]);
+        }
+        self.host_bridge = Mutex::new(host_bridge);
+        self.isa_bridge = Some(Mutex::new(isa_bridge));
+    }
+
     /// Plugs `device` into the next free slot and assigns its BAR.
     /// If there is a `doorbell`, new buffers only ring it, and `poll` handles them.
-    pub fn attach(&mut self, mut device: VirtioPci, doorbell: Option<Waker>) {
-        let index = self.slots.len();
-        assert!(FIRST_DEVICE_SLOT + index < SLOT_COUNT, "PCI bus is full");
-        device.set_bar(MMIO_BASE + index as u32 * VirtioPci::BAR_SIZE);
-        let (bar, device) = (AtomicU32::new(UNMAPPED), Mutex::new(device));
-        self.slots.push(Slot { bar, device, doorbell });
+    /// Attaches a device to the next free slot, whose number it returns.
+    pub fn attach(
+        &mut self,
+        device: impl PciDevice + 'static,
+        doorbell: Option<Waker>,
+    ) -> usize {
+        let slot = FIRST_DEVICE_SLOT + self.slots.len();
+        let end = if self.isa_bridge.is_some() { Q35_SLOT } else { SLOT_COUNT };
+        assert!(slot < end, "PCI bus is full");
+        self.attach_at((slot << 3) as u32, device, doorbell);
+        slot
+    }
+
+    /// Adds a device that belongs to the Q35 board, as `function` of its slot.
+    pub fn attach_to_board(&mut self, function: u32, device: impl PciDevice + 'static) {
+        assert!(self.isa_bridge.is_some());
+        self.attach_at((Q35_SLOT << 3) as u32 | function, device, None);
+    }
+
+    fn attach_at(
+        &mut self,
+        location: u32,
+        mut device: impl PciDevice + 'static,
+        doorbell: Option<Waker>,
+    ) {
+        let window_size = device.window_size();
+        device.set_window(MMIO_BASE + self.slots.len() as u32 * window_size);
+        let device: Mutex<Box<dyn PciDevice>> = Mutex::new(Box::new(device));
+        let bar = AtomicU32::new(UNMAPPED);
+        self.slots.push(Slot { location, window_size, bar, device, doorbell });
     }
 
     pub fn device_count(&self) -> usize {
@@ -134,20 +203,37 @@ impl PciBus {
     /// Runs `access` on the configuration space and byte offset the address register selects.
     fn with_selected<T>(&self, access: impl FnOnce(&mut ConfigSpace, usize) -> T) -> Option<T> {
         let addr = self.address.load(Ordering::Relaxed);
-        let (bus, slot, function) = ((addr >> 16) & 0xFF, (addr >> 11) & 0x1F, (addr >> 8) & 7);
-        if (addr & 0x8000_0000) == 0 || bus != 0 || function != 0 {
+        if (addr & 0x8000_0000) == 0 {
             return None;
         }
-        let offset = (addr & 0xFC) as usize;
-        if slot == 0 {
-            return Some(access(&mut self.host_bridge.lock().unwrap(), offset));
+        self.with_config((addr >> 8) & 0xFFFF, |config| access(config, (addr & 0xFC) as usize))
+    }
+
+    /// Runs `access` on the configuration space of the device at `location`: its bus, slot and
+    /// function number.
+    fn with_config<T>(
+        &self,
+        location: u32,
+        access: impl FnOnce(&mut ConfigSpace) -> T,
+    ) -> Option<T> {
+        if location == 0 {
+            return Some(access(&mut self.host_bridge.lock().unwrap()));
         }
-        let slot = self.slots.get((slot as usize).checked_sub(FIRST_DEVICE_SLOT)?)?;
+        if let (Some(bridge), true) = (&self.isa_bridge, location == (Q35_SLOT << 3) as u32) {
+            return Some(access(&mut bridge.lock().unwrap()));
+        }
+        let slot = self.slots.iter().find(|slot| slot.location == location)?;
         Some(slot.with_device(&self.sink, |device| {
-            let result = access(&mut device.config, offset);
-            slot.bar.store(device.mapped_bar().unwrap_or(UNMAPPED), Ordering::Release);
+            let result = access(device.config());
+            slot.bar.store(device.window().unwrap_or(UNMAPPED), Ordering::Release);
             result
         }))
+    }
+
+    /// Splits an address in the memory window of all settings into the device and the offset.
+    fn q35_config(&self, gpa: u64) -> Option<(u32, usize)> {
+        let offset = gpa.checked_sub(Q35_CONFIG_BASE).filter(|&offset| offset < Q35_CONFIG_SIZE)?;
+        self.isa_bridge.is_some().then_some(((offset >> 12) as u32, offset as usize & 0xFFF))
     }
 
     pub fn io_read(&self, port: u16, size: u8) -> u32 {
@@ -192,24 +278,39 @@ impl PciBus {
         self.slots.iter().find_map(|slot| {
             let bar = slot.bar.load(Ordering::Acquire);
             let offset = gpa.checked_sub(bar as u64).filter(|_| bar != UNMAPPED)?;
-            (offset < VirtioPci::BAR_SIZE as u64).then_some((slot, offset as u32))
+            (offset < slot.window_size as u64).then_some((slot, offset as u32))
         })
     }
 
     /// Returns `None` if no device decodes `gpa`.
     pub fn mmio_read(&self, gpa: u64, size: u8) -> Option<u64> {
+        if let Some((location, offset)) = self.q35_config(gpa) {
+            return self.with_config(location, |config| {
+                let bytes = (offset..offset + size as usize).rev();
+                // Beyond the first 256 bytes nothing is there.
+                bytes.fold(0, |val, i| val << 8 | config.data.get(i).copied().unwrap_or(0) as u64)
+            });
+        }
         let (slot, offset) = self.slot_at(gpa)?;
-        Some(slot.with_device(&self.sink, |device| device.bar_read(offset, size)))
+        Some(slot.with_device(&self.sink, |device| device.read(offset, size)))
     }
 
     /// Writes to an address no device decodes are dropped.
     pub fn mmio_write(&self, gpa: u64, size: u8, val: u64, mem: &GuestMemory) {
-        if let Some((slot, offset)) = self.slot_at(gpa) {
+        if let Some((location, offset)) = self.q35_config(gpa) {
+            self.with_config(location, |config| {
+                for (i, byte) in val.to_le_bytes().iter().take(size as usize).enumerate() {
+                    if offset + i < config.data.len() {
+                        config.write_byte(offset + i, *byte);
+                    }
+                }
+            });
+        } else if let Some((slot, offset)) = self.slot_at(gpa) {
             match &slot.doorbell {
                 Some(doorbell) if VirtioPci::is_notification(offset) => return doorbell.wake(),
                 _ => {}
             }
-            slot.with_device(&self.sink, |device| device.bar_write(offset, size, val, mem));
+            slot.with_device(&self.sink, |device| device.write(offset, size, val, mem));
         }
     }
 
@@ -259,6 +360,20 @@ mod tests {
         let mut bus = PciBus::new(Arc::new(|_: &Msi| {}));
         bus.attach(VirtioPci::new(Box::new(Dummy)), None);
         bus
+    }
+
+    #[test]
+    fn q35_settings_are_in_memory_too() {
+        let mut bus = PciBus::new(Arc::new(|_: &Msi| {}));
+        bus.become_q35();
+        bus.attach(VirtioPci::new(Box::new(Dummy)), None);
+        let read = |slot: u64, offset, size| bus.mmio_read(0xE000_0000 | slot << 15 | offset, size);
+        assert_eq!(read(0, 0, 4), Some(0x29C0_8086));
+        assert_eq!((read(31, 2, 2), read(31, 0x40, 4)), (Some(0x2918), Some(1)));
+        assert_eq!((read(3, 0, 4), read(3, 0x100, 4), read(4, 0, 4)), (Some(0x1042_1AF4), Some(0), None));
+        let mem = GuestMemory::for_tests(0x1000);
+        bus.mmio_write(0xE000_0000 | 3 << 15 | 4, 2, 6, &mem);
+        assert_eq!(bus.mmio_read(MMIO_BASE as u64 + 0x2000, 4), Some(0x0403_0201));
     }
 
     fn select(bus: &PciBus, slot: u32, reg: u32) {

@@ -1,8 +1,10 @@
+use super::ps2::Ps2Keyboard;
 use super::virtio_pci::VirtioDevice;
 use super::virtqueue::Descriptor;
 use crate::memory::GuestMemory;
 use crate::wake::Waker;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 const EVENT_QUEUE: usize = 0;
@@ -44,6 +46,7 @@ type Pending = Arc<Mutex<VecDeque<[u8; EVENT_SIZE]>>>;
 
 struct Sender {
     pending: Pending,
+    has_driver: Arc<AtomicBool>,
     waker: Waker,
 }
 
@@ -67,12 +70,19 @@ impl Sender {
 }
 
 /// Presses keys on the guest's keyboard.
-pub struct Keyboard(Sender);
+pub struct Keyboard {
+    sender: Sender,
+    /// The old kind of keyboard, used while the guest has no driver for the other one
+    old: Option<Ps2Keyboard>,
+}
 
 impl Keyboard {
     /// Reports a key, given as a Linux key code, going down or up.
     pub fn key(&self, code: u16, down: bool) {
-        self.0.send(&[(EV_KEY, code, down as u32)]);
+        match &self.old {
+            Some(old) if !self.sender.has_driver.load(Ordering::Relaxed) => old.key(code, down),
+            _ => self.sender.send(&[(EV_KEY, code, down as u32)]),
+        }
     }
 }
 
@@ -158,15 +168,16 @@ pub struct VirtioInput {
     /// Absolute axes with their highest value.
     axes: Vec<(u16, u32)>,
     pending: Pending,
+    has_driver: Arc<AtomicBool>,
     config: [u8; CONFIG_SIZE],
 }
 
 impl VirtioInput {
-    pub fn keyboard(waker: Waker) -> (Self, Keyboard) {
+    pub fn keyboard(waker: Waker, old: Option<Ps2Keyboard>) -> (Self, Keyboard) {
         let keys = (1..=KEY_LAST).chain([KEY_APPSELECT]);
         let (device, sender) =
             Self::new("Keyboard", keys.collect(), Vec::new(), waker);
-        (device, Keyboard(sender))
+        (device, Keyboard { sender, old })
     }
 
     pub fn touchscreen(width: u32, height: u32, waker: Waker) -> (Self, Touchscreen) {
@@ -194,7 +205,9 @@ impl VirtioInput {
         waker: Waker,
     ) -> (Self, Sender) {
         let pending = Pending::default();
-        let sender = Sender { pending: Arc::clone(&pending), waker };
+        let has_driver = Arc::<AtomicBool>::default();
+        let sender =
+            Sender { pending: Arc::clone(&pending), has_driver: Arc::clone(&has_driver), waker };
         let device = Self {
             name,
             direct: false,
@@ -202,6 +215,7 @@ impl VirtioInput {
             keys,
             axes,
             pending,
+            has_driver,
             config: [0; CONFIG_SIZE],
         };
         (device, sender)
@@ -247,6 +261,14 @@ impl VirtioDevice for VirtioInput {
 
     fn features(&self) -> u64 {
         0
+    }
+
+    fn accept_features(&mut self, _features: u64) {
+        self.has_driver.store(true, Ordering::Relaxed);
+    }
+
+    fn reset(&mut self, _mem: &GuestMemory) {
+        self.has_driver.store(false, Ordering::Relaxed);
     }
 
     fn config(&self) -> &[u8] {

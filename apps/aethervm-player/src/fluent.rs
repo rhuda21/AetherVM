@@ -413,6 +413,83 @@ impl Canvas {
         }
     }
 
+    /// Draws a line of a list of sections or tabs.
+    pub fn tab(&self, area: Rect, icon: char, title: &str, chosen: bool, look: Look, theme: &Theme) {
+        let look = if chosen && look != Look::Pressed { Look::Hovered } else { look };
+        self.subtle(area, look, theme);
+        if chosen {
+            self.mark(area, theme);
+        }
+        self.icon(icon, Rect { width: 44.0, ..area }, Font::Icon, theme.text);
+        let text = Rect { x: area.x + 44.0, width: area.width - 48.0, ..area };
+        self.text(title, text, Font::Body, Align::Left, theme.text);
+    }
+
+    /// Marks the chosen line of a list.
+    pub fn mark(&self, area: Rect, theme: &Theme) {
+        let mark = Rect::new(area.x, area.y + (area.height - 16.0) / 2.0, 3.0, 16.0);
+        self.fill(mark, 1.5, theme.accent);
+    }
+
+    /// Draws a line of an open list or menu.
+    pub fn list_line(
+        &self,
+        area: Rect,
+        text: &str,
+        chosen: bool,
+        focused: bool,
+        look: Look,
+        theme: &Theme,
+    ) {
+        let look = if chosen && look != Look::Pressed { Look::Hovered } else { look };
+        self.subtle(area, look, theme);
+        if chosen {
+            self.mark(area, theme);
+        }
+        if focused {
+            self.outline(area, RADIUS, 2.0, theme.text);
+        }
+        let text_area = Rect { x: area.x + 11.0, width: area.width - 16.0, ..area };
+        self.text(text, text_area, Font::Body, Align::Left, theme.text);
+    }
+
+    /// Draws a box that opens a list, with what is chosen.
+    pub fn drop_down(&self, area: Rect, text: &str, look: Look, theme: &Theme) {
+        let (fill, colour) = match look {
+            Look::Normal => (theme.control, theme.text),
+            Look::Hovered => (theme.control_hovered, theme.text),
+            Look::Pressed => (theme.control_pressed, theme.text_secondary),
+            Look::Disabled => (theme.control_pressed, theme.text_disabled),
+        };
+        self.fill(area, RADIUS, fill);
+        self.outline(area, RADIUS, 1.0, theme.control_edge);
+        let text_area = Rect { x: area.x + 11.0, width: area.width - 40.0, ..area };
+        self.text(text, text_area, Font::Body, Align::Left, colour);
+        let arrow = Rect { x: area.right() - 32.0, width: 32.0, ..area };
+        let colour = if look == Look::Disabled { colour } else { theme.text_secondary };
+        self.icon('\u{E70D}', arrow, Font::SmallIcon, colour);
+    }
+
+    /// Draws a switch, with its state in words to its left.
+    pub fn switch(&self, area: Rect, on: bool, look: Look, theme: &Theme) {
+        let enabled = look != Look::Disabled;
+        let pick = |usual, disabled| if enabled { usual } else { disabled };
+        let radius = area.height / 2.0;
+        let (text, x, colour) = if on {
+            self.fill(area, radius, pick(theme.accent, theme.accent_disabled));
+            ("On", area.right() - 10.0, pick(theme.on_accent, theme.on_accent_disabled))
+        } else {
+            self.fill(area, radius, theme.control);
+            self.outline(area, radius - 0.5, 1.0, pick(theme.strong_edge, theme.text_disabled));
+            ("Off", area.x + 10.0, pick(theme.text_secondary, theme.text_disabled))
+        };
+        let knob = if matches!(look, Look::Hovered | Look::Pressed) { 7.0 } else { 6.0 };
+        self.circle((x, area.y + radius), knob, colour);
+        let label = Rect { x: area.x - 52.0, width: 40.0, ..area };
+        let colour = pick(theme.text, theme.text_disabled);
+        self.text(text, label, Font::Body, Align::Right, colour);
+    }
+
     /// Draws the background of a list or menu that is over everything else.
     pub fn flyout(&self, area: Rect, theme: &Theme) {
         // A soft shadow

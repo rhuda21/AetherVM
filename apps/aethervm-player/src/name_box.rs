@@ -71,16 +71,22 @@ pub fn focus(name_box: HWND) {
     let _ = unsafe { SetFocus(name_box) };
 }
 
+/// What is in the box.
+pub fn text(name_box: HWND) -> String {
+    let mut text = [0; 2 * LONGEST_NAME + 1];
+    let length = unsafe { GetWindowTextW(name_box, &mut text) };
+    String::from_utf16_lossy(&text[..length as usize])
+}
+
 /// Removes the box, and returns what is in it.
 pub fn take(name_box: HWND) -> String {
-    let mut text = [0; 2 * LONGEST_NAME + 1];
+    let text = text(name_box);
     unsafe {
-        let length = GetWindowTextW(name_box, &mut text);
         let font = SendMessageW(name_box, WM_GETFONT, WPARAM(0), LPARAM(0));
         let _ = DestroyWindow(name_box);
         let _ = DeleteObject(HFONT(font.0 as *mut _));
-        String::from_utf16_lossy(&text[..length as usize])
     }
+    text
 }
 
 /// Answers the box's WM_CTLCOLOREDIT.

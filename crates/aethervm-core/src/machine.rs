@@ -2,8 +2,11 @@
 
 use crate::acpi;
 use crate::cpu::Vcpu;
+use crate::devices::flash::Flash;
+use crate::devices::fw_cfg::FwCfg;
 use crate::devices::ioapic::{self, IoApic};
 use crate::devices::pci::{Msi, MsiSink, PciBus};
+use crate::devices::ps2::{Ps2Controller, Ps2Keyboard};
 use crate::devices::rtc::Rtc;
 use crate::devices::serial::SerialConsole;
 use crate::devices::vmware::HostClocks;
@@ -15,10 +18,13 @@ use std::thread;
 use std::time::Instant;
 use windows::Win32::System::Hypervisor::*;
 
-/// `WakeQueue` source for keyboard input to the serial port. Lower ones are PCI devices.
-const SERIAL_SOURCE: usize = 31;
+/// `WakeQueue` source for keyboard input to the serial or PS/2 port. Lower ones are PCI devices.
+pub const LEGACY_SOURCE: usize = 31;
 const SERIAL_PORTS: std::ops::RangeInclusive<u16> = 0x3F8..=0x3FF;
 const SERIAL_IRQ: usize = 4;
+const KEYBOARD_IRQ: usize = 1;
+/// Port for the firmware's messages
+const DEBUG_PORT: u16 = 0x402;
 const PM_TIMER_HZ: u128 = 3_579_545;
 
 /// Why a VM stopped.
@@ -34,6 +40,7 @@ pub struct Machine<'a> {
     pub memory: &'a GuestMemory,
     pub clocks: &'a HostClocks,
     pci: &'a PciBus,
+    firmware: Option<FirmwareDevices<'a>>,
     legacy: Mutex<LegacyDevices>,
     wake_queue: &'a Arc<WakeQueue>,
     device_queues: &'a [Arc<WakeQueue>],
@@ -42,16 +49,32 @@ pub struct Machine<'a> {
     exit: OnceLock<Exit>,
 }
 
+/// What only a machine with firmware has.
+pub struct FirmwareDevices<'a> {
+    pub flash: &'a Mutex<Flash>,
+    pub config: Mutex<FwCfg>,
+    pub keyboard: &'a Ps2Keyboard,
+}
+
 /// Rarely used devices, all behind one lock.
 struct LegacyDevices {
     ioapic: IoApic,
     serial: SerialConsole,
     rtc: Rtc,
+    keyboard: Option<Ps2Controller>,
 }
 
 impl LegacyDevices {
     fn update_serial_irq(&mut self) {
         self.ioapic.set_line(SERIAL_IRQ, self.serial.has_pending_irq());
+    }
+
+    fn update_keyboard_irq(&mut self) {
+        if let Some(keyboard) = &self.keyboard {
+            // Each byte needs its own edge.
+            self.ioapic.set_line(KEYBOARD_IRQ, false);
+            self.ioapic.set_line(KEYBOARD_IRQ, keyboard.wants_interrupt());
+        }
     }
 }
 
@@ -100,16 +123,19 @@ impl<'a> Machine<'a> {
         clocks: &'a HostClocks,
         wake_queue: &'a Arc<WakeQueue>,
         device_queues: &'a [Arc<WakeQueue>],
+        firmware: Option<FirmwareDevices<'a>>,
     ) -> Self {
         let legacy = LegacyDevices {
             ioapic: IoApic::new(interrupt_sink(partition)),
-            serial: SerialConsole::new(Waker::new(wake_queue, SERIAL_SOURCE)),
+            serial: SerialConsole::new(Waker::new(wake_queue, LEGACY_SOURCE)),
             rtc: Rtc::default(),
+            keyboard: firmware.as_ref().map(|firmware| Ps2Controller::new(firmware.keyboard)),
         };
         Self {
             memory,
             clocks,
             pci,
+            firmware,
             legacy: Mutex::new(legacy),
             wake_queue,
             device_queues,
@@ -157,8 +183,10 @@ impl<'a> Machine<'a> {
     fn serve(&self, queue: &WakeQueue) {
         while let Some(sources) = queue.wait() {
             for source in (0..u32::BITS as usize).filter(|s| sources & (1 << s) != 0) {
-                if source == SERIAL_SOURCE {
-                    self.legacy.lock().unwrap().update_serial_irq();
+                if source == LEGACY_SOURCE {
+                    let mut legacy = self.legacy.lock().unwrap();
+                    legacy.update_serial_irq();
+                    legacy.update_keyboard_irq();
                 } else {
                     self.pci.poll(source, self.memory);
                 }
@@ -170,15 +198,27 @@ impl<'a> Machine<'a> {
         if let Some(offset) = ioapic_offset(gpa) {
             return self.legacy.lock().unwrap().ioapic.read(offset) as u64;
         }
+        if let Some(firmware) = &self.firmware {
+            let flash = firmware.flash.lock().unwrap();
+            if flash.offset(gpa).is_some() {
+                return flash.read();
+            }
+        }
         // Nothing decodes this address: the bus floats high.
         self.pci.mmio_read(gpa, size).unwrap_or(u64::MAX)
     }
 
     pub fn mmio_write(&self, gpa: u64, size: u8, val: u64) {
-        match ioapic_offset(gpa) {
-            Some(offset) => self.legacy.lock().unwrap().ioapic.write(offset, val as u32),
-            None => self.pci.mmio_write(gpa, size, val, self.memory),
+        if let Some(offset) = ioapic_offset(gpa) {
+            return self.legacy.lock().unwrap().ioapic.write(offset, val as u32);
         }
+        if let Some(firmware) = &self.firmware {
+            let mut flash = firmware.flash.lock().unwrap();
+            if let Some(offset) = flash.offset(gpa) {
+                return flash.write(self.memory, offset, val as u8);
+            }
+        }
+        self.pci.mmio_write(gpa, size, val, self.memory)
     }
 
     /// The result covers `size` bytes; the rest of it is meaningless.
@@ -194,6 +234,22 @@ impl<'a> Machine<'a> {
         }
         if Rtc::claims_port(port) {
             return 0xFFFF_FF00 | self.legacy.lock().unwrap().rtc.io_read(port) as u32;
+        }
+        if let Some(firmware) = &self.firmware {
+            if FwCfg::claims_port(port) {
+                return firmware.config.lock().unwrap().io_read(port);
+            }
+            if Ps2Controller::claims_port(port) {
+                let mut legacy = self.legacy.lock().unwrap();
+                let val = legacy.keyboard.as_mut().map_or(0xFF, |keyboard| keyboard.io_read(port));
+                if port == Ps2Controller::DATA_PORT {
+                    legacy.update_keyboard_irq();
+                }
+                return val as u32;
+            }
+            if port == DEBUG_PORT {
+                return 0xE9; // Somebody listens
+            }
         }
         match port {
             0x600 => 0, // ACPI PM1 event
@@ -215,6 +271,16 @@ impl<'a> Machine<'a> {
             self.pci.io_write(port, size, val);
         } else if Rtc::claims_port(port) {
             self.legacy.lock().unwrap().rtc.io_write(port, val as u8);
+        } else if let Some(firmware) = &self.firmware {
+            if FwCfg::claims_port(port) {
+                firmware.config.lock().unwrap().io_write(port, val, self.memory);
+            } else if Ps2Controller::claims_port(port) {
+                let mut legacy = self.legacy.lock().unwrap();
+                legacy.keyboard.iter_mut().for_each(|keyboard| keyboard.io_write(port, val as u8));
+                legacy.update_keyboard_irq();
+            } else if port == DEBUG_PORT {
+                print!("{}", val as u8 as char);
+            }
         }
     }
 }

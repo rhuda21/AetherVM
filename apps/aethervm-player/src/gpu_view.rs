@@ -28,6 +28,8 @@ pub struct GpuView {
     hidden: HWND,
     device: IDCompositionDesktopDevice,
     visual: IDCompositionVisual2,
+    /// The size of the renderer's pictures, and of the part to show
+    crop: ((u32, u32), (u32, u32)),
     /// Dropping it would end the display.
     _target: IDCompositionTarget,
 }
@@ -47,13 +49,19 @@ impl GpuView {
                 DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
             )?;
             target.SetRoot(&visual)?;
-            let view = Self { screen, hidden, device, visual, _target: target };
+            let crop = ((1, 1), (1, 1));
+            let view = Self { screen, hidden, device, visual, crop, _target: target };
             view.place(area, rotation)?;
             if GetWindow(hidden, GW_CHILD).is_err() {
                 return Err(E_FAIL.into()); // The renderer refused.
             }
             Ok(view)
         }
+    }
+
+    /// Shows only the top left part of the pictures, once `place` is called.
+    pub fn crop(&mut self, picture: (u32, u32), visible: (u32, u32)) {
+        self.crop = (picture, visible);
     }
 
     /// Moves the picture to `area`.
@@ -78,7 +86,14 @@ impl GpuView {
         unsafe {
             let flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE;
             SetWindowPos(self.hidden, None, 0, 0, width, height, flags)?;
-            self.screen.place(self.hidden.0, 0, 0, width, height);
+            // The hidden window cuts off what does not fit.
+            let (picture, visible) = self.crop;
+            let whole = |length: i32, picture: u32, visible: u32| {
+                (length as i64 * picture as i64 / visible as i64) as i32
+            };
+            let whole_width = whole(width, picture.0, visible.0);
+            let whole_height = whole(height, picture.1, visible.1);
+            self.screen.place(self.hidden.0, 0, 0, whole_width, whole_height);
             self.visual.SetTransform2(&transform)?;
             self.device.cast::<IDCompositionDevice2>()?.Commit()
         }

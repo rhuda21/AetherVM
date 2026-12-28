@@ -1,7 +1,9 @@
 use crate::acpi;
 use crate::devices::vmware;
+use crate::emulator::Emulator;
 use crate::machine::{Exit, Machine};
 use crate::mmio::{self, Instruction, Operation, Register};
+use std::cell::OnceCell;
 use std::time::Duration;
 use windows::Win32::System::Hypervisor::*;
 
@@ -90,20 +92,58 @@ impl Vcpu {
         Ok(())
     }
 
+    /// Marks this as the processor that starts, at the usual place just below 4 GB.
+    pub fn setup_reset(&self) -> windows::core::Result<()> {
+        // It runs in 16-bit mode, but its first code segment lies at the end of 32-bit memory. The
+        // Hypervisor Platform puts it at the end of the first megabyte.
+        let mut cs = WHV_REGISTER_VALUE::default();
+        cs.Segment = WHV_X64_SEGMENT_REGISTER {
+            Base: 0xFFFF_0000,
+            Limit: 0xFFFF,
+            Selector: 0xF000,
+            Anonymous: WHV_X64_SEGMENT_REGISTER_0 { Attributes: 0x9B },
+        };
+        self.set_registers(
+            &[WHvX64RegisterCs, WHvX64RegisterRip, WHvX64RegisterApicBase],
+            &[cs, reg64(0xFFF0), reg64(APIC_BASE_DEFAULT)],
+        )
+    }
+
     fn read_register(&self, reg: Register) -> windows::core::Result<u64> {
         let val = self.get_register(gpr_name(reg.index))?;
         Ok(val >> if reg.high_byte { 8 } else { 0 })
     }
 
     fn get_register(&self, name: WHV_REGISTER_NAME) -> windows::core::Result<u64> {
+        Ok(unsafe { self.get_register_value(name)?.Reg64 })
+    }
+
+    pub fn get_register_value(
+        &self,
+        name: WHV_REGISTER_NAME,
+    ) -> windows::core::Result<WHV_REGISTER_VALUE> {
         let mut val = Aligned16(WHV_REGISTER_VALUE::default());
         unsafe {
             WHvGetVirtualProcessorRegisters(self.partition, self.index, &name, 1, &mut val.0)?;
-            Ok(val.0.Reg64)
         }
+        Ok(val.0)
     }
 
-    fn set_registers(
+    /// Finds the physical page behind a virtual address, in whatever mode the CPU is.
+    pub fn translate(
+        &self,
+        gva: u64,
+        flags: WHV_TRANSLATE_GVA_FLAGS,
+    ) -> windows::core::Result<(WHV_TRANSLATE_GVA_RESULT_CODE, u64)> {
+        let mut result = WHV_TRANSLATE_GVA_RESULT::default();
+        let mut gpa = 0;
+        unsafe {
+            WHvTranslateGva(self.partition, self.index, gva, flags, &mut result, &mut gpa)?;
+        }
+        Ok((result.ResultCode, gpa))
+    }
+
+    pub fn set_registers(
         &self,
         names: &[WHV_REGISTER_NAME],
         values: &[WHV_REGISTER_VALUE],
@@ -161,6 +201,13 @@ impl Vcpu {
 
     /// Runs the CPU until the guest or another CPU stops the machine.
     pub fn run_loop(&self, machine: &Machine) -> windows::core::Result<()> {
+        let emulator = OnceCell::new();
+        let emulate = |exit: &WHV_RUN_VP_EXIT_CONTEXT| {
+            if emulator.get().is_none() {
+                let _ = emulator.set(Emulator::new()?);
+            }
+            emulator.get().unwrap().run(self, machine, exit)
+        };
         while !machine.stopping() {
             let mut exit = WHV_RUN_VP_EXIT_CONTEXT::default();
             unsafe {
@@ -188,10 +235,24 @@ impl Vcpu {
                     }
                 }
                 r if r == WHvRunVpExitReasonMemoryAccess => {
-                    self.handle_mmio(machine, unsafe { &exit.Anonymous.MemoryAccess }, rip)?
+                    let access = unsafe { &exit.Anonymous.MemoryAccess };
+                    let done = self.handle_mmio(machine, access, rip)? || emulate(&exit)?;
+                    if !done {
+                        println!(
+                            "\n[AetherVM] Unknown instruction at RIP=0x{rip:X} for address 0x{:X}",
+                            access.Gpa
+                        );
+                    }
+                    done
                 }
                 r if r == WHvRunVpExitReasonX64IoPortAccess => {
-                    self.handle_io(machine, unsafe { &exit.Anonymous.IoPortAccess }, next_rip)?
+                    let access = unsafe { &exit.Anonymous.IoPortAccess };
+                    const STRING: u32 = 1 << 4;
+                    if unsafe { access.AccessInfo.AsUINT32 } & STRING != 0 {
+                        emulate(&exit)?
+                    } else {
+                        self.handle_io(machine, access, next_rip)?
+                    }
                 }
                 r if r == WHvRunVpExitReasonX64Cpuid => {
                     self.handle_cpuid(unsafe { &exit.Anonymous.CpuidAccess }, next_rip)?;
@@ -216,7 +277,7 @@ impl Vcpu {
         Ok(())
     }
 
-    /// Returns false if the VM cannot go on.
+    /// Returns false if this is not one of the usual instructions.
     fn handle_mmio(
         &self,
         machine: &Machine,
@@ -238,10 +299,6 @@ impl Vcpu {
         let instr = mmio::decode(bytes)
             .filter(|i| matches!(i.op, Operation::Load { .. }) != is_write);
         let Some(instr) = instr else {
-            println!(
-                "\n[AetherVM] Undecodable MMIO access to 0x{:X} at RIP=0x{:X}: {:02X?}",
-                gpa, rip, bytes
-            );
             return Ok(false);
         };
 
@@ -266,8 +323,13 @@ impl Vcpu {
         let size = ((info >> 1) & 0x7) as u8;
 
         if is_write {
-            if io.PortNumber == 0x64 && io.Rax as u8 == 0xFE {
-                // Keyboard-controller reset line, selected by `reboot=k`.
+            // The keyboard controller's reset line, selected by `reboot=k`, or the chipset's
+            let resets = match io.PortNumber {
+                0x64 => io.Rax as u8 == 0xFE,
+                0xCF9 => size == 1 && io.Rax as u8 & 4 != 0,
+                _ => false,
+            };
+            if resets {
                 println!("\n[AetherVM] Guest requested a reboot.");
                 machine.set_exit(Exit::Reboot);
                 return Ok(false);

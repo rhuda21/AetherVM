@@ -1,11 +1,20 @@
+use crate::devices::fw_cfg::TableLoader;
 use crate::devices::pci;
 use crate::memory::GuestMemory;
 
-const RSDP_ADDR: usize = 0x000E_0000;
-const RSDT_ADDR: usize = 0x000E_0100;
-const MADT_ADDR: usize = 0x000E_0200;
-const FADT_ADDR: usize = 0x000E_0300;
-const DSDT_ADDR: usize = 0x000E_0400;
+const TABLES_ADDR: usize = 0x000E_0000;
+// Relative to the first table
+const RSDP: usize = 0x0;
+const RSDT: usize = 0x100;
+const MADT: usize = 0x200;
+const FADT: usize = 0x300;
+const DSDT: usize = 0x400;
+
+/// Where PCI devices may be placed in memory: from the first up to, not including, the second address.
+struct Windows {
+    low: (u32, u32),
+    high: (u64, u64),
+}
 
 fn acpi_checksum(data: &[u8]) -> u8 {
     let sum = data.iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
@@ -36,20 +45,20 @@ fn aml_package(body: &[u8]) -> Vec<u8> {
 ///     })
 /// } }
 /// ```
-fn pci_root_aml() -> Vec<u8> {
+fn pci_root_aml(windows: &Windows) -> Vec<u8> {
     let mut crs = vec![0x88, 0x0D, 0x00, 2, 0x0C, 0x00]; // Word address space: bus numbers
     for word in [0u16, 0, 0, 0, 1] {
         crs.extend(word.to_le_bytes()); // Granularity, min, max, translation, length
     }
     crs.extend([0x47, 0x01, 0xF8, 0x0C, 0xF8, 0x0C, 0x01, 0x08]); // Config ports
     crs.extend([0x87, 0x17, 0x00, 0, 0x0C, 0x01]); // DWord address space: read/write memory
-    let last = pci::MMIO_BASE + (pci::MMIO_SIZE - 1);
-    for dword in [0, pci::MMIO_BASE, last, 0, pci::MMIO_SIZE] {
+    let (start, end) = windows.low;
+    for dword in [0, start, end - 1, 0, end - start] {
         crs.extend(dword.to_le_bytes());
     }
     crs.extend([0x8A, 0x2B, 0x00, 0, 0x0C, 0x07]); // QWord: prefetchable read/write memory
-    let last = pci::SHARED_MEMORY_BASE + (pci::SHARED_MEMORY_SIZE - 1);
-    for qword in [0, pci::SHARED_MEMORY_BASE, last, 0, pci::SHARED_MEMORY_SIZE] {
+    let (start, end) = windows.high;
+    for qword in [0, start, end - 1, 0, end - start] {
         crs.extend(qword.to_le_bytes());
     }
     crs.extend([0x79, 0x00]); // End tag
@@ -81,11 +90,60 @@ const POWER_OFF_AML: &[u8] = b"\x08_S5_\x12\x06\x04\0\0\0\0";
 /// CPUs that fit between the MADT and the FADT.
 pub const MAX_CPUS: u32 = 16;
 
-/// Writes minimal ACPI 1.0 tables (RSDP -> RSDT -> MADT + FADT -> DSDT) into BIOS ROM space (0xE0000)
-/// including ISA Interrupt Source Overrides so Linux maps IRQ 4 (COM1) -> GSI 4 on the I/O APIC.
+/// Writes the tables into BIOS ROM space (0xE0000), where Linux looks for them.
 pub fn write_acpi_tables(mem: &GuestMemory, cpu_count: u32) {
+    let windows = Windows {
+        low: (pci::MMIO_BASE, pci::MMIO_BASE + pci::MMIO_SIZE),
+        high: (pci::SHARED_MEMORY_BASE, pci::SHARED_MEMORY_BASE + pci::SHARED_MEMORY_SIZE),
+    };
+    mem.write_bytes(TABLES_ADDR, &build_tables(TABLES_ADDR as u32, cpu_count, &windows));
+}
+
+/// The files with which the firmware makes the tables. It places the devices itself, and the tables
+/// too: `loader` tells it which places in them depend on that.
+pub fn firmware_files(mem: &GuestMemory, cpu_count: u32) -> Vec<(&'static str, Vec<u8>)> {
+    const FIRST: &str = "etc/acpi/rsdp";
+    const TABLES: &str = "etc/acpi/tables";
+    let low_end = mem.regions().next().map_or(0, |(start, size)| start + size) as u32;
+    // OVMF uses the end of what the processor can address, but at most 46 bits.
+    let address_bits = std::arch::x86_64::__cpuid(0x8000_0008).eax & 0xFF;
+    let windows = Windows {
+        low: (low_end, pci::MMIO_BASE + pci::MMIO_SIZE),
+        high: (pci::SHARED_MEMORY_BASE, 1 << address_bits.clamp(36, 46)),
+    };
+    let mut tables = build_tables(0, cpu_count, &windows);
+    let first = tables[RSDP..RSDP + RSDP_SIZE].to_vec();
+    let mut loader = TableLoader::default().load(FIRST, 16, true).load(TABLES, 64, false);
+    for (offset, target) in [(FADT + 40, DSDT), (RSDT + 36, MADT), (RSDT + 40, FADT)] {
+        debug_assert_eq!(tables[offset..offset + 4], (target as u32).to_le_bytes());
+        loader = loader.point(TABLES, offset as u32, TABLES);
+    }
+    for table in [FADT, RSDT] {
+        let size = u32::from_le_bytes(tables[table + 4..table + 8].try_into().unwrap());
+        tables[table + 9] = 0;
+        loader = loader.sum(TABLES, table as u32 + 9, table as u32, size);
+    }
+    let mut first = first;
+    first[8] = 0;
+    loader = loader.point(FIRST, 16, TABLES).sum(FIRST, 8, 0, RSDP_SIZE as u32);
+    vec![(FIRST, first), (TABLES, tables), ("etc/table-loader", loader.into_bytes())]
+}
+
+const RSDP_SIZE: usize = 20;
+
+/// Makes minimal ACPI 1.0 tables (RSDP -> RSDT -> MADT + FADT -> DSDT) for the address `base`,
+/// including ISA Interrupt Source Overrides so Linux maps IRQ 4 (COM1) -> GSI 4 on the I/O APIC.
+fn build_tables(base: u32, cpu_count: u32, windows: &Windows) -> Vec<u8> {
+    let mut tables = Vec::new();
+    let mut place = |at: usize, table: &[u8]| {
+        if tables.len() < at + table.len() {
+            tables.resize(at + table.len(), 0);
+        }
+        tables[at..at + table.len()].copy_from_slice(table);
+    };
+    let address = |table: usize| (base + table as u32).to_le_bytes();
     assert!((1..=MAX_CPUS).contains(&cpu_count));
-    // 1. MADT ("APIC") at 0xE0200:
+    // 1. MADT ("APIC"):
     //    Header (36) + Local APIC Addr (4) + Flags (4)
     //    + I/O APIC (12) + 2x Interrupt Source Override (20) + Processor Local APIC (8) per CPU
     let mut madt = vec![0u8; 76];
@@ -129,11 +187,11 @@ pub fn write_acpi_tables(mem: &GuestMemory, cpu_count: u32) {
     madt[74..76].copy_from_slice(&0x0005u16.to_le_bytes()); // Flags = 0x5 (Active-High = 1, Edge-Triggered = 1)
 
     madt[9] = acpi_checksum(&madt);
-    mem.write_bytes(MADT_ADDR, &madt);
+    place(MADT, &madt);
 
-    // 2. DSDT at 0xE0400: 36-byte header, then AML describing the PCI root bus
+    // 2. DSDT: 36-byte header, then AML describing the PCI root bus
     let mut dsdt = vec![0u8; 36];
-    dsdt.extend(pci_root_aml());
+    dsdt.extend(pci_root_aml(windows));
     dsdt.extend(POWER_OFF_AML);
     let dsdt_len = dsdt.len() as u32;
     dsdt[0..4].copy_from_slice(b"DSDT");
@@ -143,9 +201,9 @@ pub fn write_acpi_tables(mem: &GuestMemory, cpu_count: u32) {
     dsdt[16..24].copy_from_slice(b"AETHERVM");
     dsdt[24..28].copy_from_slice(&1u32.to_le_bytes());
     dsdt[9] = acpi_checksum(&dsdt);
-    mem.write_bytes(DSDT_ADDR, &dsdt);
+    place(DSDT, &dsdt);
 
-    // 3. FADT ("FACP") at 0xE0300 (ACPI 1.0 length = 116 bytes)
+    // 3. FADT ("FACP") (ACPI 1.0 length = 116 bytes)
     let mut fadt = vec![0u8; 116];
     let fadt_len = fadt.len() as u32;
     fadt[0..4].copy_from_slice(b"FACP");
@@ -155,7 +213,7 @@ pub fn write_acpi_tables(mem: &GuestMemory, cpu_count: u32) {
     fadt[16..24].copy_from_slice(b"AETHERVM");
     fadt[24..28].copy_from_slice(&1u32.to_le_bytes());
 
-    fadt[40..44].copy_from_slice(&(DSDT_ADDR as u32).to_le_bytes());
+    fadt[40..44].copy_from_slice(&address(DSDT));
     fadt[46..48].copy_from_slice(&9u16.to_le_bytes());
     fadt[48..52].copy_from_slice(&0u32.to_le_bytes());
     fadt[56..60].copy_from_slice(&0x600u32.to_le_bytes());
@@ -167,9 +225,9 @@ pub fn write_acpi_tables(mem: &GuestMemory, cpu_count: u32) {
     fadt[112..116].copy_from_slice(&((1u32 << 0) | (1u32 << 8)).to_le_bytes());
 
     fadt[9] = acpi_checksum(&fadt);
-    mem.write_bytes(FADT_ADDR, &fadt);
+    place(FADT, &fadt);
 
-    // 4. RSDT at 0xE0100 (Header 36 + 2 pointers * 4 = 44 bytes)
+    // 4. RSDT (Header 36 + 2 pointers * 4 = 44 bytes)
     let mut rsdt = vec![0u8; 44];
     let rsdt_len = rsdt.len() as u32;
     rsdt[0..4].copy_from_slice(b"RSDT");
@@ -178,17 +236,18 @@ pub fn write_acpi_tables(mem: &GuestMemory, cpu_count: u32) {
     rsdt[10..16].copy_from_slice(b"AETHER");
     rsdt[16..24].copy_from_slice(b"AETHERVM");
     rsdt[24..28].copy_from_slice(&1u32.to_le_bytes());
-    rsdt[36..40].copy_from_slice(&(MADT_ADDR as u32).to_le_bytes());
-    rsdt[40..44].copy_from_slice(&(FADT_ADDR as u32).to_le_bytes());
+    rsdt[36..40].copy_from_slice(&address(MADT));
+    rsdt[40..44].copy_from_slice(&address(FADT));
     rsdt[9] = acpi_checksum(&rsdt);
-    mem.write_bytes(RSDT_ADDR, &rsdt);
+    place(RSDT, &rsdt);
 
-    // 5. RSDP at 0xE0000 (20 bytes for ACPI 1.0)
-    let mut rsdp = [0u8; 20];
+    // 5. RSDP (20 bytes for ACPI 1.0)
+    let mut rsdp = [0u8; RSDP_SIZE];
     rsdp[0..8].copy_from_slice(b"RSD PTR ");
     rsdp[9..15].copy_from_slice(b"AETHER");
     rsdp[15] = 0; // Revision 0 (ACPI 1.0)
-    rsdp[16..20].copy_from_slice(&(RSDT_ADDR as u32).to_le_bytes());
+    rsdp[16..20].copy_from_slice(&address(RSDT));
     rsdp[8] = acpi_checksum(&rsdp);
-    mem.write_bytes(RSDP_ADDR, &rsdp);
+    place(RSDP, &rsdp);
+    tables
 }

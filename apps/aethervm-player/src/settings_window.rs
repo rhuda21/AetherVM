@@ -532,44 +532,25 @@ impl Page {
         self.draw_list(canvas, theme);
     }
 
-    fn fill_for(&self, control: Control, theme: &Theme) -> Colours {
-        let target = Some(Target::Control(control));
-        if self.pressed == target {
-            Colours { fill: theme.control_pressed, text: theme.text_secondary }
-        } else if self.hovered == target && self.pressed.is_none() {
-            Colours { fill: theme.control_hovered, text: theme.text }
-        } else {
-            Colours { fill: theme.control, text: theme.text }
+    fn look(&self, target: Target) -> Look {
+        match Some(target) {
+            _ if matches!(target, Target::Control(it) if !self.is_enabled(it)) => Look::Disabled,
+            it if it == self.pressed => Look::Pressed,
+            it if it == self.hovered && self.pressed.is_none() => Look::Hovered,
+            _ => Look::Normal,
         }
     }
 
     fn draw_tab(&self, tab: Tab, icon: char, title: &str, canvas: &Canvas, theme: &Theme) {
-        let area = Self::area(Control::Tab(tab));
-        let target = Some(Target::Control(Control::Tab(tab)));
-        if self.pressed == target {
-            canvas.fill(area, RADIUS, theme.subtle_pressed);
-        } else if self.hovered == target || self.tab == tab {
-            canvas.fill(area, RADIUS, theme.subtle_hovered);
-        }
-        if self.tab == tab {
-            let mark = Rect::new(area.x, area.y + (area.height - 16.0) / 2.0, 3.0, 16.0);
-            canvas.fill(mark, 1.5, theme.accent);
-        }
-        canvas.icon(icon, Rect { width: 44.0, ..area }, Font::Icon, theme.text);
-        let text = Rect { x: area.x + 44.0, width: area.width - 48.0, ..area };
-        canvas.text(title, text, Font::Body, Align::Left, theme.text);
+        let control = Control::Tab(tab);
+        let look = self.look(Target::Control(control));
+        canvas.tab(Self::area(control), icon, title, self.tab == tab, look, theme);
     }
 
     fn draw_box(&self, control: Control, canvas: &Canvas, theme: &Theme) {
         let Some((lines, selected)) = self.list(control) else { return };
-        let area = Self::area(control);
-        let colours = self.fill_for(control, theme);
-        canvas.fill(area, RADIUS, colours.fill);
-        canvas.outline(area, RADIUS, 1.0, theme.control_edge);
-        let text = Rect { x: area.x + 11.0, width: area.width - 40.0, ..area };
-        canvas.text(lines[selected], text, Font::Body, Align::Left, colours.text);
-        let arrow = Rect { x: area.right() - 32.0, width: 32.0, ..area };
-        canvas.icon('\u{E70D}', arrow, Font::SmallIcon, theme.text_secondary);
+        let look = self.look(Target::Control(control));
+        canvas.drop_down(Self::area(control), lines[selected], look, theme);
     }
 
     fn draw_slider(&self, canvas: &Canvas, theme: &Theme) {
@@ -593,21 +574,8 @@ impl Page {
     }
 
     fn draw_switch(&self, control: Control, canvas: &Canvas, theme: &Theme) {
-        let area = Self::area(control);
-        let target = Some(Target::Control(control));
-        let knob = if self.hovered == target { 7.0 } else { 6.0 };
-        let middle = area.y + area.height / 2.0;
-        let (text, x, colour) = if self.is_on(control) == Some(true) {
-            canvas.fill(area, area.height / 2.0, theme.accent);
-            ("On", area.right() - 10.0, theme.on_accent)
-        } else {
-            canvas.fill(area, area.height / 2.0, theme.control);
-            canvas.outline(area, area.height / 2.0 - 0.5, 1.0, theme.strong_edge);
-            ("Off", area.x + 10.0, theme.text_secondary)
-        };
-        canvas.circle((x, middle), knob, colour);
-        let label = Rect { x: area.x - 52.0, width: 40.0, ..area };
-        canvas.text(text, label, Font::Body, Align::Right, theme.text);
+        let on = self.is_on(control) == Some(true);
+        canvas.switch(Self::area(control), on, self.look(Target::Control(control)), theme);
     }
 
     /// The `main` button of the window has the accent colour.
@@ -619,13 +587,7 @@ impl Page {
         canvas: &Canvas,
         theme: &Theme,
     ) {
-        let target = Some(Target::Control(control));
-        let look = match () {
-            _ if !self.is_enabled(control) => Look::Disabled,
-            _ if self.pressed == target => Look::Pressed,
-            _ if self.hovered == target && self.pressed.is_none() => Look::Hovered,
-            _ => Look::Normal,
-        };
+        let look = self.look(Target::Control(control));
         canvas.button(Self::area(control), text, main, look, theme);
     }
 
@@ -637,28 +599,11 @@ impl Page {
         canvas.flyout(list, theme);
         for (line, text) in lines.into_iter().enumerate() {
             let area = Self::option_area(list, line);
-            let target = Some(Target::Option(line));
-            if self.pressed == target {
-                canvas.fill(area, RADIUS, theme.subtle_pressed);
-            } else if self.hovered == target || line == selected {
-                canvas.fill(area, RADIUS, theme.subtle_hovered);
-            }
-            if line == selected {
-                let mark = Rect::new(area.x, area.y + (area.height - 16.0) / 2.0, 3.0, 16.0);
-                canvas.fill(mark, 1.5, theme.accent);
-            }
-            if self.show_focus && line == at {
-                canvas.outline(area, RADIUS, 2.0, theme.text);
-            }
-            let text_area = Rect { x: area.x + 11.0, width: area.width - 16.0, ..area };
-            canvas.text(text, text_area, Font::Body, Align::Left, theme.text);
+            let look = self.look(Target::Option(line));
+            let focused = self.show_focus && line == at;
+            canvas.list_line(area, text, line == selected, focused, look, theme);
         }
     }
-}
-
-struct Colours {
-    fill: fluent::Colour,
-    text: fluent::Colour,
 }
 
 /// Adds the current value to the choices if the user has set an unusual one in the file.

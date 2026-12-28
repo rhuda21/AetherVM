@@ -61,18 +61,22 @@ pub struct VirtioGpu3d {
     display: Box<dyn Display>,
     /// Whether the renderer shows the frames itself.
     on_gpu_screen: bool,
+    /// The size of the pictures shown, and of their visible part from the top left corner
+    crop: ((u32, u32), (u32, u32)),
     /// Whether the monitor has yet to refresh since the last frame.
     showing: bool,
     /// Whether the guest has flushed a newer frame meanwhile.
     frame_waiting: bool,
     renderer: Gfxstream,
+    /// The address of the shared memory window
+    shared_memory: u64,
     resources: HashMap<u32, Resource>,
     contexts: Vec<u32>,
     /// The resource on screen.
     scanout: Option<u32>,
     waiting: Vec<Waiting>,
     frame: Vec<u8>,
-    config: [u8; 16],
+    config: ScreenConfig,
 }
 
 /// An error code for the guest, and a message for the log.
@@ -94,17 +98,17 @@ type Response = Result<(u32, Vec<u8>), Failure>;
 
 impl VirtioGpu3d {
     pub fn new(mut display: Box<dyn Display>, renderer: Gfxstream) -> Self {
-        let mut config = [0u8; 16];
-        config[8..12].copy_from_slice(&1u32.to_le_bytes()); // num_scanouts
-        config[12..16].copy_from_slice(&1u32.to_le_bytes()); // num_capsets
+        let config = ScreenConfig::new(display.size(), 1);
         let on_gpu_screen =
             renderer.screen().is_some_and(|screen| display.use_gpu_screen(screen));
         Self {
             display,
             on_gpu_screen,
+            crop: Default::default(),
             showing: false,
             frame_waiting: false,
             renderer,
+            shared_memory: SHARED_MEMORY_BASE,
             resources: HashMap::new(),
             contexts: Vec::new(),
             scanout: None,
@@ -120,6 +124,7 @@ impl VirtioGpu3d {
             CMD_GET_DISPLAY_INFO => {
                 return Ok((RESP_OK_DISPLAY_INFO, display_info(self.display.size())));
             }
+            CMD_GET_EDID => return Ok((RESP_OK_EDID, monitor(&*self.display)?)),
             CMD_GET_CAPSET_INFO => {
                 if request.u32(24)? != 0 {
                     return Err(ERR_INVALID_PARAMETER.into());
@@ -160,6 +165,17 @@ impl VirtioGpu3d {
                 }
                 let id = request.u32(44)?;
                 self.scanout = if id == 0 { None } else { Some(self.known(id)?) };
+                let [width, height] = request.u32s(32)?;
+                if id != 0 && width > 0 && height > 0 {
+                    let picture = (self.resources[&id].width, self.resources[&id].height);
+                    let visible = (width.min(picture.0), height.min(picture.1));
+                    if self.crop != (picture, visible) {
+                        self.crop = (picture, visible);
+                        if self.on_gpu_screen {
+                            self.display.crop_gpu_screen(picture, visible);
+                        }
+                    }
+                }
             }
             CMD_RESOURCE_FLUSH => self.flush(request.u32(40)?)?,
             CMD_TRANSFER_TO_HOST_2D => {
@@ -296,7 +312,7 @@ impl VirtioGpu3d {
                 format!("blob of {size:#x} bytes at {address:?} cannot be mapped at {offset:#x}"),
             ));
         }
-        let gpa = SHARED_MEMORY_BASE + offset;
+        let gpa = self.shared_memory + offset;
         // The renderer keeps the memory until the blob is unmapped.
         if let Err(e) = unsafe { mem.map_host_memory(gpa, address, size) } {
             self.renderer.unmap(id);
@@ -345,7 +361,16 @@ impl VirtioGpu3d {
                 p.copy_from_slice(&[p[blue], p[green], p[red], 0xFF]);
             }
         }
-        self.display.present(width, height, &self.frame);
+        // The guest's pictures may be larger than its screen.
+        let (_, (visible_width, visible_height)) = self.crop;
+        if (visible_width, visible_height) != (width, height) {
+            let [row, visible_row] = [width, visible_width].map(|w| w as usize * BYTES_PER_PIXEL);
+            for y in 1..visible_height as usize {
+                self.frame.copy_within(y * row..y * row + visible_row, y * visible_row);
+            }
+            self.frame.truncate(visible_row * visible_height as usize);
+        }
+        self.display.present(visible_width, visible_height, &self.frame);
         Ok(())
     }
 }
@@ -377,11 +402,19 @@ impl VirtioDevice for VirtioGpu3d {
     }
 
     fn features(&self) -> u64 {
-        F_VIRGL | F_RESOURCE_BLOB | F_CONTEXT_INIT
+        F_VIRGL | F_RESOURCE_BLOB | F_CONTEXT_INIT | monitor_feature(&*self.display)
     }
 
     fn config(&self) -> &[u8] {
-        &self.config
+        self.config.bytes()
+    }
+
+    fn write_config(&mut self, offset: usize, bytes: &[u8]) {
+        self.config.write(offset, bytes);
+    }
+
+    fn take_config_change(&mut self) -> bool {
+        self.config.update(self.display.size())
     }
 
     fn queue_count(&self) -> usize {
@@ -390,6 +423,10 @@ impl VirtioDevice for VirtioGpu3d {
 
     fn shared_memory(&self) -> Option<SharedMemory> {
         Some(SHARED_MEMORY)
+    }
+
+    fn place_shared_memory(&mut self, address: u64) {
+        self.shared_memory = address;
     }
 
     fn reset(&mut self, mem: &GuestMemory) {

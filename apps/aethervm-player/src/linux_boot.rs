@@ -55,13 +55,7 @@ pub struct Linux {
 
 /// Looks for a Linux on a disc or disk image.
 pub fn find(image: &Path) -> io::Result<Option<Linux>> {
-    const FILE_SHARE_READ: u32 = 1;
-    const FILE_SHARE_WRITE: u32 = 2;
-    let file = File::options()
-        .read(true)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-        .open(image)?;
-    let disk = Source { file: Arc::new(file), start: 0 };
+    let disk = open(image)?;
     if let Ok(iso) = Iso::open(disk.clone()) {
         return Ok(load_first(&iso));
     }
@@ -70,6 +64,22 @@ pub fn find(image: &Path) -> io::Result<Option<Linux>> {
         let source = Source { start, ..disk.clone() };
         load_first(&Ext4::open(source).ok()?)
     }))
+}
+
+/// Whether there is a system on a disk, which AetherVM or the firmware can start.
+pub fn has_system(disk: &Path) -> bool {
+    let has_boot_partition = || open(disk).is_ok_and(|disk| volume::has_boot_partition(&disk));
+    find(disk).is_ok_and(|linux| linux.is_some()) || has_boot_partition()
+}
+
+fn open(image: &Path) -> io::Result<Source> {
+    const FILE_SHARE_READ: u32 = 1;
+    const FILE_SHARE_WRITE: u32 = 2;
+    let file = File::options()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(image)?;
+    Ok(Source { file: Arc::new(file), start: 0 })
 }
 
 /// Loads the first choice that is there and can be started.
