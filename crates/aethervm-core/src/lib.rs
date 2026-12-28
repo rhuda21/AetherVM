@@ -7,6 +7,7 @@ pub mod memory;
 mod machine;
 mod mmio;
 mod network;
+mod smbios;
 mod speaker;
 mod wake;
 
@@ -93,6 +94,8 @@ pub struct VirtualMachine {
     firmware: Option<Firmware>,
     /// The kinds of devices in the order the firmware should try them
     boot_order: Vec<BootDevice>,
+    /// The machine's number (UUID), which systems and network servers may ask for
+    id: [u8; 16],
     /// The driver with which the firmware can use an Intel network card
     intel_rom: Option<Vec<u8>>,
     usb_sound: bool,
@@ -147,8 +150,8 @@ impl VirtualMachine {
                 std::mem::size_of::<WHV_PARTITION_PROPERTY>() as u32,
             )?;
 
-            // 3. Intercept CPUID leaf 1 so cpu.rs sets ECX bit 31 (HYPERVISOR present)
-            let cpuid_exits: [u32; 1] = [1];
+            // 3. Intercept the CPUID leaves that cpu.rs changes
+            let cpuid_exits: [u32; 2] = [1, 6];
             WHvSetPartitionProperty(
                 partition,
                 WHvPartitionPropertyCodeCpuidExitList,
@@ -211,6 +214,7 @@ impl VirtualMachine {
                 pci: PciBus::new(machine::interrupt_sink(partition)),
                 firmware: None,
                 boot_order: vec![BootDevice::Disc, BootDevice::Disk],
+                id: [0; 16],
                 intel_rom: None,
                 usb_sound: false,
                 boot_places: Vec::new(),
@@ -274,6 +278,11 @@ impl VirtualMachine {
     /// the network with them.
     pub fn set_intel_rom(&mut self, rom: Vec<u8>) {
         self.intel_rom = Some(rom);
+    }
+
+    /// Gives the machine its number (UUID). It should stay the same, and differ from others.
+    pub fn set_id(&mut self, id: [u8; 16]) {
+        self.id = id;
     }
 
     /// Tells the firmware where to look for a system, and in which order.
@@ -543,6 +552,7 @@ impl VirtualMachine {
             ("etc/boot-menu-wait", FIRMWARE_WAIT.to_le_bytes().to_vec()),
         ];
         files.extend(acpi::firmware_files(&self.memory, cpu_count));
+        files.extend(smbios::firmware_files(&self.memory, cpu_count, self.id));
         FwCfg::new(cpu_count as u16, files)
     }
 

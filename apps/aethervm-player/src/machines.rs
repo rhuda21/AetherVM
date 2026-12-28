@@ -435,6 +435,7 @@ pub fn run(folder: &Path) -> Result<(), Box<dyn Error>> {
     vm.attach_sata(drive, sata_disk)
         .map_err(|e| format!("cannot open disk {}: {e}", disk.display()))?;
     vm.set_boot_order(&config.boot_order);
+    vm.set_id(own_id(folder));
     if let Some(disc) = config.disc.as_ref().filter(|_| !has_firmware) {
         crate::attach_disk(&mut vm, disc, true)?;
     }
@@ -550,14 +551,28 @@ fn load_linux(
 /// An address for a machine's network card. It stays the same, so that a router can always give
 /// the machine the same IP address, and differs from those of other machines.
 fn own_mac(folder: &Path) -> [u8; 6] {
+    let [a, b, c, d, e, ..] = own_hash(folder, "");
+    [0x02, a, b, c, d, e] // Locally administered
+}
+
+/// A machine's number (UUID), which stays the same like its address.
+fn own_id(folder: &Path) -> [u8; 16] {
+    let halves = ["first half", "second half"].map(|half| own_hash(folder, half));
+    let mut id: [u8; 16] = halves.concat().try_into().unwrap();
+    id[6] = id[6] & 0x0F | 0x40; // Looks like a random one
+    id[8] = id[8] & 0x3F | 0x80;
+    id
+}
+
+/// Eight bytes that depend on the machine's place, and on what they are for.
+fn own_hash(folder: &Path, purpose: &str) -> [u8; 8] {
     let computer = env::var("COMPUTERNAME").unwrap_or_default();
-    let identity = format!("{computer} {}", folder.display()).to_lowercase();
+    let identity = format!("{purpose}{computer} {}", folder.display()).to_lowercase();
     // FNV-1a, as the standard library's hashes may change with its version
     let hash = identity.bytes().fold(0xCBF2_9CE4_8422_2325u64, |hash, byte| {
         (hash ^ byte as u64).wrapping_mul(0x100_0000_01B3)
     });
-    let [a, b, c, d, e, ..] = hash.to_be_bytes();
-    [0x02, a, b, c, d, e] // Locally administered
+    hash.to_be_bytes()
 }
 
 /// Lets the machine start with firmware, which finds the system by itself.
@@ -676,6 +691,9 @@ mod tests {
         assert_ne!(one, two);
         assert_eq!(one, own_mac("c:\\M\\1".as_ref()));
         assert_eq!(one[0], 2);
+        let [one, two] = ["C:\\m\\1", "C:\\m\\2"].map(|folder| own_id(folder.as_ref()));
+        assert!(one[..8] != two[..8] && one[8..] != two[8..] && one[..8] != one[8..]);
+        assert_eq!(one, own_id("c:\\M\\1".as_ref()));
     }
 
     #[test]

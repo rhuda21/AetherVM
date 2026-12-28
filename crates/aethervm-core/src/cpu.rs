@@ -380,12 +380,17 @@ impl Vcpu {
         cpuid: &WHV_X64_CPUID_ACCESS_CONTEXT,
         next_rip: u64,
     ) -> windows::core::Result<()> {
+        let mut rax = cpuid.DefaultResultRax;
         let mut rcx = cpuid.DefaultResultRcx;
         let mut rdx = cpuid.DefaultResultRdx;
         if cpuid.Rax == 1 {
             rcx &= !(1 << 21); // Disable x2APIC (use xAPIC)
             rcx |= 1 << 31; // Advertise Hypervisor Present bit
             rdx |= 1 << 9; // Advertise on-chip APIC
+        } else if cpuid.Rax == 6 {
+            // The APIC's timer never stops. The hypervisor does not tell, and Windows 11 24H2 does
+            // not start without a timer of which it knows that.
+            rax |= 1 << 2;
         }
         let names = [
             WHvX64RegisterRax,
@@ -394,7 +399,7 @@ impl Vcpu {
             WHvX64RegisterRdx,
             WHvX64RegisterRip,
         ];
-        let values = [cpuid.DefaultResultRax, cpuid.DefaultResultRbx, rcx, rdx, next_rip];
+        let values = [rax, cpuid.DefaultResultRbx, rcx, rdx, next_rip];
         self.set_registers(&names, &values.map(reg64))
     }
 
