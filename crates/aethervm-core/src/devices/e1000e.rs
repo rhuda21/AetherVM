@@ -1,8 +1,9 @@
 //! Intel's Gigabit Ethernet cards 82574L and 82540EM. Windows and Linux have drivers for them.
 //!
-//! Both work nearly the same. They have one queue in each direction. The 82574L can send its
-//! interrupts as messages; the older 82540EM only has a line, and is also reached through ports. Splitting received
-//! frames over several kinds of buffers, spreading them over CPUs and time stamps are left out.
+//! Both work nearly the same. The 82574L sends from two queues, which Windows uses when it has
+//! several CPUs, and can send its interrupts as messages. The older 82540EM has one queue and
+//! only a line, and is also reached through ports. All received frames go to the first queue. Splitting
+//! them over several kinds of buffers, spreading them over CPUs and time stamps are left out.
 
 use super::pci::{ConfigSpace, Msi, PciDevice};
 use super::virtio_net::{Cable, Network};
@@ -45,7 +46,8 @@ const RECEIVE_CONTROL: u32 = 0x0100;
 const TRANSMIT_CONTROL: u32 = 0x0400;
 const PACKET_BUFFER: u32 = 0x1000;
 const RECEIVE_RING: u32 = 0x2800;
-const TRANSMIT_RING: u32 = 0x3800;
+/// Only the 82574L has the second one.
+const TRANSMIT_RINGS: [u32; 2] = [0x3800, 0x3900];
 const COUNTERS: std::ops::Range<u32> = 0x4000..0x4128;
 const RECEIVE_FILTER: u32 = 0x5008;
 const MULTICAST_TABLE: u32 = 0x5200;
@@ -136,7 +138,8 @@ pub struct E1000e {
     network: Option<Arc<dyn Network>>,
     /// Has the frames handled by the device's own thread
     waker: Waker,
-    sending: Sending,
+    /// For each transmit ring
+    sending: [Sending; TRANSMIT_RINGS.len()],
     has_interrupt: bool,
 }
 
@@ -244,7 +247,7 @@ impl E1000e {
             cable,
             network,
             waker,
-            sending: Sending::default(),
+            sending: Default::default(),
             has_interrupt: false,
         };
         card.reset();
@@ -267,7 +270,7 @@ impl E1000e {
 
     fn reset(&mut self) {
         self.registers.fill(0);
-        self.sending = Sending::default();
+        self.sending = Default::default();
         self.has_interrupt = false;
         self.eeprom_wires = EepromWires::default();
         self.set(EEPROM_CONTROL, self.eeprom_state());
@@ -412,10 +415,9 @@ impl E1000e {
             _ => {
                 self.set(register, val);
                 const RECEIVE_TAIL: u32 = RECEIVE_RING + RING_TAIL;
-                const TRANSMIT_TAIL: u32 = TRANSMIT_RING + RING_TAIL;
-                let has_work =
-                    [RECEIVE_TAIL, TRANSMIT_TAIL, RECEIVE_CONTROL, TRANSMIT_CONTROL];
-                if has_work.contains(&register) {
+                let has_work = [RECEIVE_TAIL, RECEIVE_CONTROL, TRANSMIT_CONTROL];
+                let is_tail = TRANSMIT_RINGS.iter().any(|ring| ring + RING_TAIL == register);
+                if is_tail || has_work.contains(&register) {
                     self.waker.wake();
                 }
             }
@@ -478,9 +480,15 @@ impl E1000e {
         if self.get(TRANSMIT_CONTROL) & TRANSMIT_ON == 0 {
             return;
         }
-        let Some((base, count)) = self.ring(TRANSMIT_RING, mem) else { return };
-        let tail = self.get(TRANSMIT_RING + RING_TAIL) & 0xFFFF;
-        let mut head = self.get(TRANSMIT_RING + RING_HEAD) & 0xFFFF;
+        let count = if self.model == Model::I82574 { 2 } else { 1 };
+        (0..count).for_each(|queue| self.transmit_queue(queue, mem));
+    }
+
+    fn transmit_queue(&mut self, queue: usize, mem: &GuestMemory) {
+        let ring = TRANSMIT_RINGS[queue];
+        let Some((base, count)) = self.ring(ring, mem) else { return };
+        let tail = self.get(ring + RING_TAIL) & 0xFFFF;
+        let mut head = self.get(ring + RING_HEAD) & 0xFFFF;
         if head >= count || tail >= count || head == tail {
             return;
         }
@@ -489,25 +497,32 @@ impl E1000e {
             let at = (base + (head * DESCRIPTOR_SIZE) as u64) as usize;
             let address = mem.read_u64(at).unwrap_or(0);
             let (command, options) = (mem.read_u32(at + 8), mem.read_u32(at + 12));
-            self.take_descriptor(address, command, options, mem);
+            self.take_descriptor(queue, address, command, options, mem);
             if command & SEND_REPORT != 0 {
                 mem.write_u32(at + 12, options | SEND_DONE);
                 causes |= CAUSE_SENT;
             }
             head = (head + 1) % count;
         }
-        self.set(TRANSMIT_RING + RING_HEAD, head);
+        self.set(ring + RING_HEAD, head);
         self.raise(causes);
     }
 
     /// Handles a part of a frame, or the description of what to do with the next ones.
-    fn take_descriptor(&mut self, address: u64, command: u32, options: u32, mem: &GuestMemory) {
+    fn take_descriptor(
+        &mut self,
+        queue: usize,
+        address: u64,
+        command: u32,
+        options: u32,
+        mem: &GuestMemory,
+    ) {
+        let sending = &mut self.sending[queue];
         let is_extended = command & SEND_EXTENDED != 0;
         if is_extended && command >> 20 & 0xF == 0 {
-            self.sending.most_data = (options >> 16) as usize;
+            sending.most_data = (options >> 16) as usize;
             return;
         }
-        let sending = &mut self.sending;
         let len = if is_extended { command & 0xF_FFFF } else { command & 0xFFFF } as usize;
         if sending.frame.is_empty() {
             const ADD_CHECKSUMS: u32 = 3 << 8;
@@ -824,9 +839,9 @@ mod tests {
             mem.write_u32(0x1008 + i * 16, command);
         }
         for (register, val) in [
-            (TRANSMIT_RING, 0x1000),
-            (TRANSMIT_RING + RING_SIZE, 128),
-            (TRANSMIT_RING + RING_TAIL, 2),
+            (TRANSMIT_RINGS[0], 0x1000),
+            (TRANSMIT_RINGS[0] + RING_SIZE, 128),
+            (TRANSMIT_RINGS[0] + RING_TAIL, 2),
             (TRANSMIT_CONTROL, TRANSMIT_ON),
             (MASK_SET, CAUSE_SENT),
         ] {
@@ -838,6 +853,37 @@ mod tests {
         assert!(card.has_interrupt);
         assert_eq!(card.read_register(CAUSE), CAUSE_ASSERTED | CAUSE_SENT | CAUSE_ALL_SENT);
         assert_eq!(card.read_register(CAUSE), 0);
+    }
+
+    #[test]
+    fn both_queues_send_without_mixing_their_frames() {
+        let send = |model| {
+            let (mut card, _, heard, mem) = card_of(model);
+            mem.write_bytes(0x4000, &[7; 40]);
+            mem.write_bytes(0x5000, &[8; 50]);
+            card.write_register(TRANSMIT_CONTROL, TRANSMIT_ON);
+            // The first queue has only half a frame when the second one sends a whole one.
+            for (ring, base, address, command) in [
+                (TRANSMIT_RINGS[0], 0x1000, 0x4000, 20),
+                (TRANSMIT_RINGS[1], 0x2000, 0x5000, 50 | SEND_LAST | SEND_REPORT),
+            ] {
+                mem.write_u64(base, address);
+                mem.write_u32(base + 8, command);
+                card.write_register(ring, base as u32);
+                card.write_register(ring + RING_SIZE, 128);
+                card.write_register(ring + RING_TAIL, 1);
+            }
+            card.poll(&mem);
+            mem.write_u64(0x1010, 0x4014);
+            mem.write_u32(0x1018, 20 | SEND_LAST);
+            card.write_register(TRANSMIT_RINGS[0] + RING_TAIL, 2);
+            card.poll(&mem);
+            let second_head = card.read_register(TRANSMIT_RINGS[1] + RING_HEAD);
+            let frames = heard.0.lock().unwrap().clone();
+            (frames, second_head, mem.read_u32(0x200C))
+        };
+        assert_eq!(send(Model::I82574), (vec![vec![8; 50], vec![7; 40]], 1, SEND_DONE));
+        assert_eq!(send(Model::I82540), (vec![vec![7; 40]], 0, 0));
     }
 
     #[test]
