@@ -6,6 +6,7 @@
 
 use super::basic_display::{Clock, Layout, MappedBar, Picture, SizeRegisters};
 use super::svga3d::{Regions, Renderer, Shown};
+use super::svga_trace::{Kind, Trace};
 use super::pci::{ConfigSpace, FIXED_PORTS, Msi, PORT_COUNT, PciDevice};
 use super::virtio_gpu::Display;
 use crate::memory::{GuestMemory, Mapper};
@@ -97,6 +98,8 @@ const RING_BUSY: usize = 290;
 const RING_3D_VERSION: usize = 7;
 const RING_3D_VERSION_AGAIN: usize = 17;
 const RING_3D_ABILITIES: Range<usize> = 32..288;
+/// Where the driver tells which version of the commands for 3D it speaks
+const RING_GUEST_3D_VERSION: usize = 16;
 const NUMBER_COUNT: u32 = 291;
 
 /// Fences, a chosen length of lines, messages, reserving room, regions of guest memory, and screens
@@ -105,7 +108,6 @@ const RING_ABILITY_BITS: u32 = 1 << 0 | 1 << 2 | 1 << 5 | 1 << 6 | 1 << 8 | 1 <<
 
 /// What there is only with 3D: commands for it, and their version in two places
 const ABILITY_3D: u32 = 1 << 14;
-const RING_ABILITY_3D: u32 = 1 << 10;
 const VERSION_3D: u32 = 0x2_0001;
 
 // Events
@@ -182,8 +184,37 @@ pub struct Svga {
     /// Started when the guest uses 3D for the first time
     renderer: Option<Renderer>,
     complaints_3d: usize,
+    trace: Trace,
     waker: Waker,
     _clock: Clock,
+}
+
+/// What a guest may ask through VMware's query port before it starts the card. The driver for
+/// Windows does, and uses no 3D without an answer.
+#[derive(Clone, Copy)]
+pub struct Abilities {
+    card: u32,
+    ring: u32,
+    version_3d: u32,
+}
+
+impl Abilities {
+    pub fn new(has_3d: bool) -> Self {
+        let (more, version_3d) = if has_3d { (ABILITY_3D, VERSION_3D) } else { (0, 0) };
+        Self { card: ABILITY_BITS | more, ring: RING_ABILITY_BITS, version_3d }
+    }
+
+    /// The answer to a question of the given kind, or `None` if it is unknown.
+    pub fn answer(&self, kind: u16) -> Option<u32> {
+        const MORE_ABILITIES: u16 = 3;
+        match kind {
+            0 => Some(self.card),
+            1 => Some(self.ring),
+            2 => Some(self.version_3d),
+            MORE_ABILITIES => Some(0),
+            _ => None,
+        }
+    }
 }
 
 impl Svga {
@@ -198,6 +229,7 @@ impl Svga {
         let mut config = ConfigSpace::new(0x15AD, 0x0405, 0x03_0000);
         // Ports, memory, bus master, no interrupt line
         config.set_writable(COMMAND, &0x0407u16.to_le_bytes());
+        config.set(0x08, &[0]); // The revision that VMware's drivers are made for
         config.set(0x2C, &0x0405_15ADu32.to_le_bytes());
         config.set(PORT_BAR, &[0x01]);
         config.set_writable(PORT_BAR, &((!(PORT_COUNT - 1)) & 0xFFFF).to_le_bytes());
@@ -233,6 +265,7 @@ impl Svga {
             abilities_3d,
             renderer: None,
             complaints_3d: 0,
+            trace: Trace::start(),
             _clock: Clock::start(waker.clone()),
             waker,
         };
@@ -248,14 +281,17 @@ impl Svga {
         self.ring.memory.number(index).store(val, Ordering::SeqCst);
     }
 
+    pub fn abilities(&self) -> Abilities {
+        Abilities::new(!self.abilities_3d.is_empty())
+    }
+
     /// Fills in what the ring's memory tells about the card.
     fn tell_abilities(&self) {
-        let has_3d = !self.abilities_3d.is_empty();
-        let more = if has_3d { RING_ABILITY_3D } else { 0 };
-        self.set_number(RING_ABILITIES, RING_ABILITY_BITS | more);
-        if has_3d {
-            self.set_number(RING_3D_VERSION, VERSION_3D);
-            self.set_number(RING_3D_VERSION_AGAIN, VERSION_3D);
+        let abilities = self.abilities();
+        self.set_number(RING_ABILITIES, abilities.ring);
+        if !self.abilities_3d.is_empty() {
+            self.set_number(RING_3D_VERSION, abilities.version_3d);
+            self.set_number(RING_3D_VERSION_AGAIN, abilities.version_3d);
             for (place, &val) in RING_3D_ABILITIES.zip(&self.abilities_3d) {
                 self.set_number(place, val);
             }
@@ -292,8 +328,7 @@ impl Svga {
             PICTURE_START => self.memory.address(&self.config),
             PICTURE_MEMORY => PICTURE_SIZE,
             PICTURE_BYTES => self.line().saturating_mul(self.size().1).min(PICTURE_SIZE),
-            ABILITIES if self.abilities_3d.is_empty() => ABILITY_BITS,
-            ABILITIES => ABILITY_BITS | ABILITY_3D,
+            ABILITIES => self.abilities().card,
             RING_START => self.ring.address(&self.config),
             RING_BYTES => RING_SIZE,
             BUSY => self.is_rung as u32,
@@ -307,6 +342,7 @@ impl Svga {
     }
 
     fn write_register(&mut self, register: usize, val: u32) {
+        self.trace.value(Kind::Write, register, val);
         match register {
             // The guest asks for a version, and reads whether that is there.
             ID if val > VERSION_2 => return,
@@ -315,7 +351,14 @@ impl Svga {
                 self.waker.wake();
                 return;
             }
-            RING_READY => self.tell_abilities(),
+            RING_READY => {
+                if val != 0 {
+                    for number in [MIN, MAX, RING_GUEST_3D_VERSION] {
+                        self.trace.value(Kind::Number, number, self.number(number));
+                    }
+                }
+                self.tell_abilities();
+            }
             ENABLE if val & ENABLED == 0 => self.has_screen = false,
             _ => {}
         }
@@ -346,12 +389,19 @@ impl Svga {
             let Some(command) = ring.take_command() else { break };
             let after = ring.at;
             match command {
-                Ok(words) => self.run_command(&words, mem),
-                Err(kind) => self.complain(&format!("does not know command {kind}")),
+                Ok(words) => {
+                    self.trace.command(&words, true);
+                    self.run_command(&words, mem);
+                }
+                Err(kind) => {
+                    self.trace.command(&[kind], false);
+                    self.complain(&format!("does not know command {kind}"));
+                }
             }
             self.set_number(STOP, after);
             self.announce(PROGRESS);
         }
+        self.trace.value(Kind::Number, RING_GUEST_3D_VERSION, self.number(RING_GUEST_3D_VERSION));
         self.is_rung = false;
         if let Some(mut renderer) = self.renderer.take() {
             renderer.answer(false, &Reach { card: self, mem });
@@ -785,7 +835,11 @@ impl PciDevice for Svga {
     fn read_port(&mut self, offset: u32, _size: u8) -> u32 {
         match offset {
             INDEX => self.index as u32,
-            VALUE => self.read_register(self.index),
+            VALUE => {
+                let val = self.read_register(self.index);
+                self.trace.value(Kind::Read, self.index, val);
+                val
+            }
             EVENTS => self.events,
             FIXED_PORTS => self.size_index as u32,
             FIXED_PORTS.. => self.size_registers.read(self.size_index) as u32,

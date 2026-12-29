@@ -53,6 +53,7 @@ const WAIT_FOR_QUERY: u32 = 1067;
 const SURFACE_TO_SCREEN: u32 = 1069;
 const SURFACE_DEFINE_2: u32 = 1070;
 const MAKE_LEVELS: u32 = 1071;
+const NOTHING: u32 = 1119;
 
 /// The memory that the guest has the card use, in regions. Both return false if there is no such
 /// place.
@@ -267,29 +268,54 @@ fn texture_coordinates(code: &[u32]) -> Vec<(usize, u32)> {
     parts.map(|(at, part)| (at + 1, part[1] >> 16 & 0xF)).collect()
 }
 
-/// Whether a shader is one of the kinds that Direct3D knows, and ends. Direct3D reads until the end.
-fn is_whole(shader: &[u32]) -> bool {
+/// Where the instructions of a shader start, and how many words each has. Returns `None` unless the
+/// shader is one of the kinds that Direct3D knows, and ends. Direct3D reads until the end.
+fn instructions(shader: &[u32]) -> Option<Vec<(usize, usize)>> {
     const END: u32 = 0xFFFF;
-    const COMMENT: u32 = 0xFFFE;
-    const DEFINE: u32 = 81;
     const OPERAND: u32 = 1 << 31;
-    let Some(&version) = shader.first() else { return false };
+    let &version = shader.first()?;
     let (kind, number) = (version >> 16, version & 0xFFFF);
     if !matches!(kind, 0xFFFE | 0xFFFF) || !(0x100..=0x300).contains(&number) {
-        return false;
+        return None;
     }
+    let mut parts = Vec::new();
     let mut at = 1;
     while let Some(&token) = shader.get(at) {
-        at += match token & 0xFFFF {
-            END => return token == END,
+        let count = match token & 0xFFFF {
+            END => return (token == END).then_some(parts),
             COMMENT => 1 + (token >> 16 & 0x7FFF) as usize,
             _ if token & OPERAND != 0 => 1,
             _ if number >= 0x200 => 1 + (token >> 24 & 0xF) as usize,
             DEFINE => 6,
             _ => 1,
         };
+        parts.push((at, count));
+        at += count;
     }
-    false
+    None
+}
+
+const COMMENT: u32 = 0xFFFE;
+// Instructions that give a register a number, which follows it
+const DEFINE: u32 = 81;
+const DEFINE_INTEGER: u32 = 48;
+const DEFINE_SWITCH: u32 = 47;
+
+/// Takes away the hints that less precision is enough somewhere. Windows' shaders for text and icons
+/// have them, and Direct3D 9 refuses what it does not know.
+fn remove_hints(shader: &mut [u32], instructions: &[(usize, usize)]) {
+    const HINTS: u32 = 3 << 14;
+    if shader[0] & 0xFFFF < 0x200 {
+        return;
+    }
+    for &(at, count) in instructions {
+        let operands = match shader[at] & 0xFFFF {
+            COMMENT => 0,
+            DEFINE | DEFINE_INTEGER | DEFINE_SWITCH => 1,
+            _ => count - 1,
+        };
+        shader[at + 1..].iter_mut().take(operands).for_each(|operand| *operand &= !HINTS);
+    }
 }
 
 impl Renderer {
@@ -365,6 +391,7 @@ impl Renderer {
                     Err(e) => Err(e),
                 }
             }
+            NOTHING => Ok(()),
             CLEAR => self.clear(&args),
             DRAW => self.draw(&args),
             BEGIN_QUERY | END_QUERY | WAIT_FOR_QUERY => self.query(command, &args, regions),
@@ -819,12 +846,13 @@ impl Renderer {
                     return Ok(());
                 };
                 let code = args.0.get(3..).unwrap_or(&[]);
-                if !is_whole(code) {
+                let Some(instructions) = instructions(code) else {
                     self.complain("got a shader that does not end".into());
                     return Ok(());
-                }
+                };
                 // Should Direct3D miss the end, there are more.
-                let code: Vec<_> = code.iter().copied().chain([0xFFFF; 16]).collect();
+                let mut code: Vec<_> = code.iter().copied().chain([0xFFFF; 16]).collect();
+                remove_hints(&mut code, &instructions);
                 let shader = unsafe {
                     match kind {
                         VERTICES => {
@@ -1424,6 +1452,7 @@ mod tests {
 
     #[test]
     fn notices_shaders_that_do_not_end() {
+        let is_whole = |shader: &[u32]| instructions(shader).is_some();
         assert!(is_whole(&VERTEX_SHADER) && is_whole(&PIXEL_SHADER));
         assert!(!is_whole(&VERTEX_SHADER[..10]) && !is_whole(&[]) && !is_whole(&[0xFFFF]));
         // A comment that goes on beyond the end, and an end that belongs to a comment
@@ -1433,6 +1462,31 @@ mod tests {
         assert!(!is_whole(&[0xFFFF_0400, 0xFFFF]));
         // An old one, where a number looks like the end
         assert!(is_whole(&[0xFFFF_0101, 81, 0xA00F_0000, 0xFFFF, 0, 0, 0, 0xFFFF]));
+    }
+
+    #[test]
+    fn takes_shaders_with_hints() {
+        // Takes a color, with less precision, and gives it. Hints may only go from operands.
+        const HINTS: u32 = 1 << 14;
+        let shader = [
+            0xFFFF_0200, 0x0001_FFFE, HINTS, 0x0500_0051, 0xA00F_0000, 0x4000, 0x4000, 0x4000,
+            0x3F80_4000, 0x0200_0001, 0x800F_0000 | HINTS, 0xA0E4_0000, 0x0200_0001,
+            0x800F_0800 | HINTS, 0x80E4_0000 | HINTS, 0xFFFF,
+        ];
+        let mut plain = shader;
+        remove_hints(&mut plain, &instructions(&shader).unwrap());
+        let mut expected = shader;
+        for at in [10, 13, 14] {
+            expected[at] &= !HINTS;
+        }
+        assert_eq!(plain, expected);
+        let mut renderer = Renderer::new().unwrap();
+        let memory = Memory::new();
+        renderer.run(CONTEXT_DEFINE, &[1], &memory);
+        renderer.run(SHADER_DEFINE, &[&[1, 3, 2], &shader[..]].concat(), &memory);
+        renderer.run(NOTHING, &[], &memory);
+        assert_eq!(renderer.take_complaints(), Vec::<String>::new());
+        assert!(renderer.contexts[&1].shaders.contains_key(&(PIXELS, 3)));
     }
 
     #[test]

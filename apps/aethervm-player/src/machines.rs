@@ -13,7 +13,7 @@ use crate::machine_screen::Screen;
 use crate::manager::start_with_output;
 use aethervm_core::boot::load_linux_bzimage;
 use aethervm_core::devices::cd_drive::CdDrive;
-use aethervm_core::{BootDevice, Exit, NetworkCard, VirtualMachine};
+use aethervm_core::{BootDevice, Exit, Link, NetworkCard, VirtualMachine};
 use std::env;
 use std::error::Error;
 use std::fs::{self, File};
@@ -136,10 +136,16 @@ fn parse_boot_order(text: &str) -> Option<Vec<BootDevice>> {
     Some(order)
 }
 
-/// What a machine's network card is connected to.
+/// How many network adapters a machine can have
+pub const MOST_ADAPTERS: usize = 4;
+
+/// What a machine's network adapter is connected to.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Connection {
+    /// The machine does not have this adapter.
     Off,
+    /// It is there, but its cable is unplugged.
+    Unplugged,
     /// Goes through Windows, hidden from the other devices on the network
     Shared,
     /// A device of its own on the network
@@ -148,8 +154,51 @@ pub enum Connection {
 
 impl Connection {
     /// "on" is from before there were bridges.
-    const NAMES: [(Self, &str); 3] =
-        [(Self::Off, "off"), (Self::Shared, "on"), (Self::Bridged, "bridged")];
+    const NAMES: [(Self, &str); 4] = [
+        (Self::Off, "off"),
+        (Self::Unplugged, "unplugged"),
+        (Self::Shared, "on"),
+        (Self::Bridged, "bridged"),
+    ];
+}
+
+/// A network adapter of a machine.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Adapter {
+    pub connection: Connection,
+    pub card: NetworkCard,
+    /// The computer's network card for the bridge, or the one with the internet connection
+    pub bridge_to: Option<String>,
+}
+
+impl Adapter {
+    pub const NONE: Self =
+        Self { connection: Connection::Off, card: NetworkCard::Virtio, bridge_to: None };
+
+    /// Whether the machine has it.
+    pub fn is_there(&self) -> bool {
+        self.connection != Connection::Off
+    }
+
+    /// Notes where the cable of a running machine leads.
+    pub fn use_link(&mut self, link: Link) {
+        self.connection = match link {
+            Link::Unplugged => Connection::Unplugged,
+            Link::Shared => Connection::Shared,
+            Link::Bridged(bridge_to) => {
+                self.bridge_to = bridge_to;
+                Connection::Bridged
+            }
+        };
+    }
+
+    pub fn link(&self) -> Link {
+        match self.connection {
+            Connection::Off | Connection::Unplugged => Link::Unplugged,
+            Connection::Shared => Link::Shared,
+            Connection::Bridged => Link::Bridged(self.bridge_to.clone()),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -173,10 +222,7 @@ pub struct Config {
     pub stretch: bool,
     /// The image of the CD or DVD in the drive
     pub disc: Option<PathBuf>,
-    pub network: Connection,
-    pub network_card: NetworkCard,
-    /// The computer's network card for the bridge, or the one with the internet connection
-    pub adapter: Option<String>,
+    pub adapters: [Adapter; MOST_ADAPTERS],
     pub sound: SoundCard,
     /// Whether Linux may draw on this computer's graphics card
     pub gpu: bool,
@@ -200,9 +246,12 @@ impl Default for Config {
             follow_window: true,
             stretch: true,
             disc: None,
-            network: Connection::Shared,
-            network_card: NetworkCard::Virtio,
-            adapter: None,
+            adapters: [
+                Adapter { connection: Connection::Shared, ..Adapter::NONE },
+                Adapter::NONE,
+                Adapter::NONE,
+                Adapter::NONE,
+            ],
             sound: SoundCard::Virtio,
             gpu: false,
             opengl: false,
@@ -228,10 +277,30 @@ impl Config {
         }
         let mut config = Self::default();
         let mut sound = None;
+        let mut cards = [None; MOST_ADAPTERS];
         for line in text.lines() {
             let Some((key, value)) = line.split_once('=') else { continue };
             let value = value.trim();
-            match key.trim() {
+            let key = key.trim();
+            // The settings of the first adapter have no number.
+            let (adapter_key, number) = match key.rsplit_once('_') {
+                Some((name, number)) => match number.parse() {
+                    Ok(number @ 2..=MOST_ADAPTERS) => (name, number),
+                    _ => (key, 1),
+                },
+                None => (key, 1),
+            };
+            let adapter = &mut config.adapters[number - 1];
+            match adapter_key {
+                "network" => {
+                    adapter.connection =
+                        named(&Connection::NAMES, value).unwrap_or(adapter.connection);
+                }
+                "network_card" => cards[number - 1] = named(&NETWORK_CARDS, value),
+                "adapter" => adapter.bridge_to = (!value.is_empty()).then(|| value.into()),
+                _ => {}
+            }
+            match key {
                 // From before there was a boot order
                 "start" if value == "network" => {
                     config.start = Start::Firmware;
@@ -265,14 +334,6 @@ impl Config {
                 "follow_window" => config.follow_window = value != "off",
                 "stretch" => config.stretch = value != "off",
                 "disc" => config.disc = (!value.is_empty()).then(|| value.into()),
-                "network" => {
-                    config.network = named(&Connection::NAMES, value).unwrap_or(config.network);
-                }
-                "network_card" => {
-                    let card = named(&NETWORK_CARDS, value);
-                    config.network_card = card.unwrap_or(config.network_card);
-                }
-                "adapter" => config.adapter = (!value.is_empty()).then(|| value.into()),
                 "sound" => sound = named(&SOUND_CARDS, value),
                 "gpu" => config.gpu = value == "on",
                 "opengl" => config.opengl = value == "on",
@@ -282,7 +343,17 @@ impl Config {
         // Before there was a choice, those with SATA were made for Windows.
         let usual = if config.disk_type == DiskType::Sata { SoundCard::Usb } else { config.sound };
         config.sound = sound.unwrap_or(usual);
+        // What the system has a driver for in one adapter fits the others too.
+        let usual = cards[0].unwrap_or(NetworkCard::Virtio);
+        for (adapter, card) in config.adapters.iter_mut().zip(cards) {
+            adapter.card = card.unwrap_or(usual);
+        }
         config
+    }
+
+    /// Whether any adapter leads somewhere.
+    fn has_network(&self) -> bool {
+        self.adapters.iter().any(|adapter| adapter.link() != Link::Unplugged)
     }
 
     fn to_text(&self) -> String {
@@ -294,10 +365,18 @@ impl Config {
         let order = order.join(", ");
         let graphics = name_of(&GRAPHICS, self.graphics);
         let disk_type = name_of(&DISK_TYPES, self.disk_type);
-        let card = name_of(&NETWORK_CARDS, self.network_card);
         let disc = disc.as_ref().map(|disc| disc.display().to_string()).unwrap_or_default();
-        let network = name_of(&Connection::NAMES, self.network);
-        let adapter = self.adapter.as_deref().unwrap_or_default();
+        let mut adapters = String::new();
+        for (i, adapter) in self.adapters.iter().enumerate() {
+            let number = if i == 0 { String::new() } else { format!("_{}", i + 1) };
+            let network = name_of(&Connection::NAMES, adapter.connection);
+            let card = name_of(&NETWORK_CARDS, adapter.card);
+            let bridge_to = adapter.bridge_to.as_deref().unwrap_or_default();
+            adapters += &format!(
+                "network{number} = {network}\nnetwork_card{number} = {card}\n\
+                 adapter{number} = {bridge_to}\n"
+            );
+        }
         let sound = name_of(&SOUND_CARDS, self.sound);
         let switches = [self.has_disk, self.follow_window, self.stretch, self.gpu, self.opengl];
         let [has_disk, follow, stretch, gpu, opengl] = switches.map(|on| if on { "on" } else { "off" });
@@ -305,8 +384,7 @@ impl Config {
             "start = {start}\nboot_order = {order}\ncores = {cores}\nmemory_mb = {memory_mb}\n\
              disk = {has_disk}\ndisk_gb = {disk_gb}\ndisk_type = {disk_type}\ngraphics = {graphics}\n\
              screen = {width}x{height}\nfollow_window = {follow}\nstretch = {stretch}\ndisc = {disc}\n\
-             network = {network}\nnetwork_card = {card}\nadapter = {adapter}\n\
-             sound = {sound}\ngpu = {gpu}\nopengl = {opengl}\n"
+             {adapters}sound = {sound}\ngpu = {gpu}\nopengl = {opengl}\n"
         )
     }
 }
@@ -396,7 +474,7 @@ pub fn run(folder: &Path) -> Result<(), Box<dyn Error>> {
         },
     };
     let can_use_network = config.start == Start::Automatic
-        && config.network != Connection::Off
+        && config.has_network()
         && config.boot_order.contains(&BootDevice::Network);
     let is_empty = config.disc.is_none() && !(config.has_disk && disk.exists());
     if config.start != Start::Firmware && is_empty && !can_use_network {
@@ -460,26 +538,24 @@ pub fn run(folder: &Path) -> Result<(), Box<dyn Error>> {
     input.connect(vm.attach_keyboard(), vm.attach_mouse());
     vm.attach_rng();
     let starts_from_network = has_firmware && config.boot_order.contains(&BootDevice::Network);
-    let rom = INTEL_ROMS.iter().find(|known| known.0 == config.network_card);
-    if let Some((_, rom)) = rom.filter(|_| starts_from_network) {
-        let file = home().with_file_name(FIRMWARE_FOLDER).join(rom);
-        match fs::read(&file) {
-            Ok(rom) => vm.set_intel_rom(rom),
-            Err(e) => eprintln!(
-                "[AetherVM] The Intel card cannot start from the network: {}: {e}",
-                file.display()
-            ),
+    let mut plugs = Vec::new();
+    for (i, adapter) in config.adapters.iter().enumerate().filter(|(_, it)| it.is_there()) {
+        let rom = INTEL_ROMS.iter().find(|known| known.0 == adapter.card);
+        if let Some((_, rom)) = rom.filter(|_| starts_from_network) {
+            let file = home().with_file_name(FIRMWARE_FOLDER).join(rom);
+            match fs::read(&file) {
+                Ok(rom) => vm.set_intel_rom(rom),
+                Err(e) => eprintln!(
+                    "[AetherVM] The Intel card cannot start from the network: {}: {e}",
+                    file.display()
+                ),
+            }
         }
+        let plug = vm.attach_movable_card(adapter.card, own_mac(folder, i), adapter.link());
+        let plug = plug.map_err(|e| format!("Network adapter {} does not work: {e}.", i + 1))?;
+        plugs.push((i, plug));
     }
-    match config.network {
-        Connection::Off => {}
-        Connection::Shared => vm.attach_shared_card(config.network_card)?,
-        Connection::Bridged => {
-            let (card, mac) = (config.network_card, own_mac(folder));
-            let result = vm.attach_bridged_card(card, mac, config.adapter.as_deref());
-            result.map_err(|e| format!("The bridged network does not work: {e}."))?;
-        }
-    }
+    input.connect_network(plugs);
     if config.sound == SoundCard::Virtio
         && let Err(e) = vm.attach_sound_card()
     {
@@ -519,7 +595,7 @@ fn fast_source<'a>(config: &'a Config, disk: &'a Path, has_system: bool) -> Opti
             BootDevice::Disc if config.disc.is_some() => return config.disc.as_deref(),
             BootDevice::Disk if has_system => return Some(disk),
             BootDevice::Network
-                if config.start == Start::Automatic && config.network != Connection::Off =>
+                if config.start == Start::Automatic && config.has_network() =>
             {
                 return None;
             }
@@ -548,10 +624,11 @@ fn load_linux(
     Ok(())
 }
 
-/// An address for a machine's network card. It stays the same, so that a router can always give
-/// the machine the same IP address, and differs from those of other machines.
-fn own_mac(folder: &Path) -> [u8; 6] {
-    let [a, b, c, d, e, ..] = own_hash(folder, "");
+/// An address for one of a machine's network adapters. It stays the same, so that a router can
+/// always give the machine the same IP address, and differs from all others.
+fn own_mac(folder: &Path, adapter: usize) -> [u8; 6] {
+    let purpose = if adapter == 0 { String::new() } else { format!("adapter {}", adapter + 1) };
+    let [a, b, c, d, e, ..] = own_hash(folder, &purpose);
     [0x02, a, b, c, d, e] // Locally administered
 }
 
@@ -651,9 +728,16 @@ mod tests {
             follow_window: false,
             stretch: false,
             disc: Some("C:\\My discs\\a=b.iso".into()),
-            network: Connection::Bridged,
-            network_card: NetworkCard::Intel82540,
-            adapter: Some("Ethernet 2".into()),
+            adapters: [
+                Adapter {
+                    connection: Connection::Bridged,
+                    card: NetworkCard::Intel82540,
+                    bridge_to: Some("Ethernet 2".into()),
+                },
+                Adapter { connection: Connection::Shared, ..Adapter::NONE },
+                Adapter { connection: Connection::Unplugged, ..Adapter::NONE },
+                Adapter { card: NetworkCard::Intel82574, ..Adapter::NONE },
+            ],
             sound: SoundCard::Off,
             gpu: true,
             opengl: true,
@@ -663,8 +747,14 @@ mod tests {
         let wrong = "cores = 0\nmemory_mb = 999999\nscreen = 5x5\ndisk_gb = x\nnonsense\n\
                      boot_order = disk, disk\ndisk_type = ide";
         assert_eq!(Config::parse(wrong), Config::default());
-        assert_eq!(Config::parse("network = on").network, Connection::Shared);
-        assert_eq!(Config::parse("network = off").network, Connection::Off);
+        let connection = |text| Config::parse(text).adapters[0].connection;
+        assert_eq!(connection("network = on"), Connection::Shared);
+        assert_eq!(connection("network = off"), Connection::Off);
+        // From before there were several
+        let old = Config::parse("network = bridged\nnetwork_card = intel\nadapter = Ethernet_2");
+        assert_eq!(old.adapters[0].link(), Link::Bridged(Some("Ethernet_2".into())));
+        assert!(old.adapters.iter().all(|adapter| adapter.card == NetworkCard::Intel82574));
+        assert!(!old.adapters[1..].iter().any(Adapter::is_there));
         assert_eq!(Config::parse("disk_type = sata").sound, SoundCard::Usb);
         let old = Config::parse("start = network");
         let order = vec![BootDevice::Network, BootDevice::Disc, BootDevice::Disk];
@@ -687,9 +777,10 @@ mod tests {
 
     #[test]
     fn every_machine_has_its_own_address() {
-        let [one, two] = ["C:\\m\\1", "C:\\m\\2"].map(|folder| own_mac(folder.as_ref()));
+        let [one, two] = ["C:\\m\\1", "C:\\m\\2"].map(|folder| own_mac(folder.as_ref(), 0));
         assert_ne!(one, two);
-        assert_eq!(one, own_mac("c:\\M\\1".as_ref()));
+        assert_ne!(one, own_mac("C:\\m\\1".as_ref(), 1));
+        assert_eq!(one, own_mac("c:\\M\\1".as_ref(), 0));
         assert_eq!(one[0], 2);
         let [one, two] = ["C:\\m\\1", "C:\\m\\2"].map(|folder| own_id(folder.as_ref()));
         assert!(one[..8] != two[..8] && one[8..] != two[8..] && one[..8] != one[8..]);

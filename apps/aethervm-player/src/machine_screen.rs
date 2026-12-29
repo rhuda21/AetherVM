@@ -17,6 +17,7 @@ use crate::settings::Settings;
 use crate::window::{fit, set_title};
 use aethervm_core::devices::cd_drive::DiscTray;
 use aethervm_core::devices::virtio_gpu::{Display, GpuScreen};
+use aethervm_core::Plug;
 use aethervm_core::devices::virtio_input::{Keyboard, Mouse, MouseButton};
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
@@ -53,6 +54,8 @@ const WM_CROP: u32 = WM_APP + 3;
 const WM_NEW_SIZE: u32 = WM_APP + 4;
 /// The disc in the settings has changed, which belongs in the drive now.
 pub const WM_NEW_DISC: u32 = WM_APP + 5;
+/// The network connections in the settings have changed.
+pub const WM_NEW_NETWORK: u32 = WM_APP + 7;
 /// The system has ejected the disc.
 const WM_DISC_EJECTED: u32 = WM_APP + 6;
 const KEY_POWER: u16 = 116;
@@ -93,6 +96,8 @@ struct Shared {
     /// See `Display::crop_gpu_screen`
     crop: Mutex<((u32, u32), (u32, u32))>,
     input: OnceLock<(Keyboard, Mouse)>,
+    /// The cables of the network adapters, with the numbers of these from 0
+    plugs: OnceLock<Vec<(usize, Plug)>>,
     folder: PathBuf,
 }
 
@@ -114,12 +119,17 @@ fn announce_size(window: HWND) {
     let _ = unsafe { PostMessageW(window, WM_NEW_SIZE, WPARAM(0), LPARAM(0)) };
 }
 
-/// Connects the window's input to the machine later on.
+/// Connects the window to the machine later on.
 pub struct Input(Arc<Shared>);
 
 impl Input {
     pub fn connect(&self, keyboard: Keyboard, mouse: Mouse) {
         let _ = self.0.input.set((keyboard, mouse));
+    }
+
+    /// Lets the settings move the cables of the network adapters, which come with their numbers.
+    pub fn connect_network(&self, plugs: Vec<(usize, Plug)>) {
+        let _ = self.0.plugs.set(plugs);
     }
 }
 
@@ -170,6 +180,7 @@ impl Screen {
             gpu_screen: Mutex::default(),
             crop: Mutex::new(((1, 1), (1, 1))),
             input: OnceLock::new(),
+            plugs: OnceLock::new(),
             folder,
         });
         let (sender, receiver) = mpsc::channel();
@@ -634,6 +645,34 @@ fn use_new_disc(window: HWND, shared: &Shared) {
     }
 }
 
+/// Moves the network cables to where the settings say. If one cannot get there, its settings get
+/// the old connection back.
+fn use_new_network(window: HWND, shared: &Shared) {
+    let config = Config::load(&shared.folder);
+    let mut has_moved = false;
+    for (i, plug) in shared.plugs.get().into_iter().flatten() {
+        let (old, new) = (plug.link(), config.adapters[*i].link());
+        if new == old {
+            continue;
+        }
+        let Err(e) = plug.move_to(&new) else {
+            has_moved = true;
+            continue;
+        };
+        let restored = change_config(shared, |config| config.adapters[*i].use_link(old));
+        let mut text = format!("Network adapter {} keeps its connection: {e}.", i + 1);
+        if let Err(e) = restored {
+            text += &format!("\n\n{e}");
+        }
+        manager::bring_to_front(window);
+        let text = HSTRING::from(text);
+        unsafe { MessageBoxW(window, &text, w!("AetherVM"), MB_OK | MB_ICONWARNING) };
+    }
+    if has_moved {
+        tell(window, shared, "The network has changed");
+    }
+}
+
 /// Changes the machine's settings for the next start.
 fn change_config(
     shared: &Shared,
@@ -833,6 +872,7 @@ extern "system" fn screen_proc(window: HWND, message: u32, w: WPARAM, l: LPARAM)
                 }
             }
             WM_NEW_DISC => use_new_disc(window, &shared),
+            WM_NEW_NETWORK => use_new_network(window, &shared),
             // Unless another disc is in the drive already. Its settings are not worth a message.
             WM_DISC_EJECTED if shared.tray.as_ref().is_some_and(|tray| tray.disc().is_none()) => {
                 let _ = change_config(&shared, |config| config.disc = None);

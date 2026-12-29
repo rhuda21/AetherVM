@@ -6,7 +6,7 @@
 //! them over several kinds of buffers, spreading them over CPUs and time stamps are left out.
 
 use super::pci::{ConfigSpace, Msi, PciDevice};
-use super::virtio_net::{Cable, Network};
+use super::virtio_net::Cable;
 use crate::memory::GuestMemory;
 use crate::network::offload;
 use crate::wake::Waker;
@@ -135,7 +135,8 @@ pub struct E1000e {
     phy: [[u16; 32]; 8],
     phy_page: usize,
     cable: Arc<Cable>,
-    network: Option<Arc<dyn Network>>,
+    /// Whether the driver has been told that the cable is plugged in
+    is_linked: bool,
     /// Has the frames handled by the device's own thread
     waker: Waker,
     /// For each transmit ring
@@ -198,14 +199,7 @@ struct Sending {
 }
 
 impl E1000e {
-    /// Without a `network`, the card's cable is unplugged.
-    pub fn new(
-        model: Model,
-        mac: [u8; 6],
-        cable: Arc<Cable>,
-        network: Option<Arc<dyn Network>>,
-        waker: Waker,
-    ) -> Self {
+    pub fn new(model: Model, mac: [u8; 6], cable: Arc<Cable>, waker: Waker) -> Self {
         let id = if model == Model::I82574 { 0x10D3 } else { 0x100E };
         let mut config = ConfigSpace::new(0x8086, id, 0x02_0000);
         config.set_writable(0x04, &0x0406u16.to_le_bytes()); // Memory, bus master, INTx disable
@@ -244,8 +238,8 @@ impl E1000e {
             selected: 0,
             phy: [[0; 32]; 8],
             phy_page: 0,
+            is_linked: cable.is_plugged(),
             cable,
-            network,
             waker,
             sending: Default::default(),
             has_interrupt: false,
@@ -290,10 +284,8 @@ impl E1000e {
     fn reset_phy(&mut self) {
         self.phy = [[0; 32]; 8];
         self.phy_page = 0;
-        let is_connected = self.network.is_some();
         let page = &mut self.phy[0];
         page[PHY_CONTROL] = 0x1140; // Finds out the speed, 1000 Mbit/s
-        page[1] = if is_connected { 0x796D } else { 0x7949 };
         // Who made it, and which one it is
         (page[2], page[3]) = (0x0141, if self.model == Model::I82574 { 0x0CB1 } else { 0x0C20 });
         page[4] = 0x0DE1; // What it can do, and what the other side can
@@ -301,9 +293,25 @@ impl E1000e {
         page[15] = 0x3000;
         page[16] = 0x0360;
         page[20] = 0x0D60;
-        if is_connected {
-            (page[5], page[6], page[10]) = (0xCDE1, 0x000F, 0x7C00);
-            page[17] = 0xAC00;
+        self.show_link();
+    }
+
+    /// Tells through the chip that drives the cable what is at its other end.
+    fn show_link(&mut self) {
+        let page = &mut self.phy[0];
+        (page[1], page[5], page[6], page[10], page[17]) = match self.is_linked {
+            true => (0x796D, 0xCDE1, 0x000F, 0x7C00, 0xAC00),
+            false => (0x7949, 0, 0, 0, 0),
+        };
+    }
+
+    /// Lets the driver know if the cable was plugged in or unplugged.
+    fn check_link(&mut self) {
+        let is_linked = self.cable.is_plugged();
+        if is_linked != self.is_linked {
+            self.is_linked = is_linked;
+            self.show_link();
+            self.raise(CAUSE_LINK);
         }
     }
 
@@ -337,7 +345,7 @@ impl E1000e {
     fn read_register(&mut self, register: u32) -> u32 {
         match register {
             STATUS => {
-                let link = if self.network.is_some() { STATUS_LINK_UP } else { 0 };
+                let link = if self.is_linked { STATUS_LINK_UP } else { 0 };
                 let may_access = self.get(CONTROL) & CONTROL_NO_MASTER == 0;
                 STATUS_FIXED | link | if may_access { STATUS_MASTER } else { 0 }
             }
@@ -452,7 +460,7 @@ impl E1000e {
                     } else {
                         self.phy[0][PHY_CONTROL] = val & !PHY_RESTART;
                     }
-                    if val & (PHY_RESET | PHY_RESTART) != 0 && self.network.is_some() {
+                    if val & (PHY_RESET | PHY_RESTART) != 0 && self.is_linked {
                         self.raise(CAUSE_LINK);
                     }
                 }
@@ -542,7 +550,7 @@ impl E1000e {
             return;
         }
         let mut frame = std::mem::take(&mut sending.frame);
-        let Some(network) = &self.network else { return };
+        let Some(network) = self.cable.network() else { return };
         if frame.len() < 14 {
             return;
         }
@@ -669,9 +677,7 @@ fn eeprom(mac: [u8; 6], id: u16) -> [u16; EEPROM_WORDS] {
 
 impl Drop for E1000e {
     fn drop(&mut self) {
-        if let Some(network) = &self.network {
-            network.disconnect();
-        }
+        self.cable.disconnect();
     }
 }
 
@@ -710,6 +716,7 @@ impl PciDevice for E1000e {
     }
 
     fn poll(&mut self, mem: &GuestMemory) {
+        self.check_link();
         self.transmit(mem);
         self.receive(mem);
     }
@@ -756,6 +763,7 @@ impl PciDevice for E1000e {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::devices::virtio_net::Network;
     use std::sync::Mutex;
 
     const MAC: [u8; 6] = [2, 1, 2, 3, 4, 5];
@@ -773,7 +781,8 @@ mod tests {
     fn card_of(model: Model) -> (E1000e, Arc<Cable>, Arc<Heard>, GuestMemory) {
         let waker = || Waker::new(&Arc::default(), 0);
         let (cable, heard) = (Cable::new(waker()), Arc::new(Heard::default()));
-        let card = E1000e::new(model, MAC, Arc::clone(&cable), Some(heard.clone()), waker());
+        cable.connect(Some(heard.clone()));
+        let card = E1000e::new(model, MAC, Arc::clone(&cable), waker());
         (card, cable, heard, GuestMemory::for_tests(0x10000))
     }
 
@@ -884,6 +893,23 @@ mod tests {
         };
         assert_eq!(send(Model::I82574), (vec![vec![8; 50], vec![7; 40]], 1, SEND_DONE));
         assert_eq!(send(Model::I82540), (vec![vec![7; 40]], 0, 0));
+    }
+
+    #[test]
+    fn the_driver_hears_about_an_unplugged_cable() {
+        let (mut card, cable, _, mem) = card();
+        let link = |card: &mut E1000e| {
+            card.write_register(PHY_ACCESS, 2 << 26 | 1 << 21 | 1 << 16);
+            let phy = card.read_register(PHY_ACCESS) & 1 << 2 != 0;
+            (card.read_register(STATUS) & STATUS_LINK_UP != 0, phy)
+        };
+        card.write_register(MASK_SET, CAUSE_LINK);
+        card.poll(&mem);
+        assert_eq!((link(&mut card), card.has_interrupt), ((true, true), false));
+        cable.reconnect(None);
+        card.poll(&mem);
+        assert_eq!((link(&mut card), card.has_interrupt), ((false, false), true));
+        assert_eq!(card.read_register(CAUSE), CAUSE_ASSERTED | CAUSE_LINK);
     }
 
     #[test]

@@ -38,6 +38,7 @@ use devices::virtio_pci::{VirtioDevice, VirtioPci};
 use devices::virtio_rng::VirtioRng;
 use devices::virtio_snd::{Playback, VirtioSnd};
 use devices::vmware::HostClocks;
+use devices::vmware_messages::Messages;
 use machine::{FirmwareDevices, Machine};
 pub use machine::Exit;
 use memory::GuestMemory;
@@ -79,6 +80,55 @@ pub enum NetworkCard {
     Intel82540,
 }
 
+/// What the cable of a network card leads to.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Link {
+    Unplugged,
+    /// The host's internet connection
+    Shared,
+    /// The same network as the computer, where the card is a device of its own. It is reached
+    /// through the host's card of this name, or the one with the internet connection.
+    Bridged(Option<String>),
+}
+
+/// The cable of a network card, which can be moved to another network while the machine runs.
+pub struct Plug {
+    cable: Arc<Cable>,
+    mac: [u8; 6],
+    link: Mutex<Link>,
+}
+
+impl Plug {
+    /// What the cable leads to now.
+    pub fn link(&self) -> Link {
+        self.link.lock().unwrap().clone()
+    }
+
+    /// Moves the cable. If that fails, everything stays as it was.
+    pub fn move_to(&self, link: &Link) -> std::io::Result<()> {
+        let mut now = self.link.lock().unwrap();
+        if *now != *link {
+            let network = start_network(&self.cable, self.mac, link)?;
+            self.cable.reconnect(network);
+            *now = link.clone();
+        }
+        Ok(())
+    }
+}
+
+fn start_network(
+    cable: &Arc<Cable>,
+    mac: [u8; 6],
+    link: &Link,
+) -> std::io::Result<Option<Arc<dyn Network>>> {
+    let cable = Arc::clone(cable);
+    Ok(match link {
+        Link::Unplugged => None,
+        Link::Shared => Some(network::start_router(cable)?.network()),
+        Link::Bridged(adapter) => Some(network::bridge::start(cable, mac, adapter.as_deref())?),
+    })
+}
+
 /// What starts the machine if it is not started inside a kernel
 struct Firmware {
     flash: Mutex<Flash>,
@@ -101,10 +151,25 @@ pub struct VirtualMachine {
     usb_sound: bool,
     /// The devices it can start from, by their place
     boot_places: Vec<(BootDevice, String)>,
+    /// How many bridged network cards there are, whose places come first
+    bridged_count: usize,
     clocks: HostClocks,
     wake_queue: Arc<WakeQueue>,
     /// Queues of the devices that have their own thread.
     device_queues: Vec<Arc<WakeQueue>>,
+}
+
+/// The one among the exits of a virtual machine that are off at first
+const FAULT_EXITS: u64 = 1 << 2;
+
+/// What the hypervisor can do, or 0 if it does not tell.
+fn capability(code: WHV_CAPABILITY_CODE) -> u64 {
+    let mut val = 0u64;
+    let size = std::mem::size_of::<u64>() as u32;
+    match unsafe { WHvGetCapability(code, &mut val as *mut _ as *mut _, size, None) } {
+        Ok(()) => val,
+        Err(_) => 0,
+    }
 }
 
 impl VirtualMachine {
@@ -143,6 +208,10 @@ impl VirtualMachine {
             // are for MSRs that the hypervisor does not know, which would crash a Windows guest.
             let mut exits = WHV_PARTITION_PROPERTY::default();
             exits.ExtendedVmExits.AsUINT64 = 3; // X64CpuidExit, X64MsrExit
+            // Faults only exit once `catch_questions` asks for it.
+            if capability(WHvCapabilityCodeExtendedVmExits) & FAULT_EXITS != 0 {
+                exits.ExtendedVmExits.AsUINT64 |= FAULT_EXITS;
+            }
             WHvSetPartitionProperty(
                 partition,
                 WHvPartitionPropertyCodeExtendedVmExits,
@@ -218,6 +287,7 @@ impl VirtualMachine {
                 intel_rom: None,
                 usb_sound: false,
                 boot_places: Vec::new(),
+                bridged_count: 0,
                 clocks,
                 wake_queue: Arc::default(),
                 device_queues: Vec::new(),
@@ -344,9 +414,29 @@ impl VirtualMachine {
         let queue = Arc::new(WakeQueue::default());
         let waker = Waker::new(&queue, self.pci.device_count());
         let mappers = [self.memory.mapper(), self.memory.mapper()];
-        self.pci.attach(Svga::new(display, mappers, waker, abilities)?, None);
+        let card = Svga::new(display, mappers, waker, abilities)?;
+        self.clocks.graphics = Some(card.abilities());
+        self.clocks.messages = Some(Messages::default());
+        if let Err(e) = self.catch_questions() {
+            eprintln!("[AetherVM] Programs of VMware's graphics driver cannot run: {e}");
+        }
+        self.pci.attach(card, None);
         self.device_queues.push(queue);
         Ok(())
+    }
+
+    /// Has the CPUs stop when a program does what it may not, as it could be a question to VMware's
+    /// query port.
+    fn catch_questions(&self) -> Result<()> {
+        let prop = WHV_PARTITION_PROPERTY { ExceptionExitBitmap: 1 << cpu::PROTECTION_FAULT };
+        unsafe {
+            WHvSetPartitionProperty(
+                self.partition,
+                WHvPartitionPropertyCodeExceptionExitBitmap,
+                &prop as *const _ as *const _,
+                std::mem::size_of::<u64>() as u32,
+            )
+        }
     }
 
     pub fn attach_keyboard(&mut self) -> Keyboard {
@@ -399,39 +489,32 @@ impl VirtualMachine {
         &mut self,
         connected: bool,
     ) -> std::io::Result<Option<GuestNetwork>> {
-        let mac = self.usual_mac();
-        self.attach_card(NetworkCard::Virtio, mac, |cable| {
+        // Locally administered. Nobody but this computer sees it.
+        let mac = [0x02, 0x41, 0x56, 0x4D, 0x00, self.pci.device_count() as u8];
+        let (_, network) = self.attach_card(NetworkCard::Virtio, mac, |cable| {
             let network = if connected { Some(network::start_router(cable)?) } else { None };
             Ok((network.as_ref().map(GuestNetwork::network), network))
-        })
+        })?;
+        Ok(network)
     }
 
-    /// Attaches an Ethernet card of a `kind` that uses the host's internet connection.
-    pub fn attach_shared_card(&mut self, kind: NetworkCard) -> std::io::Result<()> {
-        let mac = self.usual_mac();
-        self.attach_card(kind, mac, |cable| {
-            Ok((Some(network::start_router(cable)?.network()), ()))
-        })
-    }
-
-    /// Attaches an Ethernet card that is on the same network as the computer, with an address of
-    /// its own there. It uses the host's `adapter` of that name, or the one with the internet
-    /// connection. `mac` must differ from that of everything else on the network.
-    pub fn attach_bridged_card(
+    /// Attaches an Ethernet card of a `kind` whose cable can be moved later. `mac` must differ
+    /// from that of everything else on the networks it is bridged to.
+    pub fn attach_movable_card(
         &mut self,
         kind: NetworkCard,
         mac: [u8; 6],
-        adapter: Option<&str>,
-    ) -> std::io::Result<()> {
-        self.attach_card(kind, mac, |cable| {
-            Ok((Some(network::bridge::start(cable, mac, adapter)?), ()))
-        })
-    }
-
-    /// An address for a card that nobody but this computer sees.
-    fn usual_mac(&self) -> [u8; 6] {
-        // Locally administered
-        [0x02, 0x41, 0x56, 0x4D, 0x00, self.pci.device_count() as u8]
+        link: Link,
+    ) -> std::io::Result<Plug> {
+        let (cable, ()) =
+            self.attach_card(kind, mac, |cable| Ok((start_network(&cable, mac, &link)?, ())))?;
+        if matches!(link, Link::Bridged(_)) {
+            // The firmware tries these first, as only they can have a server to start from.
+            let place = self.boot_places.pop().expect("just attached");
+            self.boot_places.insert(self.bridged_count, place);
+            self.bridged_count += 1;
+        }
+        Ok(Plug { cable, mac, link: Mutex::new(link) })
     }
 
     fn attach_card<T>(
@@ -439,21 +522,23 @@ impl VirtualMachine {
         kind: NetworkCard,
         mac: [u8; 6],
         connect: impl FnOnce(Arc<Cable>) -> std::io::Result<(Option<Arc<dyn Network>>, T)>,
-    ) -> std::io::Result<T> {
+    ) -> std::io::Result<(Arc<Cable>, T)> {
         let index = self.pci.device_count();
         let queue = Arc::new(WakeQueue::default());
         let cable = Cable::new(Waker::new(&queue, index));
         let (network, result) = connect(Arc::clone(&cable))?;
+        cable.connect(network);
+        let plug = Arc::clone(&cable);
         let waker = Waker::new(&queue, index);
         let slot = match kind {
             NetworkCard::Virtio => {
-                let device = VirtioPci::new(Box::new(VirtioNet::new(mac, cable, network)));
+                let device = VirtioPci::new(Box::new(VirtioNet::new(mac, cable)));
                 self.pci.attach(device, Some(waker))
             }
             NetworkCard::Intel82574 | NetworkCard::Intel82540 => {
                 let is_old = kind == NetworkCard::Intel82540;
                 let model = if is_old { Model::I82540 } else { Model::I82574 };
-                let device = E1000e::new(model, mac, cable, network, waker);
+                let device = E1000e::new(model, mac, cable, waker);
                 let slot = self.pci.attach(device, None);
                 if let Some(rom) = self.intel_rom.clone() {
                     self.pci.add_rom(rom);
@@ -464,7 +549,7 @@ impl VirtualMachine {
         let place = format!("/pci@i0cf8/ethernet@{slot:x}/ethernet-phy@0");
         self.boot_places.push((BootDevice::Network, place));
         self.device_queues.push(queue);
-        Ok(result)
+        Ok((plug, result))
     }
 
     /// Adds a USB sound card to the controller that comes with the mouse, which must be attached

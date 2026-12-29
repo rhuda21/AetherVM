@@ -1,17 +1,26 @@
-//! The part of the VMware "backdoor" interface that tells guests their clock frequencies.
+//! The part of the VMware "backdoor" interface that tells guests their clock frequencies, and what
+//! VMware's graphics card can do.
 
+use super::svga::Abilities;
+use super::svga_trace;
+use super::vmware_messages::Messages;
 use windows::Win32::System::Hypervisor::*;
 
 /// I/O port guests read to issue a command.
 pub const PORT: u16 = 0x5658;
 const MAGIC: u32 = 0x564D_5868;
 const CMD_GET_VERSION: u16 = 10;
+const CMD_MESSAGE: u16 = 30;
 const CMD_GET_HZ: u16 = 45;
+const CMD_GET_GRAPHICS_ABILITIES: u16 = 75;
 
-/// Frequencies of the clocks the hypervisor gives the guest, in Hz.
+/// What guests can ask for: the frequencies of the clocks the hypervisor gives them, in Hz, and the
+/// abilities of VMware's graphics card, if there is one. Its driver can also send messages.
 pub struct HostClocks {
     pub tsc_hz: u64,
     pub apic_hz: u64,
+    pub graphics: Option<Abilities>,
+    pub messages: Option<Messages>,
 }
 
 impl HostClocks {
@@ -19,7 +28,14 @@ impl HostClocks {
         Ok(Self {
             tsc_hz: frequency(WHvCapabilityCodeProcessorClockFrequency)?,
             apic_hz: frequency(WHvCapabilityCodeInterruptClockFrequency)?,
+            graphics: None,
+            messages: None,
         })
+    }
+
+    /// Where messages go, if that is what the registers ask for.
+    pub fn messages(&self, eax: u32, ecx: u32) -> Option<&Messages> {
+        self.messages.as_ref().filter(|_| eax == MAGIC && ecx as u16 == CMD_MESSAGE)
     }
 
     /// Runs the command in ECX and returns the resulting (EAX, EBX, ECX). Returns `None` if EAX
@@ -28,15 +44,22 @@ impl HostClocks {
         if eax != MAGIC {
             return None;
         }
-        Some(match ecx as u16 {
+        // The upper half tells which abilities.
+        let graphics = self.graphics.and_then(|card| card.answer((ecx >> 16) as u16));
+        let answer = match ecx as u16 {
             CMD_GET_VERSION => (6, MAGIC, 2),
             CMD_GET_HZ => (
                 self.tsc_hz as u32,
                 (self.tsc_hz >> 32) as u32,
                 self.apic_hz as u32,
             ),
+            CMD_GET_GRAPHICS_ABILITIES if graphics.is_some() => {
+                (graphics.unwrap_or_default(), MAGIC, ecx)
+            }
             _ => (u32::MAX, u32::MAX, ecx),
-        })
+        };
+        svga_trace::query(ecx, answer.0);
+        Some(answer)
     }
 }
 
@@ -51,4 +74,27 @@ fn frequency(code: WHV_CAPABILITY_CODE) -> windows::core::Result<u64> {
         )?;
     }
     Ok(hz)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tells_what_the_graphics_card_can_do() {
+        let ask = |graphics, kind: u32| {
+            let clocks = HostClocks { tsc_hz: 1, apic_hz: 1, graphics, messages: None };
+            let ecx = kind << 16 | CMD_GET_GRAPHICS_ABILITIES as u32;
+            let (eax, ebx, _) = clocks.backdoor(MAGIC, ecx).unwrap();
+            (ebx == MAGIC).then_some(eax)
+        };
+        const HAS_3D: u32 = 1 << 14;
+        let with_3d = Some(Abilities::new(true));
+        assert_ne!(ask(with_3d, 0).unwrap() & HAS_3D, 0);
+        assert_eq!((ask(with_3d, 2), ask(with_3d, 3)), (Some(0x2_0001), Some(0)));
+        assert_eq!(ask(with_3d, 5), None);
+        let without = Some(Abilities::new(false));
+        assert_eq!((ask(without, 0).unwrap() & HAS_3D, ask(without, 2)), (0, Some(0)));
+        assert_eq!(ask(None, 0), None);
+    }
 }

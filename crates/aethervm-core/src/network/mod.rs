@@ -12,6 +12,7 @@ mod sys;
 mod tcp;
 
 use crate::devices::virtio_net::{Cable, Network};
+pub(crate) use packet::checksum;
 use packet::{be16, be32, Ipv4Packet, Mac, Route};
 use std::collections::hash_map::{Entry, RandomState};
 use std::collections::{HashMap, VecDeque};

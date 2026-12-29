@@ -6,10 +6,10 @@ use crate::disk_image;
 use crate::file_dialog;
 use crate::fluent::{self, Align, Canvas, Font, Look, RADIUS, Rect, Theme};
 use crate::gpu;
-use crate::machine_screen::WM_NEW_DISC;
+use crate::machine_screen::{WM_NEW_DISC, WM_NEW_NETWORK};
 use crate::machines::{
-    self, Config, Connection, DISK_SIZES, DiskType, Graphics, MEMORY_SIZES, SCREENS, SoundCard,
-    Start,
+    self, Adapter, Config, Connection, DISK_SIZES, DiskType, Graphics, MEMORY_SIZES, MOST_ADAPTERS,
+    SCREENS, SoundCard, Start,
 };
 use crate::manager::{to_pixels, window_of};
 use crate::name_box;
@@ -84,9 +84,11 @@ enum Control {
     Eject,
     Disk,
     DiskType,
+    /// Which network adapter the next ones are about
+    Adapter,
     Network,
     NetworkCard,
-    Adapter,
+    BridgeTo,
     Sound,
     Ok,
     Cancel,
@@ -95,7 +97,7 @@ enum Control {
 }
 
 /// The cards with their section, icon, title and explanation.
-const CARDS: [(Section, Control, char, &str, &str); 18] = [
+const CARDS: [(Section, Control, char, &str, &str); 19] = [
     (Section::General, Control::Name, '\u{E8AC}', "Name", "Shown in the list and on its window"),
     (
         Section::General,
@@ -146,6 +148,13 @@ const CARDS: [(Section, Control, char, &str, &str); 18] = [
     (Section::Storage, Control::Disc, '\u{E958}', "Disc", "An ISO file, like a CD or DVD"),
     (Section::Storage, Control::Disk, '\u{EDA2}', "Disk", "Its file grows as it fills up"),
     (Section::Storage, Control::DiskType, '\u{E950}', "Disk type", "Windows needs SATA"),
+    (
+        Section::Network,
+        Control::Adapter,
+        '\u{EDA3}',
+        "Adapter",
+        "A machine can have up to four",
+    ),
     (Section::Network, Control::Network, '\u{E774}', "Connection", ""), // See `about_network`
     (
         Section::Network,
@@ -154,7 +163,7 @@ const CARDS: [(Section, Control, char, &str, &str); 18] = [
         "Network card",
         "Windows needs an Intel one",
     ),
-    (Section::Network, Control::Adapter, '\u{E839}', "Bridge to", "The network card of this PC"),
+    (Section::Network, Control::BridgeTo, '\u{E839}', "Bridge to", "The network card of this PC"),
     (Section::Sound, Control::Sound, '\u{E767}', "Sound card", "Windows needs the USB one"),
 ];
 
@@ -171,10 +180,13 @@ enum Outcome {
 struct Page {
     section: Section,
     config: Config,
+    /// The network adapter that is shown, from 0
+    adapter: usize,
     /// How large the disk's file is and what it takes, in bytes, once there is one
     disk: Option<(u64, u64)>,
     is_new: bool,
-    /// While a machine runs, only its name and disc can change.
+    /// While a machine runs, only its name, its disc and what its network adapters are connected to
+    /// can change.
     running: bool,
     /// Disc images that were used last
     recent_discs: Vec<PathBuf>,
@@ -289,8 +301,9 @@ pub fn sound_card_text(card: SoundCard) -> String {
     SOUND_CARDS.iter().find(|known| known.0 == card).map_or("", |known| known.1).into()
 }
 
-const CONNECTIONS: [(Connection, &str); 3] = [
+const CONNECTIONS: [(Connection, &str); 4] = [
     (Connection::Off, "Off"),
+    (Connection::Unplugged, "Not connected"),
     (Connection::Shared, "Shared with Windows"),
     (Connection::Bridged, "Bridged"),
 ];
@@ -299,26 +312,32 @@ fn connection_text(connection: Connection) -> String {
     CONNECTIONS.iter().find(|known| known.0 == connection).map_or("", |known| known.1).into()
 }
 
-fn adapter_text(adapter: Option<String>) -> String {
-    adapter.unwrap_or("Automatic".into())
+fn bridge_text(bridge_to: Option<String>) -> String {
+    bridge_to.unwrap_or("Automatic".into())
 }
 
-/// Describes what a machine's network card is connected to.
+/// Describes what a machine's network adapters are connected to.
 pub fn network_text(config: &Config) -> String {
-    let mut text = match &config.adapter {
-        Some(adapter) if config.network == Connection::Bridged => format!("Bridged to {adapter}"),
-        _ => connection_text(config.network),
+    let mut there = config.adapters.iter().filter(|adapter| adapter.is_there());
+    let Some(first) = there.next() else { return connection_text(Connection::Off) };
+    let mut text = match &first.bridge_to {
+        Some(name) if first.connection == Connection::Bridged => format!("Bridged to {name}"),
+        _ => connection_text(first.connection),
     };
-    if config.network != Connection::Off && config.network_card != NetworkCard::Virtio {
+    if first.card != NetworkCard::Virtio {
         text += ", Intel card";
     }
-    text
+    match there.count() {
+        0 => text,
+        others => format!("{text}, and {others} more"),
+    }
 }
 
 fn about_network(connection: Connection, can_bridge: bool) -> &'static str {
     match connection {
         _ if !can_bridge => "Bridged needs Npcap from npcap.com",
-        Connection::Off => "No network",
+        Connection::Off => "The machine does not have this adapter",
+        Connection::Unplugged => "Like a cable that is not plugged in",
         Connection::Shared => "Other devices cannot reach it",
         Connection::Bridged => "A device of its own on your network",
     }
@@ -371,12 +390,17 @@ impl Page {
 
     /// What the devices fit.
     fn guest(&self) -> Guest {
-        let Config { start, disk_type, network_card, graphics, sound, .. } = self.config;
-        match (disk_type, network_card, graphics) {
-            (DiskType::Virtio, NetworkCard::Virtio, Graphics::Virtio) => Guest::Linux,
-            (DiskType::Sata, NetworkCard::Virtio, _) => Guest::Other,
-            (DiskType::Sata, _, Graphics::Basic | Graphics::VmWare)
-                if start != Start::Fast && sound != SoundCard::Virtio =>
+        let Config { start, disk_type, graphics, sound, .. } = self.config;
+        // The first adapter counts even if it is off.
+        let adapters = self.config.adapters.iter().enumerate();
+        let mut cards = adapters.filter(|(i, it)| *i == 0 || it.is_there()).map(|(_, it)| it.card);
+        let has_virtio = cards.clone().any(|card| card == NetworkCard::Virtio);
+        let has_intel = cards.any(|card| card != NetworkCard::Virtio);
+        match (disk_type, graphics) {
+            (DiskType::Virtio, Graphics::Virtio) if !has_intel => Guest::Linux,
+            (DiskType::Sata, Graphics::Basic | Graphics::VmWare)
+                if !has_virtio
+                    && start != Start::Fast && sound != SoundCard::Virtio =>
             {
                 Guest::Windows
             }
@@ -399,14 +423,14 @@ impl Page {
             Guest::Linux => {
                 config.start = Start::Automatic;
                 config.disk_type = DiskType::Virtio;
-                config.network_card = NetworkCard::Virtio;
+                config.adapters.iter_mut().for_each(|it| it.card = NetworkCard::Virtio);
                 config.graphics = Graphics::Virtio;
                 config.sound = SoundCard::Virtio;
             }
             Guest::Windows => {
                 config.start = Start::Firmware;
                 config.disk_type = DiskType::Sata;
-                config.network_card = NetworkCard::Intel82574;
+                config.adapters.iter_mut().for_each(|it| it.card = NetworkCard::Intel82574);
                 config.graphics = Graphics::Basic;
                 config.sound = SoundCard::Usb;
                 config.memory_mb = config.memory_mb.max(most_memory.min(4096));
@@ -422,12 +446,19 @@ impl Page {
         with_current(&(1..=self.most_cores).collect::<Vec<_>>(), self.config.cores)
     }
 
-    /// Bridges only if they can work, or are chosen already.
+    /// The network adapter that is shown
+    fn adapter(&self) -> &Adapter {
+        &self.config.adapters[self.adapter]
+    }
+
+    /// Bridges only if they can work. An adapter cannot be taken out while the machine runs. What
+    /// is chosen already is always there.
     fn connections(&self) -> Vec<Connection> {
-        let is_offered = |&connection: &Connection| {
-            connection != Connection::Bridged
-                || self.can_bridge
-                || self.config.network == Connection::Bridged
+        let is_offered = |&connection: &Connection| match connection {
+            _ if connection == self.adapter().connection => true,
+            Connection::Off => !self.running,
+            Connection::Bridged => self.can_bridge,
+            _ => true,
         };
         CONNECTIONS.map(|known| known.0).into_iter().filter(is_offered).collect()
     }
@@ -441,12 +472,12 @@ impl Page {
         orders
     }
 
-    fn adapter_choices(&self) -> Vec<Option<String>> {
+    fn bridge_choices(&self) -> Vec<Option<String>> {
         // More would not fit.
         let mut choices: Vec<_> = self.adapters.iter().take(8).cloned().map(Some).collect();
         choices.insert(0, None);
-        if !choices.contains(&self.config.adapter) {
-            choices.push(self.config.adapter.clone());
+        if !choices.contains(&self.adapter().bridge_to) {
+            choices.push(self.adapter().bridge_to.clone());
         }
         choices
     }
@@ -500,7 +531,7 @@ impl Page {
             }
             Control::NetworkCard => {
                 let cards = NETWORK_CARDS.map(|known| known.0).to_vec();
-                list(cards, config.network_card, network_card_text)
+                list(cards, self.adapter().card, network_card_text)
             }
             Control::Sound => {
                 list(SOUND_CARDS.map(|known| known.0).to_vec(), config.sound, sound_card_text)
@@ -518,9 +549,13 @@ impl Page {
                     Some(gb) => disk_text(gb, None),
                 })
             }
-            Control::Network => list(self.connections(), config.network, connection_text),
-            Control::Adapter => {
-                list(self.adapter_choices(), config.adapter.clone(), adapter_text)
+            Control::Adapter => list((0..MOST_ADAPTERS).collect(), self.adapter, |i| {
+                let state = if config.adapters[i].is_there() { "" } else { " (off)" };
+                format!("Adapter {}{state}", i + 1)
+            }),
+            Control::Network => list(self.connections(), self.adapter().connection, connection_text),
+            Control::BridgeTo => {
+                list(self.bridge_choices(), self.adapter().bridge_to.clone(), bridge_text)
             }
             Control::Disc => {
                 let (mut lines, selected) =
@@ -543,7 +578,9 @@ impl Page {
             Control::Guest => self.set_guest(self.guests()[line]),
             Control::Graphics => self.config.graphics = GRAPHICS[line].0,
             Control::DiskType => self.config.disk_type = DISK_TYPES[line].0,
-            Control::NetworkCard => self.config.network_card = NETWORK_CARDS[line].0,
+            Control::NetworkCard => {
+                self.config.adapters[self.adapter].card = NETWORK_CARDS[line].0;
+            }
             Control::Sound => self.config.sound = SOUND_CARDS[line].0,
             Control::Screen => {
                 self.config.screen = with_current(&SCREENS, self.config.screen)[line];
@@ -554,8 +591,14 @@ impl Page {
                 let own_size = self.disk.map(|(size, _)| whole_gb(size));
                 self.config.disk_gb = size.or(own_size).unwrap_or(self.config.disk_gb);
             }
-            Control::Network => self.config.network = self.connections()[line],
-            Control::Adapter => self.config.adapter = self.adapter_choices()[line].clone(),
+            Control::Adapter => self.adapter = line,
+            Control::Network => {
+                self.config.adapters[self.adapter].connection = self.connections()[line];
+            }
+            Control::BridgeTo => {
+                let choice = self.bridge_choices().swap_remove(line);
+                self.config.adapters[self.adapter].bridge_to = choice;
+            }
             Control::Disc if line == count - 1 => return Outcome::PickDisc,
             Control::Disc => self.config.disc = self.discs().swap_remove(line),
             _ => {}
@@ -598,15 +641,17 @@ impl Page {
             Control::Section(_) | Control::Name | Control::Ok | Control::Cancel => true,
             Control::Line(_) => self.open.is_some(),
             Control::Eject => self.config.disc.is_some(),
-            Control::Disc => true,
+            Control::Disc | Control::Adapter => true,
+            Control::BridgeTo => self.adapter().connection == Connection::Bridged,
+            // Only what is there can be connected.
+            Control::Network => !self.running || self.adapter().is_there(),
             _ if self.running => false,
             Control::DiskType => self.config.has_disk,
             Control::Follow => self.has_virtio_graphics(),
             // Can always be turned off.
             Control::Gpu => self.can_do_3d() || (self.knows_3d() && self.config.gpu),
             Control::OpenGl => self.can_use_opengl(),
-            Control::NetworkCard => self.config.network != Connection::Off,
-            Control::Adapter => self.config.network == Connection::Bridged,
+            Control::NetworkCard => self.adapter().is_there(),
             _ => true,
         }
     }
@@ -762,7 +807,7 @@ impl Page {
 
     fn note(&self) -> &'static str {
         match () {
-            _ if self.running => "It is running, so only its name and disc can change",
+            _ if self.running => "Only name, disc and network can change while it runs",
             _ if self.is_new && self.config.disc.is_none() => {
                 "Choose the disc image of a system under Storage"
             }
@@ -803,8 +848,11 @@ impl Page {
                 Control::Disk if self.disk.is_some() => {
                     explanation = "Can get larger, but not smaller again";
                 }
+                Control::Network if !self.is_enabled(control) => {
+                    explanation = "Shut the machine down to add this adapter";
+                }
                 Control::Network => {
-                    explanation = about_network(self.config.network, self.can_bridge);
+                    explanation = about_network(self.adapter().connection, self.can_bridge);
                 }
                 Control::OpenGl if self.config.start == Start::Firmware => {
                     explanation = "Only works with the fast start";
@@ -918,6 +966,7 @@ pub fn open(owner: HWND, subject: Subject, section: Section, done: fn(&Path)) ->
         section,
         recent_discs: machines::recent_discs(home),
         config: config.clone(),
+        adapter: 0,
         disk,
         is_new: matches!(subject, Subject::New { .. }),
         running,
@@ -1068,6 +1117,18 @@ fn carry_out(outcome: Outcome) {
     }
 }
 
+/// Whether a machine can get other settings while it runs: another disc, and other connections for
+/// the network adapters that it has.
+fn can_change_now(old: &Config, new: &Config) -> bool {
+    let mut rest = Config { disc: old.disc.clone(), ..new.clone() };
+    for (new, old) in rest.adapters.iter_mut().zip(&old.adapters) {
+        if new.is_there() && old.is_there() {
+            *new = Adapter { card: new.card, ..old.clone() };
+        }
+    }
+    rest == *old
+}
+
 /// Writes the settings. Returns the machine's folder.
 fn save() -> std::result::Result<PathBuf, String> {
     STATE.with_borrow(|state| {
@@ -1084,13 +1145,23 @@ fn save() -> std::result::Result<PathBuf, String> {
                 if config != old_config {
                     // It may have been started elsewhere meanwhile.
                     let is_running = androids::is_locked(folder);
-                    let only_disc = Config { disc: old_config.disc.clone(), ..config.clone() };
-                    if is_running && only_disc != *old_config {
+                    if is_running && !can_change_now(old_config, config) {
                         return Err(format!("Shut {old_name} down before you change it."));
                     }
+                    let has_new_disc = config.disc != old_config.disc;
+                    let has_new_network = config.adapters != old_config.adapters;
                     let config = match is_running {
                         // Its own window may have changed something else meanwhile.
-                        true => Config { disc: config.disc.clone(), ..Config::load(folder) },
+                        true => {
+                            let mut now = Config::load(folder);
+                            if has_new_disc {
+                                now.disc = config.disc.clone();
+                            }
+                            if has_new_network {
+                                now.adapters = config.adapters.clone();
+                            }
+                            now
+                        }
                         false => config.clone(),
                     };
                     if config.disk_gb > old_config.disk_gb && state.page.disk.is_some() {
@@ -1101,8 +1172,10 @@ fn save() -> std::result::Result<PathBuf, String> {
                     let saved = config.save(folder);
                     saved.map_err(|e| format!("The settings cannot be saved: {e}"))?;
                     if let Some(screen) = window_of(folder).filter(|_| is_running) {
-                        let (w, l) = (WPARAM(0), LPARAM(0));
-                        let _ = unsafe { PostMessageW(screen, WM_NEW_DISC, w, l) };
+                        let news = [(has_new_disc, WM_NEW_DISC), (has_new_network, WM_NEW_NETWORK)];
+                        for (_, message) in news.into_iter().filter(|news| news.0) {
+                            let _ = unsafe { PostMessageW(screen, message, WPARAM(0), LPARAM(0)) };
+                        }
                     }
                 }
                 if name != old_name {
@@ -1208,6 +1281,7 @@ mod tests {
         Page {
             section: Section::General,
             config: Config::default(),
+            adapter: 0,
             disk: None,
             is_new: false,
             running: false,
@@ -1257,7 +1331,9 @@ mod tests {
         pick(&mut page, Control::NetworkCard, "Intel 82574L");
         pick(&mut page, Control::Screen, "1920 × 1080");
         pick(&mut page, Control::Network, "Bridged");
-        pick(&mut page, Control::Adapter, "Ethernet 2");
+        pick(&mut page, Control::BridgeTo, "Ethernet 2");
+        pick(&mut page, Control::Adapter, "Adapter 3 (off)");
+        pick(&mut page, Control::Network, "Not connected");
         pick(&mut page, Control::Sound, "Off");
         for control in [Control::Follow, Control::Gpu, Control::OpenGl] {
             visit(&mut page, control);
@@ -1280,9 +1356,16 @@ mod tests {
             follow_window: false,
             stretch: true,
             disc: Some("C:\\a\\linux.iso".into()),
-            network: Connection::Bridged,
-            network_card: NetworkCard::Intel82574,
-            adapter: Some("Ethernet 2".into()),
+            adapters: [
+                Adapter {
+                    connection: Connection::Bridged,
+                    card: NetworkCard::Intel82574,
+                    bridge_to: Some("Ethernet 2".into()),
+                },
+                Adapter::NONE,
+                Adapter { connection: Connection::Unplugged, ..Adapter::NONE },
+                Adapter::NONE,
+            ],
             sound: SoundCard::Off,
             gpu: true,
             opengl: true,
@@ -1349,15 +1432,15 @@ mod tests {
     #[test]
     fn bridges_need_their_driver() {
         let mut page = page();
-        visit(&mut page, Control::Adapter); // Only for bridges
+        visit(&mut page, Control::BridgeTo); // Only for bridges
         assert_eq!(page.open, None);
         page.can_bridge = false;
-        assert_eq!(page.lines(Control::Network).0, ["Off", "Shared with Windows"]);
+        assert_eq!(page.lines(Control::Network).0, ["Off", "Not connected", "Shared with Windows"]);
         // One that is chosen already stays visible.
-        page.config.network = Connection::Bridged;
-        page.config.adapter = Some("Gone".into());
-        assert_eq!(page.lines(Control::Network).1, 2);
-        let (lines, selected) = page.lines(Control::Adapter);
+        page.config.adapters[0].connection = Connection::Bridged;
+        page.config.adapters[0].bridge_to = Some("Gone".into());
+        assert_eq!(page.lines(Control::Network).1, 3);
+        let (lines, selected) = page.lines(Control::BridgeTo);
         assert_eq!(lines[selected], "Gone");
     }
 
@@ -1384,17 +1467,42 @@ mod tests {
     fn a_running_machine_stays_as_it_is() {
         let mut page = page();
         page.running = true;
-        for (_, control, ..) in CARDS.into_iter().filter(|card| card.1 != Control::Disc) {
+        let changes = [Control::Disc, Control::Adapter, Control::Network];
+        for (_, control, ..) in CARDS.into_iter().filter(|card| !changes.contains(&card.1)) {
             visit(&mut page, control);
             assert_eq!((page.open, &page.config), (None, &Config::default()));
         }
         assert_eq!(click(&mut page, Control::Ok), Outcome::Save);
-        // Only the disc can be changed, or taken out with its button.
+        // The disc can be changed, or taken out with its button.
         pick(&mut page, Control::Disc, "linux.iso");
         assert!(page.config.disc.is_some());
         click(&mut page, Control::Eject);
         assert_eq!(page.config, Config::default());
         assert!(!page.is_enabled(Control::Eject));
+    }
+
+    #[test]
+    fn a_running_machine_can_change_its_network() {
+        let mut page = page();
+        page.running = true;
+        let old = page.config.clone();
+        // It can be unplugged, but not taken out.
+        let lines = ["Not connected", "Shared with Windows", "Bridged"].map(String::from);
+        assert_eq!(page.lines(Control::Network), (lines.to_vec(), 1));
+        pick(&mut page, Control::Network, "Bridged");
+        pick(&mut page, Control::BridgeTo, "Ethernet 2");
+        assert!(page.config != old && can_change_now(&old, &page.config));
+        pick(&mut page, Control::Adapter, "Adapter 2 (off)");
+        assert!(!page.is_enabled(Control::Network) && !page.is_enabled(Control::NetworkCard));
+        for change in [
+            |adapters: &mut [Adapter]| adapters[1].connection = Connection::Shared,
+            |adapters: &mut [Adapter]| adapters[0].connection = Connection::Off,
+            |adapters: &mut [Adapter]| adapters[0].card = NetworkCard::Intel82574,
+        ] {
+            let mut new = old.clone();
+            change(&mut new.adapters);
+            assert!(!can_change_now(&old, &new));
+        }
     }
 
     #[test]

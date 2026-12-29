@@ -1,5 +1,6 @@
 use crate::acpi;
 use crate::devices::vmware;
+use crate::devices::vmware_messages::{Messages, Registers};
 use crate::emulator::Emulator;
 use crate::machine::{Exit, Machine};
 use crate::mmio::{self, Instruction, Operation, Register};
@@ -16,6 +17,9 @@ const IGNORED_MSRS: std::ops::RangeInclusive<u32> = 0xC001_0000..=0xC001_0007;
 /// `WHV_REGISTER_VALUE` is only 8-byte aligned. Unaligned ones crash inside the DLL.
 #[repr(C, align(16))]
 struct Aligned16<T>(T);
+
+/// The fault for what a program may not do
+pub const PROTECTION_FAULT: u8 = 13;
 
 pub struct Vcpu {
     partition: WHV_PARTITION_HANDLE,
@@ -266,6 +270,14 @@ impl Vcpu {
                     self.handle_cpuid(unsafe { &exit.Anonymous.CpuidAccess }, next_rip)?;
                     true
                 }
+                r if r == WHvRunVpExitReasonException => {
+                    let fault = unsafe { &exit.Anonymous.VpException };
+                    if !self.ask_as_program(machine, &exit.VpContext, fault)? {
+                        let has_code = unsafe { fault.ExceptionInfo.AsUINT32 } & 1 != 0;
+                        self.fail(fault.ExceptionType, has_code.then_some(fault.ErrorCode))?;
+                    }
+                    true
+                }
                 r if r == WHvRunVpExitReasonX64MsrAccess => {
                     self.handle_msr(unsafe { &exit.Anonymous.MsrAccess }, next_rip)?;
                     true
@@ -352,16 +364,8 @@ impl Vcpu {
             return Ok(true);
         }
 
-        if io.PortNumber == vmware::PORT {
-            // io.Rcx is only filled in for string instructions.
-            let rcx = self.read_register(Register { index: 1, high_byte: false })?;
-            if let Some((eax, ebx, ecx)) = machine.clocks.backdoor(io.Rax as u32, rcx as u32) {
-                let names =
-                    [WHvX64RegisterRax, WHvX64RegisterRbx, WHvX64RegisterRcx, WHvX64RegisterRip];
-                let values = [eax as u64, ebx as u64, ecx as u64, next_rip].map(reg64);
-                self.set_registers(&names, &values)?;
-                return Ok(true);
-            }
+        if io.PortNumber == vmware::PORT && self.ask_vmware(machine, io.Rax as u32, next_rip)? {
+            return Ok(true);
         }
 
         let val = machine.io_read(io.PortNumber, size) as u64;
@@ -373,6 +377,79 @@ impl Vcpu {
             &[reg64(kept | (val & mask)), reg64(next_rip)],
         )?;
         Ok(true)
+    }
+
+    /// Answers a question to VMware's query port. Returns false if it is none.
+    fn ask_vmware(&self, machine: &Machine, eax: u32, next_rip: u64) -> windows::core::Result<bool> {
+        let ecx = self.get_register(WHvX64RegisterRcx)? as u32;
+        if let Some(messages) = machine.clocks.messages(eax, ecx) {
+            self.pass_message(messages, ecx, next_rip)?;
+            return Ok(true);
+        }
+        let Some((eax, ebx, ecx)) = machine.clocks.backdoor(eax, ecx) else { return Ok(false) };
+        let names = [WHvX64RegisterRax, WHvX64RegisterRbx, WHvX64RegisterRcx, WHvX64RegisterRip];
+        let values = [eax as u64, ebx as u64, ecx as u64, next_rip].map(reg64);
+        self.set_registers(&names, &values)?;
+        Ok(true)
+    }
+
+    /// Answers a question to VMware's query port that a program asks. Programs may not use ports,
+    /// but VMware lets them use this one, and those of its graphics driver count on that. Returns
+    /// false if the fault is another one.
+    fn ask_as_program(
+        &self,
+        machine: &Machine,
+        context: &WHV_VP_EXIT_CONTEXT,
+        fault: &WHV_VP_EXCEPTION_CONTEXT,
+    ) -> windows::core::Result<bool> {
+        const READ_PORT: u8 = 0xED; // in eax, dx
+        let is_program = context.Cs.Selector & 3 == 3;
+        if fault.ExceptionType != PROTECTION_FAULT
+            || !is_program
+            || self.get_register(WHvX64RegisterRdx)? as u16 != vmware::PORT
+        {
+            return Ok(false);
+        }
+        let mut instruction = [0];
+        if fault.InstructionByteCount > 0 {
+            instruction[0] = fault.InstructionBytes[0];
+        } else {
+            let cr3 = self.get_register(WHvX64RegisterCr3)?;
+            machine.memory.read_virtual(cr3, context.Rip, &mut instruction);
+        }
+        if instruction[0] != READ_PORT {
+            return Ok(false);
+        }
+        let eax = self.get_register(WHvX64RegisterRax)? as u32;
+        self.ask_vmware(machine, eax, context.Rip + 1)
+    }
+
+    /// Runs a step of sending or receiving a message, which leaves EAX alone.
+    fn pass_message(
+        &self,
+        messages: &Messages,
+        ecx: u32,
+        next_rip: u64,
+    ) -> windows::core::Result<()> {
+        let get = |name| self.get_register(name).map(|val| val as u32);
+        let after = messages.step(Registers {
+            ebx: get(WHvX64RegisterRbx)?,
+            ecx,
+            edx: get(WHvX64RegisterRdx)?,
+            esi: get(WHvX64RegisterRsi)?,
+            edi: get(WHvX64RegisterRdi)?,
+        });
+        let names = [
+            WHvX64RegisterRbx,
+            WHvX64RegisterRcx,
+            WHvX64RegisterRdx,
+            WHvX64RegisterRsi,
+            WHvX64RegisterRdi,
+            WHvX64RegisterRip,
+        ];
+        let Registers { ebx, ecx, edx, esi, edi } = after;
+        let [ebx, ecx, edx, esi, edi] = [ebx, ecx, edx, esi, edi].map(|val| reg64(val as u64));
+        self.set_registers(&names, &[ebx, ecx, edx, esi, edi, reg64(next_rip)])
     }
 
     fn handle_cpuid(
@@ -405,11 +482,16 @@ impl Vcpu {
 
     /// Lets the current instruction fail with a general protection fault.
     fn refuse(&self) -> windows::core::Result<()> {
+        self.fail(PROTECTION_FAULT, Some(0))
+    }
+
+    /// Lets the current instruction fail with the given fault and its error code, if it has one.
+    fn fail(&self, fault: u8, code: Option<u32>) -> windows::core::Result<()> {
         const PENDING: u64 = 1;
         const EXCEPTION: u64 = 3 << 1;
         const HAS_CODE: u64 = 1 << 4;
-        const PROTECTION_FAULT: u64 = 13 << 16;
-        let event = PENDING | EXCEPTION | HAS_CODE | PROTECTION_FAULT;
+        let code = code.map_or(0, |code| HAS_CODE | (code as u64) << 32);
+        let event = PENDING | EXCEPTION | (fault as u64) << 16 | code;
         self.set_registers(&[WHvRegisterPendingInterruption], &[reg64(event)])
     }
 
