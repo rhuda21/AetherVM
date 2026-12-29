@@ -23,7 +23,7 @@ impl Cuboid {
         (0..3).all(|i| start[i] < end[i]).then_some(Self { start, end })
     }
 
-    fn all(size: [usize; 3]) -> Self {
+    pub fn all(size: [usize; 3]) -> Self {
         Self { start: [0; 3], end: size }
     }
 
@@ -178,6 +178,23 @@ impl Surface {
         let starts = (part.start[2]..part.end[2])
             .flat_map(move |z| rows.clone().map(move |y| z * slice + y * line + first));
         (starts, length)
+    }
+
+    /// Where a part of a picture is if all pictures follow each other: the offset, the bytes for each
+    /// line, and those for each depth. `first_line` is that of the largest pictures, or 0 if theirs
+    /// has no room between lines.
+    pub fn place(&self, index: usize, part: &Cuboid, first_line: usize) -> [usize; 3] {
+        let line = |i: usize| match first_line {
+            0 => self.images[i].line,
+            _ if i % self.levels == 0 => first_line,
+            _ => self.images[i].line,
+        };
+        let slice = |i: usize| line(i) * self.images[i].lines;
+        let before: usize = (0..index).map(|i| slice(i) * self.images[i].size[2]).sum();
+        let Format { block, bytes, .. } = self.format;
+        let [x, y, z] = part.start;
+        let start = before + z * slice(index) + y / block * line(index) + x / block * bytes;
+        [start, line(index), slice(index)]
     }
 
     /// Has `write` fill the lines of a part. It gets the number of the line within the slice, that of
@@ -515,6 +532,18 @@ mod tests {
         let cube = new(2, true, 2, &[[4, 4, 1], [2, 2, 1]].repeat(6)).unwrap();
         assert_eq!(cube.index(5, 1), Some(11));
         assert_eq!((cube.index(6, 0), cube.index(0, 2), cube.index(u32::MAX, 0)), (None, None, None));
+    }
+
+    #[test]
+    fn finds_pictures_that_follow_each_other() {
+        // Blocks of 4 pixels with 8 bytes, in two sizes for each of six sides
+        let format = Format::of(15).unwrap();
+        let sizes: Vec<_> = (0..12).map(|i| [16 >> (i % 2), 16 >> (i % 2), 1]).collect();
+        let surface = Surface::new(format, true, 2, &sizes).unwrap();
+        let part = Cuboid::within([8, 8, 1], [4, 4, 0], [4, 4, 1]).unwrap();
+        let side = 4 * 4 * 8 + 2 * 2 * 8;
+        assert_eq!(surface.place(3, &part, 0), [side + 4 * 4 * 8 + 2 * 8 + 8, 16, 32]);
+        assert_eq!(surface.place(1, &part, 40), [4 * 40 + 2 * 8 + 8, 16, 32]);
     }
 
     #[test]

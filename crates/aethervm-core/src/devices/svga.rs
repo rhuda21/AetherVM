@@ -5,7 +5,9 @@
 //! Until the driver takes over, the firmware uses the registers of `basic_display`.
 
 use super::basic_display::{Clock, Layout, MappedBar, Picture, SizeRegisters};
-use super::svga3d::{Regions, Renderer, Shown};
+use super::svga_buffers::{HEADER_SIZE, Header, Queue, Status};
+use super::svga_memory::{self, PAGE, SharedMemory};
+use super::svga3d::{Home, Regions, Renderer, Shown};
 use super::svga_trace::{Kind, Trace};
 use super::pci::{ConfigSpace, FIXED_PORTS, Msi, PORT_COUNT, PciDevice};
 use super::virtio_gpu::Display;
@@ -65,6 +67,14 @@ const MOST_REGIONS: usize = 43;
 const TRACES: usize = 45;
 const MOST_PAGES: usize = 46;
 const MEMORY: usize = 47;
+const BUFFER_LOW: usize = 48;
+const BUFFER_HIGH: usize = 49;
+const MOST_FOR_SCREENS: usize = 50;
+const SHARED_KILOBYTES: usize = 51;
+const ABILITY_3D_VALUE: usize = 52;
+const MOST_TARGET_WIDTH: usize = 55;
+const MOST_TARGET_HEIGHT: usize = 56;
+const LARGEST_SHARED: usize = 57;
 const REGISTER_COUNT: usize = 85;
 
 const ENABLED: u32 = 1 << 0;
@@ -109,11 +119,16 @@ const RING_ABILITY_BITS: u32 = 1 << 0 | 1 << 2 | 1 << 5 | 1 << 6 | 1 << 8 | 1 <<
 /// What there is only with 3D: commands for it, and their version in two places
 const ABILITY_3D: u32 = 1 << 14;
 const VERSION_3D: u32 = 0x2_0001;
+/// The newer card also takes commands from buffers, which can start anywhere, and keeps objects in
+/// shared memory.
+const NEWER_ABILITIES: u32 = 1 << 24 | 1 << 26 | 1 << 27;
 
 // Events
 const ANY_FENCE: u32 = 1 << 0;
 const PROGRESS: u32 = 1 << 1;
 const GOAL_REACHED: u32 = 1 << 2;
+const BUFFER_DONE: u32 = 1 << 3;
+const ERROR: u32 = 1 << 4;
 
 // Commands
 const UPDATE: u32 = 1;
@@ -137,16 +152,31 @@ const FILL_REGION: u32 = 42;
 const NOTHING: u32 = 45;
 const NOTHING_ERROR: u32 = 46;
 const COMMANDS_3D: Range<u32> = 1040..2048;
+// Those of the newer card about shared memory and screens that show surfaces
+const SET_TABLE: u32 = 1091;
+const GIVE_TABLE: u32 = 1092;
+const DEFINE_SHARED: u32 = 1093;
+const DESTROY_SHARED: u32 = 1094;
+const SHARED_TABLE_CHANGED: u32 = 1096;
+const SET_TABLE_64: u32 = 1115;
+const DEFINE_TARGET: u32 = 1124;
+const DESTROY_TARGET: u32 = 1125;
+const BIND_TARGET: u32 = 1126;
+const UPDATE_TARGET: u32 = 1127;
+const SHARED_FENCE: u32 = 1133;
+const DEFINE_SHARED_64: u32 = 1135;
+const REDEFINE_SHARED_64: u32 = 1136;
 
 const LARGEST_REGION_ID: u32 = 8192;
 /// In pages of 4 KB
 const LARGEST_REGIONS: u32 = 1 << 18;
-const PAGE: usize = 4096;
 /// The region that stands for the card's own memory
 const OWN_MEMORY: u32 = u32::MAX - 1;
 const ONLY_SCREEN: u32 = 0;
 /// Stands for wherever a place is among all screens
 const ANY_SCREEN: u32 = u32::MAX;
+
+const NO_SURFACE: [u32; 3] = [u32::MAX, 0, 0];
 
 /// Where the pictures are that the guest copies to the screen
 #[derive(Clone, Copy, Default)]
@@ -181,6 +211,12 @@ pub struct Svga {
     has_complained: bool,
     /// What the guest is told about 3D, or nothing if there is none
     abilities_3d: Vec<u32>,
+    /// Whether it has the newer way to take commands and to use memory
+    is_newer: bool,
+    buffers: Queue,
+    shared: SharedMemory,
+    /// The surface on the screen, with its side and size
+    target: [u32; 3],
     /// Started when the guest uses 3D for the first time
     renderer: Option<Renderer>,
     complaints_3d: usize,
@@ -199,8 +235,11 @@ pub struct Abilities {
 }
 
 impl Abilities {
-    pub fn new(has_3d: bool) -> Self {
-        let (more, version_3d) = if has_3d { (ABILITY_3D, VERSION_3D) } else { (0, 0) };
+    pub fn new(has_3d: bool, is_newer: bool) -> Self {
+        let (mut more, version_3d) = if has_3d { (ABILITY_3D, VERSION_3D) } else { (0, 0) };
+        if is_newer {
+            more |= NEWER_ABILITIES;
+        }
         Self { card: ABILITY_BITS | more, ring: RING_ABILITY_BITS, version_3d }
     }
 
@@ -219,12 +258,13 @@ impl Abilities {
 
 impl Svga {
     /// `waker` has the device handle commands and look at the picture. `abilities_3d` comes from
-    /// `svga3d::abilities`, and is empty for a card without 3D.
+    /// `svga3d::abilities`, and is empty for a card without 3D. Only one with 3D can be newer.
     pub fn new(
         display: Box<dyn Display>,
         [for_picture, for_ring]: [Mapper; 2],
         waker: Waker,
         abilities_3d: Vec<u32>,
+        is_newer: bool,
     ) -> windows::core::Result<Self> {
         let mut config = ConfigSpace::new(0x15AD, 0x0405, 0x03_0000);
         // Ports, memory, bus master, no interrupt line
@@ -262,6 +302,10 @@ impl Svga {
             has_driver: false,
             is_rung: false,
             has_complained: false,
+            is_newer: is_newer && !abilities_3d.is_empty(),
+            buffers: Queue::default(),
+            shared: SharedMemory::default(),
+            target: NO_SURFACE,
             abilities_3d,
             renderer: None,
             complaints_3d: 0,
@@ -282,7 +326,7 @@ impl Svga {
     }
 
     pub fn abilities(&self) -> Abilities {
-        Abilities::new(!self.abilities_3d.is_empty())
+        Abilities::new(!self.abilities_3d.is_empty(), self.is_newer)
     }
 
     /// Fills in what the ring's memory tells about the card.
@@ -336,12 +380,24 @@ impl Svga {
             SCREEN_COUNT => 1,
             MOST_REGIONS => LARGEST_REGION_ID,
             MOST_PAGES => LARGEST_REGIONS,
+            MOST_FOR_SCREENS if self.is_newer => 2 * PICTURE_SIZE,
+            SHARED_KILOBYTES if self.is_newer => 1 << 20,
+            ABILITY_3D_VALUE if self.is_newer => self.ability_3d(self.registers[register]),
+            MOST_TARGET_WIDTH | MOST_TARGET_HEIGHT if self.is_newer => LARGEST_SCREEN,
+            LARGEST_SHARED if self.is_newer => svga_memory::LARGEST,
             MEMORY => LARGEST_REGIONS / 2 * PAGE as u32 + PICTURE_SIZE,
             _ => self.registers.get(register).copied().unwrap_or(0),
         }
     }
 
-    fn write_register(&mut self, register: usize, val: u32) {
+    /// One of the abilities for 3D by its number, or 0 if there is none.
+    fn ability_3d(&self, number: u32) -> u32 {
+        // Their count and kind come first, and then a number before each.
+        let entries = self.abilities_3d.get(2..).unwrap_or(&[]).chunks_exact(2);
+        entries.clone().find(|entry| entry[0] == number).map_or(0, |entry| entry[1])
+    }
+
+    fn write_register(&mut self, register: usize, val: u32, mem: &GuestMemory) {
         self.trace.value(Kind::Write, register, val);
         match register {
             // The guest asks for a version, and reads whether that is there.
@@ -359,7 +415,16 @@ impl Svga {
                 }
                 self.tell_abilities();
             }
-            ENABLE if val & ENABLED == 0 => self.has_screen = false,
+            BUFFER_LOW if self.is_newer => {
+                let low = val & !(HEADER_SIZE as u32 - 1);
+                let address = (self.registers[BUFFER_HIGH] as u64) << 32 | low as u64;
+                self.take_buffer(address, val % HEADER_SIZE as u32, mem);
+            }
+            ENABLE if val & ENABLED == 0 => {
+                self.has_screen = false;
+                (self.buffers, self.target) = (Queue::default(), NO_SURFACE);
+                self.shared.clear();
+            }
             _ => {}
         }
         if let Some(old) = self.registers.get_mut(register) {
@@ -369,6 +434,140 @@ impl Svga {
 
     fn announce(&mut self, events: u32) {
         self.events |= events & self.registers[WANTED_EVENTS];
+    }
+
+    /// Takes a buffer with commands for one of the queues.
+    fn take_buffer(&mut self, address: u64, queue: u32, mem: &GuestMemory) {
+        const USUAL: u32 = 0;
+        const CONTROL: u32 = 0x3F;
+        if !mem.contains(address, HEADER_SIZE) {
+            return self.complain("was told of commands in a wrong place");
+        }
+        match queue {
+            USUAL => {
+                if !self.buffers.add(address) {
+                    Header::read(address, mem).answer(Status::QueueFull, 0, mem);
+                }
+            }
+            // The guest waits for these.
+            CONTROL => {
+                let header = Header::read(address, mem);
+                let (status, at) = match header.commands(&self.shared, mem) {
+                    Some(commands) => match self.buffers.control(&commands, header.first, mem) {
+                        Ok(()) => (Status::Done, 0),
+                        Err(at) => (Status::CommandError, at),
+                    },
+                    None => (Status::HeaderError, 0),
+                };
+                header.answer(status, at, mem);
+            }
+            _ => Header::read(address, mem).answer(Status::Refused, 0, mem),
+        }
+        self.waker.wake();
+    }
+
+    /// Runs the commands in the buffers that wait.
+    fn run_buffers(&mut self, mem: &GuestMemory) {
+        while let Some(address) = self.buffers.take() {
+            let header = Header::read(address, mem);
+            let (status, at) = match header.commands(&self.shared, mem) {
+                Some(commands) => match self.run_buffer(&commands, header.first, mem) {
+                    Ok(()) => (Status::Done, 0),
+                    Err(at) => (Status::CommandError, at),
+                },
+                None => (Status::HeaderError, 0),
+            };
+            if status != Status::Done {
+                self.buffers.stop();
+                self.complain(&format!("got a buffer with a mistake at {at}: {status:?}"));
+            }
+            header.answer(status, at, mem);
+            if status != Status::Done {
+                self.announce(BUFFER_DONE | ERROR);
+            } else if header.wants_event() {
+                self.announce(BUFFER_DONE);
+            }
+        }
+    }
+
+    /// Returns where a wrong command starts, if there is any.
+    fn run_buffer(&mut self, words: &[u32], first: u32, mem: &GuestMemory) -> Result<(), u32> {
+        let mut at = first as usize / 4;
+        while at < words.len() {
+            let count = match command_length(|i| words.get(at + i).copied()) {
+                Some(Ok(count)) if count <= words.len() - at => count,
+                _ => return Err(at as u32 * 4),
+            };
+            let command = &words[at..at + count];
+            self.trace.command(command, true);
+            self.run_command(command, mem);
+            at += count;
+        }
+        Ok(())
+    }
+
+    /// Runs a command about shared memory or a screen that shows a surface. Returns whether it is one.
+    fn run_shared(&mut self, words: &[u32], mem: &GuestMemory) -> bool {
+        const FIRST_ARG: usize = 2; // After the number, and how many bytes follow
+        let arg = |i: usize| words.get(FIRST_ARG + i).copied().unwrap_or(0);
+        let long = |i: usize| arg(i) as u64 | (arg(i + 1) as u64) << 32;
+        let mut is_fine = true;
+        match words[0] {
+            // The card keeps its own tables. Only taking one away means something: nothing that was
+            // in it is left.
+            SET_TABLE | SET_TABLE_64 => {
+                const SHARED: u32 = 0;
+                let size = arg(if words[0] == SET_TABLE { 2 } else { 3 });
+                if arg(0) == SHARED && size == 0 {
+                    self.shared.clear();
+                }
+            }
+            GIVE_TABLE => {}
+            DEFINE_SHARED => {
+                is_fine = self.shared.define(arg(0), arg(1), arg(2) as u64, arg(3), mem);
+            }
+            DEFINE_SHARED_64 | REDEFINE_SHARED_64 => {
+                is_fine = self.shared.define(arg(0), arg(1), long(2), arg(4), mem);
+            }
+            DESTROY_SHARED => self.shared.remove(arg(0)),
+            SHARED_TABLE_CHANGED => is_fine = self.shared.update(arg(0), mem),
+            SHARED_FENCE => {
+                let (id, at, mut fence) = (arg(1), arg(2) as usize, arg(0).to_le_bytes());
+                is_fine = self.shared.move_bytes(id, at, &mut fence, true, mem);
+            }
+            DEFINE_TARGET => self.make_screen(arg(0), (arg(1), arg(2))),
+            DESTROY_TARGET if arg(0) == ONLY_SCREEN => {
+                (self.has_screen, self.target) = (false, NO_SURFACE);
+            }
+            BIND_TARGET if arg(0) == ONLY_SCREEN => self.target = [arg(1), arg(2), arg(3)],
+            UPDATE_TARGET if arg(0) == ONLY_SCREEN => {
+                let shown = self.renderer.as_mut().and_then(|renderer| {
+                    renderer.part(self.target, [arg(1), arg(2), arg(3), arg(4)])
+                });
+                if let Some(shown) = shown.filter(|_| self.has_screen) {
+                    self.show(&shown);
+                }
+                self.tell_complaints();
+            }
+            DESTROY_TARGET | BIND_TARGET | UPDATE_TARGET => {}
+            _ => return false,
+        }
+        if !is_fine {
+            self.complain_about_3d(&format!("was told of wrong shared memory: {words:x?}"));
+        }
+        true
+    }
+
+    fn make_screen(&mut self, id: u32, size: (u32, u32)) {
+        let fits = |side: u32| (1..=LARGEST_SCREEN).contains(&side);
+        if id != ONLY_SCREEN || !fits(size.0) || !fits(size.1) {
+            return self.complain(&format!("cannot make screen {id} of {}x{}", size.0, size.1));
+        }
+        self.picture.resize(size);
+        if !std::mem::replace(&mut self.has_driver, true) {
+            println!("[AetherVM] The guest uses its driver for VMware's graphics card.");
+        }
+        self.has_screen = true;
     }
 
     /// Runs what is waiting in the ring.
@@ -403,6 +602,10 @@ impl Svga {
         }
         self.trace.value(Kind::Number, RING_GUEST_3D_VERSION, self.number(RING_GUEST_3D_VERSION));
         self.is_rung = false;
+    }
+
+    /// Tells the guest what the graphics card has found out in the meantime.
+    fn answer_queries(&mut self, mem: &GuestMemory) {
         if let Some(mut renderer) = self.renderer.take() {
             renderer.answer(false, &Reach { card: self, mem });
             self.renderer = Some(renderer);
@@ -424,12 +627,17 @@ impl Svga {
         // The number, and how many bytes follow
         let args = words.get(2..).unwrap_or(&[]);
         let shown = renderer.run(words[0], args, &Reach { card: self, mem });
-        for complaint in renderer.take_complaints() {
-            self.complain_about_3d(&complaint);
-        }
         self.renderer = Some(renderer);
+        self.tell_complaints();
         if let Some(shown) = shown.filter(|_| self.has_screen) {
             self.show(&shown);
+        }
+    }
+
+    fn tell_complaints(&mut self) {
+        let complaints = self.renderer.as_mut().map(Renderer::take_complaints);
+        for complaint in complaints.unwrap_or_default() {
+            self.complain_about_3d(&complaint);
         }
     }
 
@@ -480,17 +688,7 @@ impl Svga {
             }
             SET_FENCE => self.set_fence(arg(0)),
             DEFINE_SCREEN => {
-                let (id, size) = (arg(1), (arg(3), arg(4)));
-                let fits = |side: u32| (1..=LARGEST_SCREEN).contains(&side);
-                if id == ONLY_SCREEN && fits(size.0) && fits(size.1) {
-                    self.picture.resize(size);
-                    if !std::mem::replace(&mut self.has_driver, true) {
-                        println!("[AetherVM] The guest uses its driver for VMware's graphics card.");
-                    }
-                    self.has_screen = true;
-                } else {
-                    self.complain(&format!("cannot make screen {id} of {}x{}", size.0, size.1));
-                }
+                self.make_screen(arg(1), (arg(3), arg(4)));
             }
             DESTROY_SCREEN if arg(0) == ONLY_SCREEN => self.has_screen = false,
             DEFINE_SOURCE => {
@@ -519,7 +717,9 @@ impl Svga {
             }
             FILL_REGION => self.fill_region(&words[1..], mem),
             _ if COMMANDS_3D.contains(&words[0]) && !self.abilities_3d.is_empty() => {
-                self.run_3d(words, mem);
+                if !(self.is_newer && self.run_shared(words, mem)) {
+                    self.run_3d(words, mem);
+                }
             }
             // Nothing else can be seen: Windows shows its own pointer.
             _ => {}
@@ -614,25 +814,7 @@ impl Svga {
             return fits;
         }
         let Some(pages) = self.regions.get(&region) else { return false };
-        let mut at = start;
-        let mut rest = bytes;
-        while !rest.is_empty() {
-            let count = rest.len().min(PAGE - at % PAGE);
-            let (part, next) = rest.split_at_mut(count);
-            let Some(page) = pages.get(at / PAGE) else { return false };
-            let Some(address) = page.checked_mul(PAGE as u64) else { return false };
-            let address = address + (at % PAGE) as u64;
-            if !mem.contains(address, count as u64) {
-                return false;
-            }
-            if is_write {
-                mem.write_bytes(address as usize, part);
-            } else {
-                mem.read_bytes(address as usize, part);
-            }
-            (at, rest) = (at + count, next);
-        }
-        true
+        svga_memory::move_bytes(|i| pages.get(i).copied(), start, bytes, is_write, mem)
     }
 
     /// Tells which pages a region consists of. `args` ends with their numbers.
@@ -675,13 +857,22 @@ struct Reach<'a> {
     mem: &'a GuestMemory,
 }
 
+impl Reach<'_> {
+    fn move_bytes(&self, home: Home, start: usize, bytes: &mut [u8], is_write: bool) -> bool {
+        match home {
+            Home::Region(id) => self.card.move_bytes(id, start, bytes, is_write, self.mem),
+            Home::Shared(id) => self.card.shared.move_bytes(id, start, bytes, is_write, self.mem),
+        }
+    }
+}
+
 impl Regions for Reach<'_> {
-    fn read(&self, region: u32, start: usize, bytes: &mut [u8]) -> bool {
-        self.card.move_bytes(region, start, bytes, false, self.mem)
+    fn read(&self, home: Home, start: usize, bytes: &mut [u8]) -> bool {
+        self.move_bytes(home, start, bytes, false)
     }
 
-    fn write(&self, region: u32, start: usize, bytes: &[u8]) -> bool {
-        self.card.move_bytes(region, start, &mut bytes.to_vec(), true, self.mem)
+    fn write(&self, home: Home, start: usize, bytes: &[u8]) -> bool {
+        self.move_bytes(home, start, &mut bytes.to_vec(), true)
     }
 }
 
@@ -733,54 +924,58 @@ impl Reader<'_> {
     /// rest makes no sense either and is left out. Returns `None` if there is no whole command.
     fn take_command(&mut self) -> Option<Result<Vec<u32>, u32>> {
         let waiting = self.waiting();
-        let word = |i: usize| (i < waiting).then(|| self.word(i));
-        let in_words = |bytes: u32| bytes.div_ceil(4) as usize;
-        let pixels = |bits: u32, width: u32, height: u32| -> usize {
-            let line = (width as u64 * bits as u64).div_ceil(32);
-            line.saturating_mul(height as u64).min(RING_SIZE as u64) as usize
-        };
-        let kind = word(0)?;
-        let args = match kind {
-            NOTHING | NOTHING_ERROR => 0,
-            SET_FENCE | DESTROY_SCREEN | ANNOTATION_FILL => 1,
-            DEFINE_REGION => 2,
-            ANNOTATION_COPY => 3,
-            UPDATE | DEFINE_SOURCE => 4,
-            UPDATE_VERBOSE => 5,
-            RECT_COPY | FRONT_FILL => 6,
-            RECT_ROP_COPY | COPY_TO_SCREEN | COPY_FROM_SCREEN => 7,
-            DEFINE_POINTER => {
-                let (width, height) = (word(4)?, word(5)?);
-                7 + pixels(word(6)?, width, height) + pixels(word(7)?, width, height)
-            }
-            DEFINE_ALPHA_POINTER => 5 + pixels(32, word(4)?, word(5)?),
-            ESCAPE => 2 + in_words(word(2)?),
-            DEFINE_SCREEN => in_words(word(1)?).max(1),
-            FILL_REGION => {
-                let (flags, count) = (word(2)?, word(4)? as usize);
-                let fill = Fill { large: flags & PAGES_64 != 0, single: flags & PAGES_SINGLE != 0 };
-                4 + if flags & PAGES_ELSEWHERE != 0 { 2 } else { fill.words(count) }
-            }
-            _ if COMMANDS_3D.contains(&kind) => 1 + in_words(word(1)?),
+        let count = command_length(|i| (i < waiting).then(|| self.word(i)))?;
+        let count = match count {
+            Ok(count) if count <= waiting => count,
+            // The rest is still to come, unless it could never fit.
+            Ok(count) if (count as u64) * 4 < (self.max - self.min) as u64 => return None,
             _ => {
+                let kind = self.word(0);
                 self.at = self.end;
                 return Some(Err(kind));
             }
         };
-        let count = args + 1;
-        if count > waiting {
-            // It could never fit.
-            if count as u64 * 4 >= (self.max - self.min) as u64 {
-                self.at = self.end;
-                return Some(Err(kind));
-            }
-            return None;
-        }
         let words = (0..count).map(|i| self.word(i)).collect();
         let after = self.at + count as u32 * 4;
         self.at = if after >= self.max { after - (self.max - self.min) } else { after };
         Some(Ok(words))
     }
+}
+
+/// How many words a command has together with its number, or an error if it is unknown. `word` gives
+/// each word that is there. Returns `None` if there are too few to tell.
+fn command_length(word: impl Fn(usize) -> Option<u32>) -> Option<Result<usize, u32>> {
+    let in_words = |bytes: u32| bytes.div_ceil(4) as usize;
+    let pixels = |bits: u32, width: u32, height: u32| -> usize {
+        let line = (width as u64 * bits as u64).div_ceil(32);
+        line.saturating_mul(height as u64).min(RING_SIZE as u64) as usize
+    };
+    let kind = word(0)?;
+    let args = match kind {
+        NOTHING | NOTHING_ERROR => 0,
+        SET_FENCE | DESTROY_SCREEN | ANNOTATION_FILL => 1,
+        DEFINE_REGION => 2,
+        ANNOTATION_COPY => 3,
+        UPDATE | DEFINE_SOURCE => 4,
+        UPDATE_VERBOSE => 5,
+        RECT_COPY | FRONT_FILL => 6,
+        RECT_ROP_COPY | COPY_TO_SCREEN | COPY_FROM_SCREEN => 7,
+        DEFINE_POINTER => {
+            let (width, height) = (word(4)?, word(5)?);
+            7 + pixels(word(6)?, width, height) + pixels(word(7)?, width, height)
+        }
+        DEFINE_ALPHA_POINTER => 5 + pixels(32, word(4)?, word(5)?),
+        ESCAPE => 2 + in_words(word(2)?),
+        DEFINE_SCREEN => in_words(word(1)?).max(1),
+        FILL_REGION => {
+            let (flags, count) = (word(2)?, word(4)? as usize);
+            let fill = Fill { large: flags & PAGES_64 != 0, single: flags & PAGES_SINGLE != 0 };
+            4 + if flags & PAGES_ELSEWHERE != 0 { 2 } else { fill.words(count) }
+        }
+        _ if COMMANDS_3D.contains(&kind) => 1 + in_words(word(1)?),
+        _ => return Some(Err(kind)),
+    };
+    Some(Ok(args + 1))
 }
 
 impl PciDevice for Svga {
@@ -847,10 +1042,10 @@ impl PciDevice for Svga {
         }
     }
 
-    fn write_port(&mut self, offset: u32, _size: u8, val: u32) {
+    fn write_port(&mut self, offset: u32, _size: u8, val: u32, mem: &GuestMemory) {
         match offset {
             INDEX => self.index = val as usize,
-            VALUE => self.write_register(self.index, val),
+            VALUE => self.write_register(self.index, val, mem),
             EVENTS => self.events &= !val,
             FIXED_PORTS => self.size_index = val as u16 as usize,
             FIXED_PORTS.. => self.size_registers.write(self.size_index, val as u16),
@@ -866,6 +1061,8 @@ impl PciDevice for Svga {
 
     fn poll(&mut self, mem: &GuestMemory) {
         self.run_commands(mem);
+        self.run_buffers(mem);
+        self.answer_queries(mem);
         let shown = if self.registers[ENABLE] & ENABLED == 0 {
             self.size_registers.layout()
         } else {
@@ -916,22 +1113,23 @@ mod tests {
         let waker = Waker::new(&Arc::default(), 0);
         let mappers = [Mapper::for_tests(), Mapper::for_tests()];
         let display = Box::new(Screen(Arc::clone(&seen)));
-        let mut card = Svga::new(display, mappers, waker, abilities_3d).unwrap();
+        let mut card = Svga::new(display, mappers, waker, abilities_3d, true).unwrap();
         for (number, val) in [(MIN, START), (MAX, END), (NEXT, START), (STOP, START)] {
             card.set_number(number, val);
         }
-        set(&mut card, ENABLE, ENABLED);
-        set(&mut card, RING_READY, 1);
+        let mem = GuestMemory::for_tests(0x1000);
+        set(&mut card, ENABLE, ENABLED, &mem);
+        set(&mut card, RING_READY, 1, &mem);
         (card, seen)
     }
 
-    fn set(card: &mut Svga, register: usize, val: u32) {
-        card.write_port(INDEX, 4, register as u32);
-        card.write_port(VALUE, 4, val);
+    fn set(card: &mut Svga, register: usize, val: u32, mem: &GuestMemory) {
+        card.write_port(INDEX, 4, register as u32, mem);
+        card.write_port(VALUE, 4, val, mem);
     }
 
     fn get(card: &mut Svga, register: usize) -> u32 {
-        card.write_port(INDEX, 4, register as u32);
+        card.index = register;
         card.read_port(VALUE, 4)
     }
 
@@ -942,7 +1140,7 @@ mod tests {
             next = if next + 4 == END { START } else { next + 4 };
         }
         card.set_number(NEXT, next);
-        set(card, SYNC, 1);
+        set(card, SYNC, 1, mem);
         assert_eq!(get(card, BUSY), 1);
         card.poll(mem);
         assert_eq!(get(card, BUSY), 0);
@@ -952,19 +1150,19 @@ mod tests {
     fn the_firmware_and_a_simple_driver_show_the_memory() {
         let (mut card, seen) = card();
         let mem = GuestMemory::for_tests(0x1000);
-        set(&mut card, ENABLE, 0);
+        set(&mut card, ENABLE, 0, &mem);
         for (register, val) in [(1, 640), (2, 480), (3, 32), (4, 0x41)] {
-            card.write_port(FIXED_PORTS, 2, register);
-            card.write_port(FIXED_PORTS + 2, 2, val);
+            card.write_port(FIXED_PORTS, 2, register, &mem);
+            card.write_port(FIXED_PORTS + 2, 2, val, &mem);
         }
         card.poll(&mem);
         assert_eq!(get(&mut card, WIDTH), 1024); // What the user wants
         for (register, val) in [(ID, VERSION_2), (WIDTH, 800), (HEIGHT, 600), (TRACES, 0)] {
-            set(&mut card, register, val);
+            set(&mut card, register, val, &mem);
         }
-        set(&mut card, ID, VERSION_2 + 1);
+        set(&mut card, ID, VERSION_2 + 1, &mem);
         assert_eq!((get(&mut card, ID), get(&mut card, BYTES_PER_LINE)), (VERSION_2, 3200));
-        set(&mut card, ENABLE, ENABLED);
+        set(&mut card, ENABLE, ENABLED, &mem);
         send(&mut card, &[UPDATE, 0, 0, 800, 600], &mem);
         card.memory.memory.write(3200 * 7 + 40, &[1, 2, 3, 0]);
         card.poll(&mem); // Not told, so not seen
@@ -1006,13 +1204,13 @@ mod tests {
         let mem = GuestMemory::for_tests(0x1000);
         send(&mut card, &[SET_FENCE, 1], &mem);
         assert!(!card.pulls_line()); // Nobody asked
-        set(&mut card, WANTED_EVENTS, GOAL_REACHED);
+        set(&mut card, WANTED_EVENTS, GOAL_REACHED, &mem);
         card.set_number(FENCE_GOAL, 3);
         send(&mut card, &[SET_FENCE, 2], &mem);
         assert!(!card.pulls_line());
         send(&mut card, &[SET_FENCE, 4], &mem);
         assert_eq!((card.number(FENCE), card.pulls_line()), (4, true));
-        card.write_port(EVENTS, 4, GOAL_REACHED);
+        card.write_port(EVENTS, 4, GOAL_REACHED, &mem);
         assert!(!card.pulls_line());
         // Half a command waits for the rest.
         send(&mut card, &[UPDATE, 0], &mem);
@@ -1029,5 +1227,137 @@ mod tests {
             card.set_number(NEXT, next);
             card.poll(&mem);
         }
+    }
+
+    const HEADER: usize = 0x1000;
+    const COMMANDS: usize = 0x2000;
+
+    /// Puts commands into a buffer and tells the card. Returns the place of the header.
+    fn send_buffer(card: &mut Svga, number: usize, queue: u32, words: &[u32], mem: &GuestMemory) -> usize {
+        let (header, commands) = (HEADER + number * 64, COMMANDS + number * 0x400);
+        mem.write_bytes(header, &[0; 64]);
+        for (i, &word) in words.iter().enumerate() {
+            mem.write_u32(commands + i * 4, word);
+        }
+        mem.write_u64(header + 8, number as u64);
+        mem.write_u32(header + 20, words.len() as u32 * 4);
+        mem.write_u64(header + 24, commands as u64);
+        set(card, BUFFER_LOW, header as u32 | queue, mem);
+        header
+    }
+
+    /// The entries of a card that can do nothing in 3D but has it
+    fn some_3d() -> Vec<u32> {
+        vec![4, 0x100, 0, 1, 0]
+    }
+
+    #[test]
+    fn runs_buffers_of_commands() {
+        const CONTROL: u32 = 0x3F;
+        let (mut card, _) = card_with(some_3d());
+        let mem = GuestMemory::for_tests(0x10000);
+        set(&mut card, WANTED_EVENTS, BUFFER_DONE | ERROR, &mem);
+        set(&mut card, ABILITY_3D_VALUE, 0, &mem);
+        assert_eq!(get(&mut card, ABILITY_3D_VALUE), 1);
+        assert_eq!(get(&mut card, ABILITIES) & NEWER_ABILITIES, NEWER_ABILITIES);
+        let status = |header: usize| (mem.read_u32(header), mem.read_u32(header + 4));
+        // Runs later, but in order
+        let first = send_buffer(&mut card, 0, 0, &[SET_FENCE, 5], &mem);
+        let second = send_buffer(&mut card, 1, 0, &[NOTHING, SET_FENCE, 6], &mem);
+        assert_eq!((status(first).0, card.pulls_line()), (0, false));
+        card.poll(&mem);
+        assert_eq!((status(first).0, status(second).0, card.number(FENCE)), (1, 1, 6));
+        assert_eq!(card.events, BUFFER_DONE);
+        card.write_port(EVENTS, 4, BUFFER_DONE, &mem);
+        // A mistake stops everything after it.
+        let wrong = send_buffer(&mut card, 0, 0, &[SET_FENCE, 7, 777, 0], &mem);
+        let nameless = send_buffer(&mut card, 0, 0, &[SET_FENCE, 7, 777, 0], &mem);
+        assert_eq!(wrong, nameless);
+        let after = send_buffer(&mut card, 1, 0, &[SET_FENCE, 8], &mem);
+        card.poll(&mem);
+        assert_eq!((status(wrong), status(after).0), ((3, 8), 0));
+        assert_eq!((card.number(FENCE), card.events), (7, BUFFER_DONE | ERROR));
+        // The guest takes back what has a number, and starts the card again.
+        let control = send_buffer(&mut card, 2, CONTROL, &[2, 0, 1, 1, 1, 0], &mem);
+        assert_eq!((status(control).0, status(after).0), (1, 5));
+        // What is left is the one without a number, now with other commands.
+        send_buffer(&mut card, 3, 0, &[SET_FENCE, 9], &mem);
+        mem.write_u32(COMMANDS + 8, SET_FENCE);
+        card.poll(&mem);
+        assert_eq!(card.number(FENCE), 9);
+        // Nonsense
+        let unknown = send_buffer(&mut card, 0, 7, &[], &mem);
+        assert_eq!(status(unknown).0, Status::Refused as u32);
+        let header = send_buffer(&mut card, 0, 0, &[NOTHING], &mem);
+        mem.write_u32(header + 20, u32::MAX);
+        card.poll(&mem);
+        assert_eq!(status(header).0, Status::HeaderError as u32);
+        let full: Vec<_> =
+            (0..33).map(|_| send_buffer(&mut card, 1, 0, &[NOTHING], &mem)).collect();
+        assert_eq!(status(full[0]).0, Status::QueueFull as u32);
+        set(&mut card, BUFFER_LOW, 0xFFFF_FFC0, &mem);
+    }
+
+    #[test]
+    fn shows_a_surface_in_shared_memory() {
+        if Renderer::new().is_err() {
+            return;
+        }
+        let (mut card, _) = card_with(some_3d());
+        let mem = GuestMemory::for_tests(0x20000);
+        let command = |kind: u32, args: &[u32]| [&[kind, args.len() as u32 * 4], args].concat();
+        const ROW: u32 = 3;
+        let start = [
+            command(SET_TABLE_64, &[0, 1, 0, 4096, 0, ROW]),
+            command(DEFINE_SHARED_64, &[4, ROW, 8, 0, 0x4000]),
+            command(1097, &[9, 0, 1, 1, 0, 0, 64, 32, 1]),
+            command(1099, &[9, 4]),
+            command(DEFINE_TARGET, &[0, 64, 32, 0, 0, 0, 0]),
+            command(BIND_TARGET, &[0, 9, 0, 0]),
+        ];
+        let header = send_buffer(&mut card, 0, 0, &start.concat(), &mem);
+        card.poll(&mem);
+        assert_eq!((mem.read_u32(header), card.has_screen), (1, true));
+        mem.write_u32(0x8000 + 3 * 256 + 20, 0x11_2233);
+        let update = [
+            command(1101, &[9, 0, 0, 4, 2, 0, 10, 10, 1]),
+            command(UPDATE_TARGET, &[0, 4, 2, 10, 10]),
+            command(SHARED_FENCE, &[77, 4, 0x3000]),
+        ];
+        // From shared memory too
+        for (i, word) in update.concat().into_iter().enumerate() {
+            mem.write_u32(0xA000 + i * 4, word);
+        }
+        let header = HEADER + 64;
+        for (i, val) in [0, 0, 1, 0, 4, update.concat().len() as u32 * 4, 4, 0x2000].into_iter().enumerate() {
+            mem.write_u32(header + i * 4, val);
+        }
+        set(&mut card, BUFFER_LOW, header as u32, &mem);
+        card.poll(&mem);
+        assert_eq!(mem.read_u32(header), 1);
+        assert_eq!(card.picture.line(5, 3, 1)[..3], [0x33, 0x22, 0x11]);
+        assert_eq!(mem.read_u32(0xB000), 77);
+        assert_eq!(card.complaints_3d, 0);
+        let stop = [
+            command(SHARED_FENCE, &[77, 4, 0x4000]),
+            command(DESTROY_TARGET, &[0]),
+            command(SET_TABLE_64, &[0, 0, 0, 0, 0, u32::MAX]),
+        ];
+        send_buffer(&mut card, 0, 0, &stop.concat(), &mem);
+        card.poll(&mem);
+        assert_eq!((card.complaints_3d, card.has_screen), (1, false));
+        assert!(!card.shared.move_bytes(4, 0, &mut [0], false, &mem));
+    }
+
+    #[test]
+    fn the_usual_card_has_nothing_newer() {
+        let (mut card, _) = card_with(some_3d());
+        card.is_newer = false;
+        let mem = GuestMemory::for_tests(0x10000);
+        assert_eq!(get(&mut card, ABILITIES) & NEWER_ABILITIES, 0);
+        let header = send_buffer(&mut card, 0, 0, &[SET_FENCE, 5], &mem);
+        card.poll(&mem);
+        assert_eq!((mem.read_u32(header), card.number(FENCE)), (0, 0));
+        assert_eq!(get(&mut card, LARGEST_SHARED), 0);
     }
 }

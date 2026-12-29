@@ -89,11 +89,11 @@ mod tests {
             (ebx == MAGIC).then_some(eax)
         };
         const HAS_3D: u32 = 1 << 14;
-        let with_3d = Some(Abilities::new(true));
+        let with_3d = Some(Abilities::new(true, false));
         assert_ne!(ask(with_3d, 0).unwrap() & HAS_3D, 0);
         assert_eq!((ask(with_3d, 2), ask(with_3d, 3)), (Some(0x2_0001), Some(0)));
         assert_eq!(ask(with_3d, 5), None);
-        let without = Some(Abilities::new(false));
+        let without = Some(Abilities::new(false, false));
         assert_eq!((ask(without, 0).unwrap() & HAS_3D, ask(without, 2)), (0, Some(0)));
         assert_eq!(ask(None, 0), None);
     }

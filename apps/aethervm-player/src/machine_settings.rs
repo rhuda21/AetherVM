@@ -1369,6 +1369,7 @@ mod tests {
             sound: SoundCard::Off,
             gpu: true,
             opengl: true,
+            newer_vmware: false,
         };
         assert_eq!(page.config, config);
         pick(&mut page, Control::Disc, "No disc");

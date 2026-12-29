@@ -56,6 +56,10 @@ impl Trace {
 
     /// Notes a value. Returns whether it is told.
     pub fn value(&mut self, kind: Kind, index: usize, val: u32) -> bool {
+        // The colors of the oldest pictures are registers too, and would leave no room for others.
+        if index >= REGISTERS.len() && kind != Kind::Number {
+            return false;
+        }
         let seen = self.values.entry((kind, index)).or_default();
         if seen.len() >= MOST_VALUES || !seen.insert(val) {
             return false;
@@ -111,7 +115,7 @@ mod tests {
         assert!(trace.value(Kind::Read, 17, 5));
         assert!(!trace.value(Kind::Read, 17, 5));
         assert!(trace.value(Kind::Write, 17, 5));
-        assert!(trace.value(Kind::Read, 5000, 5));
+        assert!(trace.value(Kind::Number, 5000, 5));
         let told = (0..100).filter(|&val| trace.value(Kind::Read, 1, val)).count();
         assert_eq!(told, MOST_VALUES);
         assert!(trace.command(&[1040], true));

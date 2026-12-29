@@ -751,7 +751,7 @@ impl PciDevice for E1000e {
         }
     }
 
-    fn write_port(&mut self, offset: u32, _size: u8, val: u32) {
+    fn write_port(&mut self, offset: u32, _size: u8, val: u32, _mem: &GuestMemory) {
         match offset {
             0 => self.selected = val,
             4 if self.selected < WINDOW_SIZE => self.write_register(self.selected & !3, val),
@@ -812,8 +812,9 @@ mod tests {
         assert_eq!([read(0), read(1), read(2), read(13)], [0x0102, 0x0302, 0x0504, 0x100E]);
 
         assert!(!card.pulls_line());
-        card.write_port(0, 4, MASK_SET);
-        card.write_port(4, 4, CAUSE_LINK);
+        let mem = GuestMemory::for_tests(0x1000);
+        card.write_port(0, 4, MASK_SET, &mem);
+        card.write_port(4, 4, CAUSE_LINK, &mem);
         card.write_register(CAUSE_SET, CAUSE_LINK);
         assert!(card.pulls_line());
         assert_eq!(card.read_register(CAUSE), CAUSE_LINK);

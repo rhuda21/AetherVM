@@ -54,12 +54,45 @@ const SURFACE_TO_SCREEN: u32 = 1069;
 const SURFACE_DEFINE_2: u32 = 1070;
 const MAKE_LEVELS: u32 = 1071;
 const NOTHING: u32 = 1119;
+// Those for surfaces, contexts and shaders in shared memory
+const SHARED_SURFACE_DEFINE: u32 = 1097;
+const SHARED_SURFACE_DESTROY: u32 = 1098;
+const SHARED_SURFACE_BIND: u32 = 1099;
+const SHARED_SURFACE_CHANGE: u32 = 1100;
+const TAKE_IMAGE: u32 = 1101;
+const TAKE_SURFACE: u32 = 1102;
+const GIVE_IMAGE: u32 = 1103;
+const GIVE_SURFACE: u32 = 1104;
+const FORGET_IMAGE: u32 = 1105;
+const FORGET_SURFACE: u32 = 1106;
+const SHARED_CONTEXT_DEFINE: u32 = 1107;
+const SHARED_CONTEXT_DESTROY: u32 = 1108;
+const SHARED_CONTEXT_BIND: u32 = 1109;
+const GIVE_CONTEXT: u32 = 1110;
+const FORGET_CONTEXT: u32 = 1111;
+const SHARED_SHADER_DEFINE: u32 = 1112;
+const SHARED_SHADER_DESTROY: u32 = 1113;
+const SHARED_SHADER_BIND: u32 = 1114;
+const BEGIN_SHARED_QUERY: u32 = 1116;
+const END_SHARED_QUERY: u32 = 1117;
+const WAIT_FOR_SHARED_QUERY: u32 = 1118;
+const GIVE_PART: u32 = 1128;
+const FORGET_PART: u32 = 1129;
+const SET_CONSTANTS_INLINE: u32 = 1130;
+const SHARED_SURFACE_BIND_LINES: u32 = 1132;
+const SHARED_SURFACE_DEFINE_2: u32 = 1134;
 
-/// The memory that the guest has the card use, in regions. Both return false if there is no such
-/// place.
+/// Which memory the guest means by a number
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Home {
+    Region(u32),
+    Shared(u32),
+}
+
+/// The memory that the guest has the card use. Both return false if there is no such place.
 pub trait Regions {
-    fn read(&self, region: u32, start: usize, bytes: &mut [u8]) -> bool;
-    fn write(&self, region: u32, start: usize, bytes: &[u8]) -> bool;
+    fn read(&self, home: Home, start: usize, bytes: &mut [u8]) -> bool;
+    fn write(&self, home: Home, start: usize, bytes: &[u8]) -> bool;
 }
 
 /// Something to show: `width` pixels for each line, at a place on the screen
@@ -72,12 +105,14 @@ pub struct Shown {
     pub parts: Vec<[usize; 4]>,
 }
 
+#[derive(Clone)]
 enum Shader {
     /// And the texture coordinates it gives, a bit each
     Vertices(IDirect3DVertexShader9, u32),
     Pixels(PixelShader),
 }
 
+#[derive(Clone)]
 struct PixelShader {
     plain: IDirect3DPixelShader9,
     code: Vec<u32>,
@@ -200,8 +235,15 @@ const NOTHING_BOUND: Bound = Bound {
 struct Waiting {
     query: IDirect3DQuery9,
     context: u32,
-    region: u32,
+    home: Home,
     offset: usize,
+}
+
+/// A shader that all contexts can use
+struct SharedShader {
+    kind: usize,
+    size: usize,
+    shader: Option<Shader>,
 }
 
 type Element = [u8; 4];
@@ -209,6 +251,10 @@ type Element = [u8; 4];
 pub struct Renderer {
     device: Device,
     surfaces: HashMap<u32, Surface>,
+    /// The shared memory that surfaces belong to, with the bytes for each line of the largest
+    /// picture, or 0 if there is no room between lines
+    homes: HashMap<u32, (u32, usize)>,
+    shared_shaders: HashMap<u32, SharedShader>,
     contexts: HashMap<u32, Context>,
     memory: usize,
     bound: Bound,
@@ -334,6 +380,8 @@ impl Renderer {
         Ok(Self {
             device,
             surfaces: HashMap::new(),
+            homes: HashMap::new(),
+            shared_shaders: HashMap::new(),
             contexts: HashMap::new(),
             memory: 0,
             bound: NOTHING_BOUND,
@@ -362,7 +410,7 @@ impl Renderer {
         let done = match command {
             SURFACE_DEFINE => self.define_surface(&args, 9),
             SURFACE_DEFINE_2 => self.define_surface(&args, 11),
-            SURFACE_DESTROY => {
+            SURFACE_DESTROY | SHARED_SURFACE_DESTROY => {
                 self.destroy_surface(args.get(0));
                 Ok(())
             }
@@ -370,11 +418,51 @@ impl Renderer {
             SURFACE_STRETCH => self.stretch(&args),
             SURFACE_TRANSFER => self.transfer(&args, regions),
             MAKE_LEVELS => self.make_levels(args.get(0)),
-            CONTEXT_DEFINE => {
+            SHARED_SURFACE_DEFINE | SHARED_SURFACE_DEFINE_2 => {
+                self.define_shared_surface(command, &args)
+            }
+            SHARED_SURFACE_BIND | SHARED_SURFACE_BIND_LINES => {
+                // The first of both has no third number.
+                self.bind_surface(args.get(0), args.get(1), args.get(2) as usize);
+                Ok(())
+            }
+            SHARED_SURFACE_CHANGE => self.change_home(&args, regions),
+            TAKE_IMAGE => {
+                self.exchange(args.take(0), Some((args.take(3), args.take(6))), true, regions)
+            }
+            // Whatever the guest does not want of a part stays as it is.
+            GIVE_IMAGE | GIVE_PART => self.exchange(args.take(0), None, false, regions),
+            TAKE_SURFACE => self.exchange_all(args.get(0), true, regions),
+            GIVE_SURFACE => self.exchange_all(args.get(0), false, regions),
+            // It is no mistake to keep what nobody needs.
+            NOTHING | FORGET_IMAGE | FORGET_SURFACE | FORGET_PART | GIVE_CONTEXT
+            | FORGET_CONTEXT => Ok(()),
+            SHARED_CONTEXT_BIND => {
+                const HAS_CONTENTS: usize = 2;
+                if args.get(HAS_CONTENTS) != 0 && self.contexts.contains_key(&args.get(0)) {
+                    self.complain("cannot take back what a context was like".into());
+                }
+                Ok(())
+            }
+            SHARED_SHADER_DEFINE | SHARED_SHADER_DESTROY | SHARED_SHADER_BIND => {
+                self.change_shared_shader(command, &args, regions)
+            }
+            SET_CONSTANTS_INLINE => {
+                const KIND: usize = 3;
+                const SWITCH: u32 = 2;
+                let mut all = args.0.to_vec();
+                if args.get(KIND) == SWITCH {
+                    // These take less room here.
+                    let switches = all.split_off(KIND + 1);
+                    all.extend(switches.iter().flat_map(|&switch| [switch, 0, 0, 0]));
+                }
+                self.set(SET_CONSTANTS, &Args(&all))
+            }
+            CONTEXT_DEFINE | SHARED_CONTEXT_DEFINE => {
                 self.define_context(args.get(0));
                 Ok(())
             }
-            CONTEXT_DESTROY => {
+            CONTEXT_DESTROY | SHARED_CONTEXT_DESTROY => {
                 self.contexts.remove(&args.get(0));
                 if self.bound.context == args.get(0) {
                     self.bound.context = NONE;
@@ -391,10 +479,15 @@ impl Renderer {
                     Err(e) => Err(e),
                 }
             }
-            NOTHING => Ok(()),
             CLEAR => self.clear(&args),
             DRAW => self.draw(&args),
-            BEGIN_QUERY | END_QUERY | WAIT_FOR_QUERY => self.query(command, &args, regions),
+            BEGIN_QUERY | END_QUERY | WAIT_FOR_QUERY => {
+                self.query(command, &args, Home::Region(args.get(2)), regions)
+            }
+            BEGIN_SHARED_QUERY | END_SHARED_QUERY | WAIT_FOR_SHARED_QUERY => {
+                let same = command - BEGIN_SHARED_QUERY + BEGIN_QUERY;
+                self.query(same, &args, Home::Shared(args.get(2)), regions)
+            }
             _ => self.set(command, &args),
         };
         if let Err(e) = done {
@@ -415,20 +508,219 @@ impl Renderer {
         let format = Format::of(number);
         let made =
             format.and_then(|format| Surface::new(format, flags & CUBE != 0, levels, &sizes));
-        let Some(surface) = made.filter(|_| (id as usize) < MOST_SURFACES) else {
+        let Some(surface) = made else {
             self.complain(format!("cannot make surface {id} of kind {number}, sizes {sizes:?}"));
             return Ok(());
         };
-        if self.memory + surface.byte_count() > MOST_MEMORY {
-            self.complain("has too many surfaces".into());
-            return Ok(());
-        }
-        self.memory += surface.byte_count();
-        self.surfaces.insert(id, surface);
+        self.keep_surface(id, surface);
         Ok(())
     }
 
+    fn keep_surface(&mut self, id: u32, surface: Surface) {
+        if id as usize >= MOST_SURFACES {
+            return self.complain(format!("cannot have a surface with number {id}"));
+        }
+        if self.memory + surface.byte_count() > MOST_MEMORY {
+            return self.complain("has too many surfaces".into());
+        }
+        self.memory += surface.byte_count();
+        self.surfaces.insert(id, surface);
+    }
+
+    // Surfaces in shared memory
+
+    /// The guest tells only the largest size.
+    fn define_shared_surface(&mut self, command: u32, args: &Args) -> Result<()> {
+        const CUBE: u32 = 1 << 0;
+        let [id, flags, number, levels, samples] = args.take(0);
+        let largest: [u32; 3] = args.take(6);
+        let count = if command == SHARED_SURFACE_DEFINE_2 { args.get(9) } else { 1 };
+        self.destroy_surface(id);
+        let is_cube = flags & CUBE != 0;
+        let levels = levels.clamp(1, 16);
+        let sides = if is_cube { 6 } else { 1 };
+        let sizes: Vec<_> = (0..sides)
+            .flat_map(|_| (0..levels).map(|level| largest.map(|side| (side >> level).max(1))))
+            .collect();
+        let format = Format::of(number);
+        // Those of a cube may count as six.
+        let is_known = samples <= 1 && (count <= 1 || (is_cube && count == 6));
+        let made = format
+            .filter(|_| is_known && largest.iter().all(|&side| side > 0))
+            .and_then(|format| Surface::new(format, is_cube, levels as usize, &sizes));
+        let Some(surface) = made else {
+            self.complain(format!(
+                "cannot make shared surface {id} of kind {number}, size {largest:?}, \
+                 {levels} levels, {count} times, {samples} samples"
+            ));
+            return Ok(());
+        };
+        self.keep_surface(id, surface);
+        Ok(())
+    }
+
+    fn bind_surface(&mut self, id: u32, home: u32, line: usize) {
+        if home == NONE {
+            self.homes.remove(&id);
+        } else if self.surfaces.contains_key(&id) {
+            self.homes.insert(id, (home, line));
+        }
+    }
+
+    /// Gives a surface other shared memory, if it has the expected one.
+    fn change_home(&mut self, args: &Args, regions: &dyn Regions) -> Result<()> {
+        const GIVE_BEFORE: u32 = 1 << 0;
+        const TAKE_AFTER: u32 = 1 << 1;
+        let [id, expected, home, flags] = args.take(0);
+        let now = self.homes.get(&id).map_or(NONE, |home| home.0);
+        if now != expected {
+            return Ok(());
+        }
+        if flags & GIVE_BEFORE != 0 && now != home {
+            self.exchange_all(id, false, regions)?;
+        }
+        self.bind_surface(id, home, 0);
+        if flags & TAKE_AFTER != 0 && now != home {
+            self.exchange_all(id, true, regions)?;
+        }
+        Ok(())
+    }
+
+    /// Copies a part of a picture, or all of it, from the shared memory of its surface or to there.
+    fn exchange(
+        &mut self,
+        place: Place,
+        part: Option<([u32; 3], [u32; 3])>,
+        is_from_guest: bool,
+        regions: &dyn Regions,
+    ) -> Result<()> {
+        let Some(index) = self.find(place) else { return Ok(()) };
+        self.exchange_picture(place[0], index, part, is_from_guest, regions)
+    }
+
+    fn exchange_all(&mut self, id: u32, is_from_guest: bool, regions: &dyn Regions) -> Result<()> {
+        let count = self.surfaces.get(&id).map_or(0, |surface| surface.images.len());
+        for index in 0..count {
+            self.exchange_picture(id, index, None, is_from_guest, regions)?;
+        }
+        Ok(())
+    }
+
+    fn exchange_picture(
+        &mut self,
+        id: u32,
+        index: usize,
+        part: Option<([u32; 3], [u32; 3])>,
+        is_from_guest: bool,
+        regions: &dyn Regions,
+    ) -> Result<()> {
+        let Some(&(home, first_line)) = self.homes.get(&id) else { return Ok(()) };
+        let Some(surface) = self.surfaces.get_mut(&id) else { return Ok(()) };
+        let size = surface.images[index].size;
+        let part = match part {
+            Some((start, extent)) => Cuboid::within(size, start, extent),
+            None => Some(Cuboid::all(size)),
+        };
+        let Some(part) = part else { return Ok(()) };
+        let [start, line, slice] = surface.place(index, &part, first_line);
+        let home = Home::Shared(home);
+        let at = |row: usize, z: usize| start + z * slice + row * line;
+        let is_done = if is_from_guest {
+            surface.write(&self.device, index, &part, false, |row, z, to| {
+                regions.read(home, at(row, z), to)
+            })
+        } else if surface.format.is_depth {
+            return Ok(()); // Only the graphics card knows what is in it.
+        } else {
+            surface.read(&self.device, index, &part, |row, z, from| {
+                regions.write(home, at(row, z), from)
+            })?
+        };
+        if !is_done {
+            self.complain(format!("found no room for surface {id} in its shared memory"));
+        }
+        Ok(())
+    }
+
+    /// A part of a picture for the same place on the screen.
+    pub fn part(&mut self, from: Place, [x, y, width, height]: [u32; 4]) -> Option<Shown> {
+        let index = self.find(from)?;
+        let size = self.surfaces[&from[0]].images[index].size;
+        let part = Cuboid::within(size, [x, y, 0], [width, height, 1])?;
+        let ([left, top, _], [right, bottom, _]) = (part.start, part.end);
+        let (width, height) = (right - left, bottom - top);
+        let source = [left, top, right, bottom].map(|val| val as i32);
+        let pixels = self.pixels(from, source, (width, height)).unwrap_or_else(|e| {
+            self.complain(format!("could not show a surface: {e}"));
+            None
+        })?;
+        let parts = vec![[0, 0, width, height]];
+        Some(Shown { left: left as i64, top: top as i64, width, pixels, parts })
+    }
+
+    fn change_shared_shader(
+        &mut self,
+        command: u32,
+        args: &Args,
+        regions: &dyn Regions,
+    ) -> Result<()> {
+        const LARGEST: usize = 1 << 20;
+        let id = args.get(0);
+        match command {
+            SHARED_SHADER_DEFINE => {
+                let (Some(kind), size) = (shader_kind(args.get(1)), args.get(2) as usize) else {
+                    return Ok(());
+                };
+                self.forget_shader(id);
+                if size <= LARGEST && self.shared_shaders.len() < MOST_SURFACES {
+                    self.shared_shaders.insert(id, SharedShader { kind, size, shader: None });
+                }
+            }
+            SHARED_SHADER_DESTROY => self.forget_shader(id),
+            _ => {
+                let [home, offset] = args.take(1);
+                let Some(shared) = self.shared_shaders.get(&id) else { return Ok(()) };
+                // Without memory it stays as it is, until the guest gives it some again.
+                if home == NONE {
+                    return Ok(());
+                }
+                let (kind, mut bytes) = (shared.kind, vec![0; shared.size]);
+                if !regions.read(Home::Shared(home), offset as usize, &mut bytes) {
+                    self.complain("was told of a shader in a wrong place".into());
+                    return Ok(());
+                }
+                let word = |word: &[u8]| u32::from_le_bytes(word.try_into().unwrap());
+                let code: Vec<_> = bytes.chunks_exact(4).map(word).collect();
+                let Some(shader) = make_shader(&self.device.device, kind, &code)? else {
+                    self.complain("got a shader that does not end".into());
+                    return Ok(());
+                };
+                for (&context_id, context) in &mut self.contexts {
+                    context.shaders.remove(&(kind, id));
+                    if context.chosen[kind] == id {
+                        context.shaders.insert((kind, id), shader.clone());
+                        if self.bound.context == context_id {
+                            self.bound.context = NONE;
+                        }
+                    }
+                }
+                if let Some(shared) = self.shared_shaders.get_mut(&id) {
+                    shared.shader = Some(shader);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn forget_shader(&mut self, id: u32) {
+        let Some(shared) = self.shared_shaders.remove(&id) else { return };
+        for context in self.contexts.values_mut() {
+            context.shaders.remove(&(shared.kind, id));
+        }
+    }
+
     fn destroy_surface(&mut self, id: u32) {
+        self.homes.remove(&id);
         let Some(surface) = self.surfaces.remove(&id) else { return };
         self.memory -= surface.byte_count();
         for i in 0..SAMPLERS {
@@ -484,12 +776,12 @@ impl Renderer {
             is_done &= if direction == TO_SURFACE {
                 surface.write(&self.device, index, &part, is_fresh, |row, z, to| {
                     let (at, length) = place(row, z, to.len());
-                    regions.read(region, at, &mut to[..length])
+                    regions.read(Home::Region(region), at, &mut to[..length])
                 })
             } else {
                 surface.read(&self.device, index, &part, |row, z, from| {
                     let (at, length) = place(row, z, from.len());
-                    regions.write(region, at, &from[..length])
+                    regions.write(Home::Region(region), at, &from[..length])
                 })?
             };
         }
@@ -846,26 +1138,9 @@ impl Renderer {
                     return Ok(());
                 };
                 let code = args.0.get(3..).unwrap_or(&[]);
-                let Some(instructions) = instructions(code) else {
+                let Some(shader) = make_shader(device, kind, code)? else {
                     self.complain("got a shader that does not end".into());
                     return Ok(());
-                };
-                // Should Direct3D miss the end, there are more.
-                let mut code: Vec<_> = code.iter().copied().chain([0xFFFF; 16]).collect();
-                remove_hints(&mut code, &instructions);
-                let shader = unsafe {
-                    match kind {
-                        VERTICES => {
-                            let given = texture_coordinates(&code);
-                            let given = given.iter().fold(0, |all, (_, index)| all | 1 << index);
-                            Shader::Vertices(device.CreateVertexShader(code.as_ptr())?, given)
-                        }
-                        _ => Shader::Pixels(PixelShader {
-                            plain: device.CreatePixelShader(code.as_ptr())?,
-                            code,
-                            for_points: Vec::new(),
-                        }),
-                    }
                 };
                 context.shaders.insert((kind, id), shader);
             }
@@ -876,7 +1151,12 @@ impl Renderer {
             }
             SET_SHADER => {
                 let Some(kind) = shader_kind(args.get(1)) else { return Ok(()) };
-                context.chosen[kind] = args.get(2);
+                let id = args.get(2);
+                context.chosen[kind] = id;
+                let shared = self.shared_shaders.get(&id).filter(|shared| shared.kind == kind);
+                if let Some(shader) = shared.and_then(|shared| shared.shader.as_ref()) {
+                    context.shaders.entry((kind, id)).or_insert_with(|| shader.clone());
+                }
                 if is_now {
                     context.use_shader(device, kind)?;
                 }
@@ -1132,10 +1412,16 @@ impl Renderer {
 
     // Counting visible pixels
 
-    fn query(&mut self, command: u32, args: &Args, regions: &dyn Regions) -> Result<()> {
+    fn query(
+        &mut self,
+        command: u32,
+        args: &Args,
+        home: Home,
+        regions: &dyn Regions,
+    ) -> Result<()> {
         const BEGIN: u32 = 2;
         const END: u32 = 1;
-        let [id, _, region, offset] = args.take(0);
+        let [id, _, _, offset] = args.take(0);
         let Some(context) = self.contexts.get_mut(&id) else { return Ok(()) };
         match command {
             BEGIN_QUERY => {
@@ -1150,7 +1436,7 @@ impl Renderer {
                 let Some(query) = context.query.take() else { return Ok(()) };
                 unsafe { query.Issue(END) }?;
                 let offset = offset as usize;
-                self.waiting.push(Waiting { query, context: id, region, offset });
+                self.waiting.push(Waiting { query, context: id, home, offset });
             }
             _ => {
                 const LONGEST: Duration = Duration::from_secs(2);
@@ -1188,11 +1474,33 @@ impl Renderer {
                 return true;
             }
             let state = if state.is_ok() { SUCCEEDED } else { FAILED };
-            regions.write(waiting.region, waiting.offset + 8, &pixels.to_le_bytes());
-            regions.write(waiting.region, waiting.offset + 4, &state.to_le_bytes());
+            regions.write(waiting.home, waiting.offset + 8, &pixels.to_le_bytes());
+            regions.write(waiting.home, waiting.offset + 4, &state.to_le_bytes());
             false
         });
     }
+}
+
+/// Makes a shader from the guest's code. Returns `None` if that does not end.
+fn make_shader(device: &IDirect3DDevice9Ex, kind: usize, code: &[u32]) -> Result<Option<Shader>> {
+    let Some(instructions) = instructions(code) else { return Ok(None) };
+    // Should Direct3D miss the end, there are more.
+    let mut code: Vec<_> = code.iter().copied().chain([0xFFFF; 16]).collect();
+    remove_hints(&mut code, &instructions);
+    Ok(Some(unsafe {
+        match kind {
+            VERTICES => {
+                let given = texture_coordinates(&code);
+                let given = given.iter().fold(0, |all, (_, index)| all | 1 << index);
+                Shader::Vertices(device.CreateVertexShader(code.as_ptr())?, given)
+            }
+            _ => Shader::Pixels(PixelShader {
+                plain: device.CreatePixelShader(code.as_ptr())?,
+                code,
+                for_points: Vec::new(),
+            }),
+        }
+    }))
 }
 
 fn shader_kind(number: u32) -> Option<usize> {
@@ -1404,22 +1712,24 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
 
-    /// One region with some bytes
+    /// One region with some bytes, which are also shared memory
     struct Memory(RefCell<Vec<u8>>);
 
+    const HOMES: [Home; 2] = [Home::Region(1), Home::Shared(2)];
+
     impl Regions for Memory {
-        fn read(&self, region: u32, start: usize, bytes: &mut [u8]) -> bool {
+        fn read(&self, home: Home, start: usize, bytes: &mut [u8]) -> bool {
             let all = self.0.borrow();
-            let from = all.get(start..start + bytes.len()).filter(|_| region == 1);
+            let from = all.get(start..start + bytes.len()).filter(|_| HOMES.contains(&home));
             from.is_some_and(|from| {
                 bytes.copy_from_slice(from);
                 true
             })
         }
 
-        fn write(&self, region: u32, start: usize, bytes: &[u8]) -> bool {
+        fn write(&self, home: Home, start: usize, bytes: &[u8]) -> bool {
             let mut all = self.0.borrow_mut();
-            let to = all.get_mut(start..start + bytes.len()).filter(|_| region == 1);
+            let to = all.get_mut(start..start + bytes.len()).filter(|_| HOMES.contains(&home));
             to.is_some_and(|to| {
                 to.copy_from_slice(bytes);
                 true
@@ -1587,6 +1897,61 @@ mod tests {
     }
 
     #[test]
+    fn draws_from_shared_memory() {
+        let memory = Memory::new();
+        let Ok(mut renderer) = Renderer::new() else { return };
+        let size = SIZE as u32;
+        for (id, kind, size) in [(PICTURE, 2, [size, size, 1]), (VERTEX_LIST, 37, [4096, 1, 1])] {
+            let [width, height, depth] = size;
+            let define = [id, 0, kind, 1, 0, 0, width, height, depth, 1, 0];
+            renderer.run(SHARED_SURFACE_DEFINE_2, &define, &memory);
+            renderer.run(SHARED_SURFACE_BIND, &[id, 2], &memory);
+        }
+        memory.set_floats(0, &[-1.0, -1.0, 0.5, -1.0, 1.0, 0.5, 1.0, -1.0, 0.5]);
+        renderer.run(TAKE_IMAGE, &[VERTEX_LIST, 0, 0, 0, 0, 0, 36, 1, 1], &memory);
+        renderer.run(SHARED_CONTEXT_DEFINE, &[3], &memory);
+        renderer.run(SET_TARGET, &[3, 2, PICTURE, 0, 0], &memory);
+        renderer.run(SET_VIEWPORT, &[3, 0, 0, size, size], &memory);
+        renderer.run(SET_DEPTH_RANGE, &[3, 0, 1f32.to_bits()], &memory);
+        renderer.run(SET_RENDER_STATE, &[3, 35, 1], &memory);
+        const SHADERS: usize = 0x4000;
+        for (id, kind, code) in [(1, 1, &VERTEX_SHADER[..]), (2, 2, &PIXEL_SHADER)] {
+            let bytes: Vec<_> = code.iter().flat_map(|word| word.to_le_bytes()).collect();
+            memory.write(Home::Shared(2), SHADERS, &bytes);
+            renderer.run(SHARED_SHADER_DEFINE, &[id, kind, bytes.len() as u32], &memory);
+            // Chosen before there is anything to choose
+            renderer.run(SET_SHADER, &[3, kind, id], &memory);
+            renderer.run(SHARED_SHADER_BIND, &[id, 2, SHADERS as u32], &memory);
+        }
+        renderer.run(CLEAR, &[3, 1, 0xFF11_2233, 0, 0], &memory);
+        renderer.run(BEGIN_SHARED_QUERY, &[3, 0], &memory);
+        draw(&mut renderer, &memory);
+        const ANSWER: usize = 0x8000;
+        renderer.run(END_SHARED_QUERY, &[3, 0, 2, ANSWER as u32], &memory);
+        renderer.run(WAIT_FOR_SHARED_QUERY, &[3, 0, 2, ANSWER as u32], &memory);
+        assert_eq!(memory.word(ANSWER + 4), 1);
+        assert!(memory.word(ANSWER + 8) > 1000);
+        // With room between the lines
+        const LINE: usize = SIZE * 4 + 16;
+        renderer.run(SHARED_SURFACE_BIND_LINES, &[PICTURE, 2, LINE as u32], &memory);
+        renderer.run(GIVE_IMAGE, &[PICTURE, 0, 0], &memory);
+        let pixel = |x: usize, y: usize| memory.word(y * LINE + x * 4);
+        assert_eq!((pixel(3, SIZE - 4), pixel(SIZE - 4, 3)), (0xFF00_FF00, 0xFF11_2233));
+        // The guest changes a pixel, and only that is taken.
+        memory.write(Home::Shared(2), 20 * LINE + 40, &[1, 2, 3, 4, 9]);
+        renderer.run(TAKE_IMAGE, &[PICTURE, 0, 0, 10, 20, 0, 1, 1, 1], &memory);
+        let shown = renderer.part([PICTURE, 0, 0], [10, 20, 500, 500]).unwrap();
+        assert_eq!((shown.left, shown.top, shown.width), (10, 20, SIZE - 10));
+        assert_eq!((&shown.pixels[..3], shown.pixels[4] == 9), (&[1, 2, 3][..], false));
+        // Memory that is too small
+        assert_eq!(renderer.complaints, [""; 0]);
+        renderer.run(SHARED_SURFACE_CHANGE, &[PICTURE, 2, 7, 3], &memory);
+        assert_eq!(renderer.take_complaints().len(), 1);
+        renderer.run(SHARED_SURFACE_CHANGE, &[PICTURE, 2, NONE, 0], &memory); // Has another
+        assert_eq!(renderer.homes[&PICTURE], (7, 0));
+    }
+
+    #[test]
     fn draws_a_point_without_vertices() {
         let memory = Memory::new();
         let Some(mut renderer) = prepared(&memory) else { return };
@@ -1653,7 +2018,7 @@ mod tests {
     fn survives_nonsense() {
         let memory = Memory::new();
         let Some(mut renderer) = prepared(&memory) else { return };
-        for command in 1040..1100 {
+        for command in 1040..1140 {
             for args in [&[][..], &[3], &[NONE; 40], &[3; 40], &[1, 0x7FFF_FFFF, 5, 5, 0, 0, 1]] {
                 renderer.run(command, args, &memory);
             }

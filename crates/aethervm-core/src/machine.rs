@@ -305,7 +305,7 @@ impl<'a> Machine<'a> {
             self.pci.io_write(port, size, val);
         } else if Rtc::claims_port(port) {
             self.legacy.lock().unwrap().rtc.io_write(port, val as u8);
-        } else if self.pci.write_port(port, size, val) {
+        } else if self.pci.write_port(port, size, val, self.memory) {
         } else if let Some(firmware) = &self.firmware {
             if FwCfg::claims_port(port) {
                 firmware.config.lock().unwrap().io_write(port, val, self.memory);

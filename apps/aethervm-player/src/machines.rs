@@ -229,6 +229,9 @@ pub struct Config {
     /// Whether OpenGL and the desktop use the graphics card too, not only Vulkan. It needs `gpu`,
     /// and Mesa 25.2 or newer in Linux: with an older one the desktop stays black.
     pub opengl: bool,
+    /// Whether VMware's graphics card has the newer way to take commands and use memory. It is not
+    /// finished, so only the file can switch it on.
+    pub newer_vmware: bool,
 }
 
 impl Default for Config {
@@ -255,6 +258,7 @@ impl Default for Config {
             sound: SoundCard::Virtio,
             gpu: false,
             opengl: false,
+            newer_vmware: false,
         }
     }
 }
@@ -337,6 +341,7 @@ impl Config {
                 "sound" => sound = named(&SOUND_CARDS, value),
                 "gpu" => config.gpu = value == "on",
                 "opengl" => config.opengl = value == "on",
+                "newer_vmware" => config.newer_vmware = value == "on",
                 _ => {}
             }
         }
@@ -380,11 +385,12 @@ impl Config {
         let sound = name_of(&SOUND_CARDS, self.sound);
         let switches = [self.has_disk, self.follow_window, self.stretch, self.gpu, self.opengl];
         let [has_disk, follow, stretch, gpu, opengl] = switches.map(|on| if on { "on" } else { "off" });
+        let newer = if self.newer_vmware { "newer_vmware = on\n" } else { "" };
         format!(
             "start = {start}\nboot_order = {order}\ncores = {cores}\nmemory_mb = {memory_mb}\n\
              disk = {has_disk}\ndisk_gb = {disk_gb}\ndisk_type = {disk_type}\ngraphics = {graphics}\n\
              screen = {width}x{height}\nfollow_window = {follow}\nstretch = {stretch}\ndisc = {disc}\n\
-             {adapters}sound = {sound}\ngpu = {gpu}\nopengl = {opengl}\n"
+             {adapters}sound = {sound}\ngpu = {gpu}\nopengl = {opengl}\n{newer}"
         )
     }
 }
@@ -524,7 +530,7 @@ pub fn run(folder: &Path) -> Result<(), Box<dyn Error>> {
     let has_gpu = match config.graphics {
         Graphics::Virtio => attach_screen(&mut vm, screen, config.gpu, folder),
         Graphics::VmWare => {
-            vm.attach_svga_display(Box::new(screen), config.gpu)?;
+            vm.attach_svga_display(Box::new(screen), config.gpu, config.newer_vmware)?;
             false
         }
         Graphics::Basic => {
@@ -741,6 +747,7 @@ mod tests {
             sound: SoundCard::Off,
             gpu: true,
             opengl: true,
+            newer_vmware: true,
         };
         assert_eq!(Config::parse(&config.to_text()), config);
         assert_eq!(Config::parse(&Config::default().to_text()), Config::default());

@@ -405,7 +405,12 @@ impl VirtualMachine {
     /// Attaches a screen with a graphics card like the one of VMware's machines. Linux has a driver
     /// for it, and Windows can get one. With `has_3d`, the guest can draw with the host's graphics
     /// card, if that is good enough.
-    pub fn attach_svga_display(&mut self, display: Box<dyn Display>, has_3d: bool) -> Result<()> {
+    pub fn attach_svga_display(
+        &mut self,
+        display: Box<dyn Display>,
+        has_3d: bool,
+        is_newer: bool,
+    ) -> Result<()> {
         let abilities = if has_3d { svga3d::abilities() } else { Ok(Vec::new()) };
         let abilities = abilities.unwrap_or_else(|e| {
             eprintln!("[AetherVM] No 3D: {e}");
@@ -414,7 +419,7 @@ impl VirtualMachine {
         let queue = Arc::new(WakeQueue::default());
         let waker = Waker::new(&queue, self.pci.device_count());
         let mappers = [self.memory.mapper(), self.memory.mapper()];
-        let card = Svga::new(display, mappers, waker, abilities)?;
+        let card = Svga::new(display, mappers, waker, abilities, is_newer)?;
         self.clocks.graphics = Some(card.abilities());
         self.clocks.messages = Some(Messages::default());
         if let Err(e) = self.catch_questions() {

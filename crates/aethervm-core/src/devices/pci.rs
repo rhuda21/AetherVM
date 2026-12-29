@@ -143,7 +143,7 @@ pub trait PciDevice: Send {
     fn read_port(&mut self, _offset: u32, _size: u8) -> u32 {
         u32::MAX
     }
-    fn write_port(&mut self, _offset: u32, _size: u8, _val: u32) {}
+    fn write_port(&mut self, _offset: u32, _size: u8, _val: u32, _mem: &GuestMemory) {}
 }
 
 /// The input of the I/O APIC that the interrupt line of a slot leads to. ACPI tells the guest.
@@ -442,9 +442,9 @@ impl PciBus {
     }
 
     /// Returns whether a device has this port.
-    pub fn write_port(&self, port: u16, size: u8, val: u32) -> bool {
+    pub fn write_port(&self, port: u16, size: u8, val: u32, mem: &GuestMemory) -> bool {
         let Some((slot, offset)) = self.slot_with_port(port) else { return false };
-        slot.with_device(self, |device| device.write_port(offset, size, val));
+        slot.with_device(self, |device| device.write_port(offset, size, val, mem));
         true
     }
 

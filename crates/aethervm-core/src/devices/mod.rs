@@ -14,6 +14,8 @@ pub mod rtc;
 pub mod serial;
 pub(crate) mod svga;
 pub(crate) mod svga3d;
+mod svga_buffers;
+mod svga_memory;
 mod svga_trace;
 pub(crate) mod usb_mouse;
 pub(crate) mod usb_sound;
