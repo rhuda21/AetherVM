@@ -2,6 +2,7 @@
 
 use super::super::tests::Memory;
 use super::*;
+use windows::core::{s, PCSTR};
 
 /// The shared memory of the tests
 const HOME: u32 = 2;
@@ -370,11 +371,25 @@ impl Bench {
         self.run(CLEAR_TARGET, &[&[view][..], &bits(color)].concat());
     }
 
-    /// Has the host use shaders that take places from a buffer. The color is one from the constants
-    /// times one from a texture.
-    fn use_shaders(&self) {
-        use windows::core::s;
-        use windows::Win32::Graphics::Direct3D11::*;
+    /// Gives the current context a shader and uses it.
+    fn give_shader(&mut self, id: u32, program: &str, name: PCSTR, target: PCSTR) {
+        self.give_words(id, &shader::tests::guest_shader(program, name, target));
+    }
+
+    fn give_words(&mut self, id: u32, words: &[u32]) {
+        let bytes: Vec<_> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let (context, place) = (self.renderer.current.unwrap(), PLACE as u32 + id * 0x1000);
+        assert!(self.memory.write(Home::Shared(HOME), place as usize, &bytes));
+        // The guest counts vertices as 1, and pixels as 2.
+        let kind = [2, 1, 3][(words[0] >> 16) as usize];
+        self.run(1201, &[id, kind, bytes.len() as u32]);
+        self.run(1203, &[context, id, HOME, place]);
+        self.run(1150, &[id, kind]);
+    }
+
+    /// Uses shaders that take places from a buffer. The color is one from the constants times one
+    /// from a texture.
+    fn use_shaders(&mut self) {
         const PROGRAM: &str = "
             cbuffer Constants : register(b1) { float4 color; };
             Texture2D picture : register(t2);
@@ -383,24 +398,11 @@ impl Bench {
             float4 pixels() : SV_Target {
                 return color * picture.SampleLevel(filtering, float2(1.3, 0.5), 0);
             }";
-        let device = &self.renderer.device;
-        let code = blit::compile(PROGRAM, s!("vertices"), s!("vs_5_0")).unwrap();
-        let part = D3D11_INPUT_ELEMENT_DESC {
-            SemanticName: s!("AT"),
-            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32G32_FLOAT,
-            ..Default::default()
-        };
-        let (mut vertices, mut pixels, mut layout) = (None, None, None);
-        let host = &device.device;
-        unsafe {
-            host.CreateVertexShader(&code, None, Some(&mut vertices)).unwrap();
-            host.CreateInputLayout(&[part], &code, Some(&mut layout)).unwrap();
-            let code = blit::compile(PROGRAM, s!("pixels"), s!("ps_5_0")).unwrap();
-            host.CreatePixelShader(&code, None, Some(&mut pixels)).unwrap();
-            device.context.VSSetShader(&vertices.unwrap(), None);
-            device.context.PSSetShader(&pixels.unwrap(), None);
-            device.context.IASetInputLayout(&layout.unwrap());
-        }
+        self.give_shader(1, PROGRAM, s!("vertices"), s!("vs_5_0"));
+        self.give_shader(2, PROGRAM, s!("pixels"), s!("ps_5_0"));
+        const TWO_FLOATS: u32 = 125;
+        self.run(1191, &[3, 0, 0, TWO_FLOATS, 0, 0, 0]);
+        self.run(1157, &[3]);
     }
 
     /// Prepares a target of 8 by 8 pixels, a texture, constants and a triangle that covers all.
@@ -528,7 +530,6 @@ fn draws_with_what_is_set_up() {
     // Every other thing that uses the card must not disturb it.
     bench.run(CONVERT_ALL, &[2, 1]);
     bench.fill(2, &[255; 8]);
-    bench.use_shaders();
     bench.clear(4, BLACK);
     bench.run(DRAW_INDEXED, &[3, 1, 0]);
     assert_eq!((bench.pixel(1, 2), bench.pixel(2, 2)), ([0; 4], GREEN));
@@ -541,6 +542,7 @@ fn blends_and_keeps_contexts_apart() {
     let blend = |factor: f32| [&[1][..], &bits([factor; 4]), &[u32::MAX]].concat();
     bench.use_context(CONTEXT);
     bench.prepare_drawing();
+    bench.use_shaders();
     bench.fill(2, &[255; 8]);
     // The chosen part of the new color, and the rest of the old
     let target = [1 | 12 << 8 | 13 << 16 | 1 << 24, 12 | 13 << 8 | 1 << 16 | 0xF << 24, 0];
@@ -578,10 +580,145 @@ fn blends_and_keeps_contexts_apart() {
     bench.run(1145, &[CONTEXT + 2, HOME, 1]);
     bench.run(1144, &[CONTEXT]);
     bench.renderer.choose_context(Some(CONTEXT + 2));
+    bench.use_shaders();
     bench.clear(4, BLACK);
     bench.run(DRAW, &[3, 0]);
     let green = bench.pixel(5, 5)[1];
     assert!(is_near(green, 51), "{green}");
+    bench.finish();
+}
+
+/// Changes additions of a shader to the guest's own instruction for division.
+fn use_divisions(words: &mut Vec<u32>) {
+    const ADDITION: u32 = 30;
+    const DIVISION: u32 = 107;
+    let mut at = 2;
+    while at < words.len() {
+        let (number, length) = (words[at] & 0x7FF, words[at] >> 24 & 0x7F);
+        if number == ADDITION {
+            words[at] = DIVISION | (length + 1) << 24;
+            words.insert(at + 3, 13 << 12); // Nowhere to put the remainder
+            words[1] += 1;
+        }
+        at += (words[at] >> 24 & 0x7F) as usize;
+    }
+}
+
+#[test]
+fn divides_like_the_guest() {
+    let Some(mut bench) = Bench::new() else { return };
+    bench.use_context(CONTEXT);
+    bench.prepare_drawing();
+    bench.use_shaders();
+    let program = "
+        cbuffer Constants : register(b1) { int4 a; int4 b; };
+        float4 pixels() : SV_Target { int4 c = a + b; return float4(c.x, -c.y, -c.z, c.w) / 255; }";
+    let mut words = shader::tests::guest_shader(program, s!("pixels"), s!("ps_4_0"));
+    let before = words.len();
+    use_divisions(&mut words);
+    assert_eq!(words.len(), before + 1);
+    bench.give_words(5, &words);
+    let mut constants = vec![0; 512];
+    let numbers = [100, -100, 100, -90, 7, 9, -11, -4i32];
+    let bytes: Vec<_> = numbers.iter().flat_map(|number| number.to_le_bytes()).collect();
+    constants[..32].copy_from_slice(&bytes);
+    bench.fill(3, &constants);
+    bench.run(SET_CONSTANTS, &[1, PIXEL_SHADER, 3, 0, 32]);
+    bench.run(DRAW, &[3, 0]);
+    assert_eq!(bench.pixel(4, 4), [9, 11, 14, 22]);
+    bench.finish();
+}
+
+#[test]
+fn draws_with_geometry_and_all_textures() {
+    let Some(mut bench) = Bench::new() else { return };
+    bench.use_context(CONTEXT);
+    bench.prepare_drawing();
+    bench.use_shaders();
+    // Two pictures, of which the view shows the second, or both for shaders that want one
+    bench.define(6, A8, CAN_BE_READ, [1, 2], [1, 1, 1]);
+    bench.fill(6, &[[0, 0, 255, 255], [255, 0, 0, 255]].concat());
+    bench.run(DEFINE_READ_VIEW, &[6, 6, A8, FLAT, 0, 0, 1, 2]);
+    bench.run(SET_VIEWS, &[2, PIXEL_SHADER, 5, 6]);
+    bench.fill(2, &[0, 255, 0, 255, 0, 255, 0, 255]);
+    let program = "
+        struct Point { float4 place : SV_Position; nointerpolation uint number : NUMBER; };
+        LIST first : register(t2);
+        OTHER second : register(t3);
+        Point corner(float x, float y, uint number) {
+            Point result = { float4(x, y, 0, 1), number };
+            return result;
+        }
+        [maxvertexcount(6)]
+        void geometry(triangle float4 from[3] : SV_Position, inout TriangleStream<Point> to) {
+            for (uint i = 0; i < 2; i++) {
+                // The left half and the right one
+                to.Append(corner(i - 1.0, 5, i));
+                to.Append(corner(i + 4.0, 1, i));
+                to.Append(corner(i - 1.0, -9, i));
+                to.RestartStrip();
+            }
+        }
+        float4 pixels(Point from) : SV_Target {
+            if (from.number == 0) return first.Load(FROM_FIRST);
+            return second.Load(FROM_SECOND);
+        }";
+    let one = "int3(0, 0, 0)";
+    let list = "int4(0, 0, SIDE, 0)";
+    for (first, second, right) in [
+        ("Texture2D", ("Texture2DArray", "1"), BLUE),
+        ("Texture2DArray", ("Texture2D", "0"), RED),
+    ] {
+        let from = |kind: &str, side: &str| match kind {
+            "Texture2D" => one.to_string(),
+            _ => list.replace("SIDE", side),
+        };
+        let program = program
+            .replace("LIST", first)
+            .replace("OTHER", second.0)
+            .replace("FROM_FIRST", &from(first, "0"))
+            .replace("FROM_SECOND", &from(second.0, second.1));
+        bench.give_shader(6, &program, s!("geometry"), s!("gs_4_0"));
+        bench.give_shader(7, &program, s!("pixels"), s!("ps_4_0"));
+        bench.clear(4, BLACK);
+        bench.run(DRAW, &[3, 0]);
+        assert_eq!((bench.pixel(1, 5), bench.pixel(6, 5)), (GREEN, right), "{first}");
+    }
+    // Without it, the triangle itself is drawn again. Copies must not be changed by it either.
+    bench.run(CONVERT_ALL, &[2, 1]);
+    bench.run(1150, &[NONE, 3]);
+    bench.use_shaders();
+    bench.clear(4, BLACK);
+    bench.run(DRAW, &[3, 0]);
+    assert_eq!(bench.pixel(6, 5), GREEN);
+    bench.finish();
+}
+
+#[test]
+fn keeps_going_without_shaders() {
+    let Some(mut bench) = Bench::new() else { return };
+    bench.use_context(CONTEXT);
+    bench.prepare_drawing();
+    bench.fill(2, &[255; 8]);
+    bench.use_shaders();
+    // Not a shader, one that is nowhere, and one for the wrong stage
+    bench.give_words(4, &[0x40, 3, 7]);
+    bench.run(DRAW, &[3, 0]);
+    bench.run(DRAW, &[3, 0]);
+    assert_eq!(bench.renderer.take_complaints().len(), 1, "says it once");
+    bench.run(1201, &[4, PIXEL_SHADER, 400]);
+    bench.run(DRAW, &[3, 0]);
+    assert_eq!(bench.renderer.take_complaints().len(), 1);
+    bench.run(1150, &[1, PIXEL_SHADER]);
+    bench.clear(4, BLACK);
+    bench.run(DRAW, &[3, 0]);
+    assert_eq!(bench.pixel(4, 4), [0; 4]);
+    // The same number for a good one
+    bench.run(1202, &[4]);
+    let program = "float4 pixels() : SV_Target { return float4(0, 0, 1, 1); }";
+    bench.give_shader(4, program, s!("pixels"), s!("ps_4_0"));
+    bench.run(DRAW, &[3, 0]);
+    assert_eq!(bench.pixel(4, 4), BLUE);
     bench.finish();
 }
 

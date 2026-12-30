@@ -2,8 +2,11 @@
 //! and give it back later, so it is kept in the form that it has there.
 
 use super::super::{Home, Regions, NONE};
+use super::shader::Shader;
 use std::collections::HashMap;
 use std::ops::Range;
+use std::rc::Rc;
+use windows::Win32::Graphics::Direct3D11::ID3D11InputLayout;
 
 /// In numbers of 4 bytes
 const SIZE: usize = 2048;
@@ -77,6 +80,8 @@ pub const NEW_TOPOLOGY: u32 = 1 << 8;
 const NEW_VIEWS: u32 = 1 << 9;
 const NEW_SAMPLERS: u32 = 1 << 15;
 const NEW_CONSTANTS: u32 = 1 << 21;
+pub const NEW_LAYOUT: u32 = 1 << 27;
+pub const NEW_SHADERS: u32 = 1 << 28;
 const ALL_STAGES: u32 = (1 << STAGE_COUNT) - 1;
 pub const EVERYTHING: u32 = u32::MAX;
 
@@ -104,6 +109,9 @@ pub struct Context {
     words: Box<[u32]>,
     home: Option<u32>,
     tables: [Table; ENTRY_SIZES.len()],
+    /// What the host has made of shaders and layouts of vertices, or `None` if it could not
+    pub shaders: HashMap<u32, Option<Rc<Shader>>>,
+    pub layouts: HashMap<u32, Option<ID3D11InputLayout>>,
     pub changes: u32,
 }
 
@@ -111,10 +119,10 @@ fn bytes_of(words: &[u32]) -> Vec<u8> {
     words.iter().flat_map(|word| word.to_le_bytes()).collect()
 }
 
-fn read_words(regions: &dyn Regions, home: u32, count: usize) -> Option<Vec<u32>> {
+pub fn read_words(regions: &dyn Regions, home: u32, start: usize, count: usize) -> Option<Vec<u32>> {
     let mut bytes = vec![0; count * 4];
     let word = |bytes: &[u8]| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-    let is_there = regions.read(Home::Shared(home), 0, &mut bytes);
+    let is_there = regions.read(Home::Shared(home), start, &mut bytes);
     is_there.then(|| bytes.chunks_exact(4).map(word).collect())
 }
 
@@ -148,7 +156,14 @@ impl Context {
         }
         words[BLEND_FACTOR..SAMPLE_MASK].fill(1f32.to_bits());
         words[SAMPLE_MASK] = u32::MAX;
-        Self { words, home: None, tables: Default::default(), changes: EVERYTHING }
+        Self {
+            words,
+            home: None,
+            tables: Default::default(),
+            shaders: HashMap::new(),
+            layouts: HashMap::new(),
+            changes: EVERYTHING,
+        }
     }
 
     pub fn get(&self, at: usize) -> u32 {
@@ -227,6 +242,21 @@ impl Context {
 
     pub fn set_shader(&mut self, stage: usize, id: u32) {
         self.words[STAGES + stage * STAGE_SIZE] = id;
+        self.changes |= NEW_SHADERS;
+    }
+
+    pub fn shader(&self, stage: usize) -> u32 {
+        self.words[STAGES + stage * STAGE_SIZE]
+    }
+
+    /// Forgets what the host has made of a description that is different now.
+    fn drop_made(&mut self, table: usize, id: u32) {
+        if table == Kind::Shader as usize {
+            self.shaders.remove(&id);
+        } else if table == Kind::Layout as usize {
+            self.layouts.remove(&id);
+        }
+        self.changes |= changes_by(table);
     }
 
     /// A surface, where to start in it, and how many bytes
@@ -271,6 +301,7 @@ impl Context {
     }
 
     pub fn entry_mut(&mut self, kind: Kind, id: u32) -> Option<&mut [u32]> {
+        self.drop_made(kind as usize, id);
         self.tables[kind as usize].entries.get_mut(&id).map(|entry| &mut entry[..])
     }
 
@@ -284,13 +315,13 @@ impl Context {
         let table = &mut self.tables[kind as usize];
         table.entries.insert(id, entry.into());
         table.end = table.end.max(id + 1);
-        self.changes |= changes_by(kind as usize);
+        self.drop_made(kind as usize, id);
         true
     }
 
     pub fn forget(&mut self, kind: Kind, id: u32) {
         self.tables[kind as usize].entries.remove(&id);
-        self.changes |= changes_by(kind as usize);
+        self.drop_made(kind as usize, id);
     }
 
     /// Gives all shaders new shared memory, or only those that have the expected one.
@@ -301,6 +332,9 @@ impl Context {
                 entry[HOME] = home;
             }
         }
+        // The shaders are the same there, but maybe some could not be found before.
+        self.shaders.retain(|_, made| made.is_some());
+        self.changes |= NEW_SHADERS;
     }
 
     /// Gives it shared memory, and takes what is there if the guest says that it is of use. Returns
@@ -308,7 +342,7 @@ impl Context {
     pub fn bind(&mut self, home: u32, is_valid: bool, regions: &dyn Regions) -> bool {
         self.home = some(home);
         let Some(home) = self.home.filter(|_| is_valid) else { return true };
-        let Some(words) = read_words(regions, home, SIZE) else { return false };
+        let Some(words) = read_words(regions, home, 0, SIZE) else { return false };
         self.words = words.into();
         self.changes = EVERYTHING;
         true
@@ -331,11 +365,16 @@ impl Context {
         let Some(home) = table.home else { return true };
         self.changes |= changes_by(index);
         (table.entries, table.end) = (HashMap::new(), 0);
+        if index == Kind::Shader as usize {
+            self.shaders.clear();
+        } else if index == Kind::Layout as usize {
+            self.layouts.clear();
+        }
         let count = (valid as usize / 4 / size).min(MOST_ENTRIES as usize);
         if count == 0 {
             return true;
         }
-        let Some(words) = read_words(regions, home, count * size) else { return false };
+        let Some(words) = read_words(regions, home, 0, count * size) else { return false };
         let entries = (0..).zip(words.chunks_exact(size));
         let is_used = |entry: &(u32, &[u32])| entry.1.iter().any(|&word| word != 0);
         table.entries = entries.filter(is_used).map(|(id, entry)| (id, entry.into())).collect();
@@ -369,10 +408,12 @@ fn changes_by(table: usize) -> u32 {
     match table {
         0 | 1 => NEW_TARGETS,
         2 => NEW_VIEWS * ALL_STAGES,
+        3 => NEW_LAYOUT,
         4 => NEW_BLEND,
         5 => NEW_DEPTH,
         6 => NEW_RASTER,
         7 => NEW_SAMPLERS * ALL_STAGES,
+        10 => NEW_SHADERS,
         _ => 0,
     }
 }

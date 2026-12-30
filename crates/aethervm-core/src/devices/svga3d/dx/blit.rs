@@ -192,6 +192,7 @@ impl Blitter {
             context.UpdateSubresource(&self.constants, 0, None, bytes, 0, 0);
             context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             context.VSSetShader(&self.vertices, None);
+            context.GSSetShader(None, None);
             context.VSSetConstantBuffers(0, Some(&[Some(self.constants.clone())]));
             context.PSSetShader(&self.pixels, None);
             context.PSSetSamplers(0, Some(&[Some(self.samplers[is_smooth as usize].clone())]));

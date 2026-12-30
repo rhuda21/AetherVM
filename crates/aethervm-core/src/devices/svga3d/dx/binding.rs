@@ -4,12 +4,13 @@ use super::super::{Args, Home, Regions, NONE};
 use super::context::*;
 use super::device::{Plan, Shape};
 use super::format::Format;
+use super::shader::{self, Shader};
 use super::state;
 use super::surface::{area, Surface};
 use super::view::ViewOrder;
 use super::{Cuboid, Renderer};
 use windows::core::{Interface, Result};
-use windows::Win32::Foundation::RECT;
+use windows::Win32::Foundation::{E_INVALIDARG, RECT};
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -223,7 +224,7 @@ impl Renderer {
                 }
             }
             DRAW | DRAW_INDEXED | DRAW_INSTANCES | DRAW_INDEXED_INSTANCES => {
-                self.draw_vertices(command, args)?;
+                self.draw_vertices(command, args, regions)?;
             }
             _ => return Ok(self.change_drawing(command, args)),
         }
@@ -304,7 +305,7 @@ impl Renderer {
                 context.set(PREDICATE, id, 0);
                 context.set(PREDICATE + 1, args.get(1), 0);
             }
-            SET_LAYOUT => context.set(LAYOUT, id, 0),
+            SET_LAYOUT => context.set(LAYOUT, id, NEW_LAYOUT),
             SET_TOPOLOGY => context.set(TOPOLOGY, id, NEW_TOPOLOGY),
             SET_VERTEX_BUFFERS => context.set_vertex_buffers(id, args.groups(1)),
             SET_VERTEX_BUFFERS_2 => {
@@ -370,7 +371,7 @@ impl Renderer {
         let [id, _, _, first, side, count, side_count] = *view;
         let Some(surface) = self.surfaces.get_mut(&id) else { return Ok(()) };
         if surface.target(&self.device)?.makes_levels {
-            let view = surface.read_view(&self.device, view)?;
+            let view = surface.read_view(&self.device, view, None)?;
             unsafe { self.device.context.GenerateMips(&view) };
             return Ok(());
         }
@@ -387,9 +388,9 @@ impl Renderer {
         Ok(())
     }
 
-    /// Draws with what is set up. There are no shaders yet, so nothing appears.
-    fn draw_vertices(&mut self, command: u32, args: &Args) -> Result<()> {
-        if !self.prepare() {
+    /// Draws with what is set up.
+    fn draw_vertices(&mut self, command: u32, args: &Args, regions: &dyn Regions) -> Result<()> {
+        if !self.prepare(regions) {
             return Ok(());
         }
         let context = &self.device.context;
@@ -407,7 +408,7 @@ impl Renderer {
 
     /// Tells the graphics card what has changed in the current context. Returns whether there is
     /// one.
-    fn prepare(&mut self) -> bool {
+    fn prepare(&mut self, regions: &dyn Regions) -> bool {
         let Some(id) = self.current else { return false };
         // Out of the way, as this needs the surfaces as well
         let Some(mut context) = self.contexts.remove(&id) else { return false };
@@ -416,7 +417,7 @@ impl Renderer {
         }
         let changes = std::mem::take(&mut context.changes);
         self.applied = Some(id);
-        self.apply(&mut context, changes);
+        self.apply(&mut context, changes, regions);
         self.contexts.insert(id, context);
         true
     }
@@ -432,7 +433,10 @@ impl Renderer {
         Some((order, self.surfaces.get_mut(&order[0])?))
     }
 
-    fn apply(&mut self, context: &mut Context, changes: u32) {
+    fn apply(&mut self, context: &mut Context, mut changes: u32, regions: &dyn Regions) {
+        if changes & NEW_SHADERS != 0 {
+            changes |= self.apply_shaders(context, regions);
+        }
         let has = |change: u32| changes & change != 0;
         let host = self.device.context.clone();
         let device = std::rc::Rc::clone(&self.device);
@@ -482,6 +486,10 @@ impl Renderer {
             let topology = topology.unwrap_or(D3D_PRIMITIVE_TOPOLOGY_UNDEFINED);
             unsafe { host.IASetPrimitiveTopology(topology) };
         }
+        if has(NEW_LAYOUT) {
+            let layout = self.layout(context);
+            unsafe { host.IASetInputLayout(layout.as_ref()) };
+        }
         if has(NEW_VERTICES) {
             self.apply_vertex_buffers(context);
         }
@@ -524,6 +532,66 @@ impl Renderer {
         }
     }
 
+    /// Tells the host which shaders to use. Returns what else must be told then.
+    fn apply_shaders(&mut self, context: &mut Context, regions: &dyn Regions) -> u32 {
+        let mut changes = 0;
+        // Those for tessellation and computing are not there yet.
+        let shaders: [_; 3] = std::array::from_fn(|stage| {
+            let shader = self.shader(context, stage, regions);
+            let wanted = shader.as_ref().map_or(&[][..], |shader| &shader.views);
+            if self.wanted_views[stage] != wanted {
+                self.wanted_views[stage] = wanted.to_vec();
+                changes |= new_views(stage);
+            }
+            shader
+        });
+        let host = &self.device.context;
+        let [vertices, pixels, geometry] = &shaders;
+        let vertices = vertices.as_ref().and_then(|shader| shader.object.cast().ok());
+        let pixels = pixels.as_ref().and_then(|shader| shader.object.cast().ok());
+        let geometry = geometry.as_ref().and_then(|shader| shader.object.cast().ok());
+        unsafe {
+            host.VSSetShader::<Option<&ID3D11VertexShader>>(vertices.as_ref(), None);
+            host.PSSetShader::<Option<&ID3D11PixelShader>>(pixels.as_ref(), None);
+            host.GSSetShader::<Option<&ID3D11GeometryShader>>(geometry.as_ref(), None);
+        }
+        changes
+    }
+
+    /// Gives the shader that is set for a stage. It is read when it is first needed.
+    fn shader(
+        &mut self,
+        context: &mut Context,
+        stage: usize,
+        regions: &dyn Regions,
+    ) -> Option<std::rc::Rc<Shader>> {
+        let id = context.shader(stage);
+        if let Some(made) = context.shaders.get(&id) {
+            return made.clone().filter(|shader| shader.stage() == stage);
+        }
+        let entry = context.entry(Kind::Shader, id)?;
+        let [_, size, start, home] = [entry[0], entry[1], entry[2], entry[3]];
+        let count = size.min(shader::LARGEST) as usize / 4;
+        let words = read_words(regions, home, start as usize, count);
+        let made = words.ok_or(E_INVALIDARG.into()).and_then(|words| {
+            Shader::new(&self.device, &words)
+        });
+        let made = self.take(&format!("shader {id}"), made).map(std::rc::Rc::new);
+        context.shaders.insert(id, made.clone());
+        made.filter(|shader| shader.stage() == stage)
+    }
+
+    fn layout(&mut self, context: &mut Context) -> Option<ID3D11InputLayout> {
+        let id = context.get(LAYOUT);
+        if let Some(made) = context.layouts.get(&id) {
+            return made.clone();
+        }
+        let made = shader::layout(&self.device, context.entry(Kind::Layout, id)?);
+        let made = self.take(&format!("layout {id} of vertices"), made);
+        context.layouts.insert(id, made.clone());
+        made
+    }
+
     /// Finds a buffer that can be used in a way.
     fn buffer_of(&mut self, id: u32, bind: D3D11_BIND_FLAG) -> Option<ID3D11Buffer> {
         let made = self.surfaces.get_mut(&id)?.object(&self.device);
@@ -555,9 +623,11 @@ impl Renderer {
         let before = std::mem::replace(&mut self.view_counts[stage], count);
         let mut views = vec![None; count.max(before)];
         let device = std::rc::Rc::clone(&self.device);
-        for (view, &id) in views.iter_mut().zip(ids) {
+        for (slot, (view, &id)) in (0..).zip(views.iter_mut().zip(ids)) {
+            let wanted = self.wanted_views[stage].iter().find(|wanted| wanted.0 == slot);
+            let wanted = wanted.map(|wanted| wanted.1);
             let found = self.viewed(context, Kind::ReadView, id);
-            let made = found.map(|(order, surface)| surface.read_view(&device, &order));
+            let made = found.map(|(order, surface)| surface.read_view(&device, &order, wanted));
             *view = made.and_then(|made| self.take("a surface to read from", made));
         }
         if views.is_empty() {

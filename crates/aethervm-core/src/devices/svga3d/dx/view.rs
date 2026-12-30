@@ -70,9 +70,17 @@ impl About {
 
 impl Surface {
     /// For shaders that read it. The numbers are the largest level, the first side, and how many
-    /// levels and sides; or the first element and how many, and whether they are plain bytes.
-    pub fn read_view(&mut self, device: &Device, about: &ViewOrder) -> Result<ID3D11ShaderResourceView> {
-        if let Some(view) = self.read_views.get(about) {
+    /// levels and sides; or the first element and how many, and whether they are plain bytes. The
+    /// shader may want a kind of texture, as Direct3D's instructions count them.
+    pub fn read_view(
+        &mut self,
+        device: &Device,
+        about: &ViewOrder,
+        wanted: Option<u32>,
+    ) -> Result<ID3D11ShaderResourceView> {
+        let mut key = *about;
+        key[2] |= wanted.unwrap_or(0) << 16;
+        if let Some(view) = self.read_views.get(&key) {
             return Ok(view);
         }
         let object = self.object(device)?;
@@ -82,6 +90,13 @@ impl Surface {
         let mut view =
             D3D11_SHADER_RESOURCE_VIEW_DESC { Format: view_format, ..Default::default() };
         let part = &mut view.Anonymous;
+        // What the shader reads as one picture must not be a list, and the other way around.
+        let is_list = match wanted {
+            Some(2..=4) => false,
+            Some(7..=9) => true,
+            _ => self.about.is_list(),
+        };
+        let is_cube = kind == CUBE && !matches!(wanted, Some(3 | 8));
         let (levels, sides) = (self.about.levels as u32, self.about.sides as u32);
         let level_count = third.min(levels.saturating_sub(first));
         let side_count = fourth.min(sides.saturating_sub(second));
@@ -108,7 +123,7 @@ impl Surface {
                     D3D11_TEX3D_SRV { MostDetailedMip: first, MipLevels: level_count };
                 D3D_SRV_DIMENSION_TEXTURE3D
             }
-            Shape::Line if self.about.is_list() => {
+            Shape::Line if is_list => {
                 part.Texture1DArray = D3D11_TEX1D_ARRAY_SRV {
                     MostDetailedMip: first,
                     MipLevels: level_count,
@@ -122,13 +137,13 @@ impl Surface {
                     D3D11_TEX1D_SRV { MostDetailedMip: first, MipLevels: level_count };
                 D3D_SRV_DIMENSION_TEXTURE1D
             }
-            Shape::Flat if self.about.samples > 1 && self.about.is_list() => {
+            Shape::Flat if self.about.samples > 1 && is_list => {
                 part.Texture2DMSArray =
                     D3D11_TEX2DMS_ARRAY_SRV { FirstArraySlice: second, ArraySize: side_count };
                 D3D_SRV_DIMENSION_TEXTURE2DMSARRAY
             }
             Shape::Flat if self.about.samples > 1 => D3D_SRV_DIMENSION_TEXTURE2DMS,
-            Shape::Flat if kind == CUBE && sides > 6 => {
+            Shape::Flat if is_cube && (wanted == Some(10) || wanted.is_none() && sides > 6) => {
                 part.TextureCubeArray = D3D11_TEXCUBE_ARRAY_SRV {
                     MostDetailedMip: first,
                     MipLevels: level_count,
@@ -137,12 +152,12 @@ impl Surface {
                 };
                 D3D_SRV_DIMENSION_TEXTURECUBEARRAY
             }
-            Shape::Flat if kind == CUBE => {
+            Shape::Flat if is_cube => {
                 part.TextureCube =
                     D3D11_TEXCUBE_SRV { MostDetailedMip: first, MipLevels: level_count };
                 D3D_SRV_DIMENSION_TEXTURECUBE
             }
-            Shape::Flat if self.about.is_list() => {
+            Shape::Flat if is_list => {
                 part.Texture2DArray = D3D11_TEX2D_ARRAY_SRV {
                     MostDetailedMip: first,
                     MipLevels: level_count,
@@ -160,7 +175,7 @@ impl Surface {
         let mut made = None;
         let resource = &object.resource;
         unsafe { device.device.CreateShaderResourceView(resource, Some(&view), Some(&mut made)) }?;
-        self.read_views.keep(about, made)
+        self.read_views.keep(&key, made)
     }
 
     /// To draw into it. The numbers are the level, and the first side or depth and how many; or the

@@ -7,6 +7,7 @@ mod blit;
 mod context;
 mod device;
 mod format;
+mod shader;
 mod state;
 mod surface;
 mod view;
@@ -76,6 +77,8 @@ pub struct Renderer {
     parts: PartsOfConstants,
     /// How many surfaces the shaders of each kind can read now
     view_counts: [usize; STAGE_COUNT],
+    /// The kinds of textures that they want in which places
+    wanted_views: [Vec<(u32, u32)>; STAGE_COUNT],
     unknown: HashSet<u32>,
     complaints: Vec<String>,
 }
@@ -128,6 +131,7 @@ impl Renderer {
             states: States::default(),
             parts: PartsOfConstants::new(),
             view_counts: [0; STAGE_COUNT],
+            wanted_views: Default::default(),
             unknown: HashSet::new(),
             complaints: Vec::new(),
         })

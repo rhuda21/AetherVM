@@ -300,8 +300,8 @@ newer_vmware = on
 It adds no new 3D features yet and has not been tried with Windows.
 
 With `directx` instead of `on`, the guest is also told of DirectX 10 and 11. Its textures and buffers then
-live in Direct3D 11, and can be copied and shown. The card also knows what programs set up for drawing.
-There are no shaders yet, so programs with 3D start but show nothing, though Linux still shows its desktop.
+live in Direct3D 11, and are drawn into with the guest's own shaders. Linux gets OpenGL 3.3 this way.
+Queries, stream output, tessellation and compute shaders are still missing, so some programs will not work.
 
 ## Known limits
 
