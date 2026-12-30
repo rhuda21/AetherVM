@@ -79,6 +79,7 @@ fn frequency(code: WHV_CAPABILITY_CODE) -> windows::core::Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::devices::svga::Level;
 
     #[test]
     fn tells_what_the_graphics_card_can_do() {
@@ -89,11 +90,11 @@ mod tests {
             (ebx == MAGIC).then_some(eax)
         };
         const HAS_3D: u32 = 1 << 14;
-        let with_3d = Some(Abilities::new(true, false));
+        let with_3d = Some(Abilities::new(true, Level::default()));
         assert_ne!(ask(with_3d, 0).unwrap() & HAS_3D, 0);
         assert_eq!((ask(with_3d, 2), ask(with_3d, 3)), (Some(0x2_0001), Some(0)));
         assert_eq!(ask(with_3d, 5), None);
-        let without = Some(Abilities::new(false, false));
+        let without = Some(Abilities::new(false, Level::default()));
         assert_eq!((ask(without, 0).unwrap() & HAS_3D, ask(without, 2)), (0, Some(0)));
         assert_eq!(ask(None, 0), None);
     }

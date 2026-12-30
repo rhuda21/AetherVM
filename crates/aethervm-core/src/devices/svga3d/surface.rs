@@ -34,7 +34,7 @@ impl Cuboid {
         }
     }
 
-    fn size(&self) -> [usize; 3] {
+    pub fn size(&self) -> [usize; 3] {
         [0, 1, 2].map(|i| self.end[i] - self.start[i])
     }
 }

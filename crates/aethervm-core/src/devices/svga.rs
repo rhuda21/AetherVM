@@ -7,7 +7,7 @@
 use super::basic_display::{Clock, Layout, MappedBar, Picture, SizeRegisters};
 use super::svga_buffers::{HEADER_SIZE, Header, Queue, Status};
 use super::svga_memory::{self, PAGE, SharedMemory};
-use super::svga3d::{Home, Regions, Renderer, Shown};
+use super::svga3d::{Engine, Home, Regions, Renderer, Shown, dx};
 use super::svga_trace::{Kind, Trace};
 use super::pci::{ConfigSpace, FIXED_PORTS, Msi, PORT_COUNT, PciDevice};
 use super::virtio_gpu::Display;
@@ -122,6 +122,8 @@ const VERSION_3D: u32 = 0x2_0001;
 /// The newer card also takes commands from buffers, which can start anywhere, and keeps objects in
 /// shared memory.
 const NEWER_ABILITIES: u32 = 1 << 24 | 1 << 26 | 1 << 27;
+/// The newest one knows what DirectX 10 and 11 need.
+const ABILITY_DIRECTX_11: u32 = 1 << 28;
 
 // Events
 const ANY_FENCE: u32 = 1 << 0;
@@ -164,6 +166,8 @@ const DESTROY_TARGET: u32 = 1125;
 const BIND_TARGET: u32 = 1126;
 const UPDATE_TARGET: u32 = 1127;
 const SHARED_FENCE: u32 = 1133;
+/// The same as `UPDATE_TARGET`, with more numbers that only matter for two eyes
+const UPDATE_TARGET_2: u32 = 1266;
 const DEFINE_SHARED_64: u32 = 1135;
 const REDEFINE_SHARED_64: u32 = 1136;
 
@@ -211,18 +215,31 @@ pub struct Svga {
     has_complained: bool,
     /// What the guest is told about 3D, or nothing if there is none
     abilities_3d: Vec<u32>,
-    /// Whether it has the newer way to take commands and to use memory
-    is_newer: bool,
+    /// More of it, by numbers. There is no place for these in the ring's memory.
+    more_abilities: Vec<[u32; 2]>,
+    level: Level,
     buffers: Queue,
     shared: SharedMemory,
     /// The surface on the screen, with its side and size
     target: [u32; 3],
     /// Started when the guest uses 3D for the first time
-    renderer: Option<Renderer>,
+    renderer: Option<Box<dyn Engine>>,
     complaints_3d: usize,
     trace: Trace,
     waker: Waker,
     _clock: Clock,
+}
+
+/// Which of VMware's cards with 3D it is like. Each can do what those before it can.
+#[derive(Clone, Copy, Debug, Default, PartialEq, PartialOrd)]
+pub enum Level {
+    /// Has the commands for DirectX 9.
+    #[default]
+    DirectX9,
+    /// Also has a newer way to take commands and to use memory.
+    SharedMemory,
+    /// Is made for DirectX 10 and 11, which it cannot draw with yet.
+    DirectX11,
 }
 
 /// What a guest may ask through VMware's query port before it starts the card. The driver for
@@ -235,10 +252,13 @@ pub struct Abilities {
 }
 
 impl Abilities {
-    pub fn new(has_3d: bool, is_newer: bool) -> Self {
+    pub fn new(has_3d: bool, level: Level) -> Self {
         let (mut more, version_3d) = if has_3d { (ABILITY_3D, VERSION_3D) } else { (0, 0) };
-        if is_newer {
+        if has_3d && level >= Level::SharedMemory {
             more |= NEWER_ABILITIES;
+        }
+        if has_3d && level == Level::DirectX11 {
+            more |= ABILITY_DIRECTX_11;
         }
         Self { card: ABILITY_BITS | more, ring: RING_ABILITY_BITS, version_3d }
     }
@@ -258,13 +278,15 @@ impl Abilities {
 
 impl Svga {
     /// `waker` has the device handle commands and look at the picture. `abilities_3d` comes from
-    /// `svga3d::abilities`, and is empty for a card without 3D. Only one with 3D can be newer.
+    /// `svga3d::abilities`, and is empty for a card without 3D. `more_abilities` comes from
+    /// `svga3d::dx::abilities`. The level only matters for a card with 3D.
     pub fn new(
         display: Box<dyn Display>,
         [for_picture, for_ring]: [Mapper; 2],
         waker: Waker,
         abilities_3d: Vec<u32>,
-        is_newer: bool,
+        more_abilities: Vec<[u32; 2]>,
+        level: Level,
     ) -> windows::core::Result<Self> {
         let mut config = ConfigSpace::new(0x15AD, 0x0405, 0x03_0000);
         // Ports, memory, bus master, no interrupt line
@@ -302,11 +324,12 @@ impl Svga {
             has_driver: false,
             is_rung: false,
             has_complained: false,
-            is_newer: is_newer && !abilities_3d.is_empty(),
+            level: if abilities_3d.is_empty() { Level::DirectX9 } else { level },
             buffers: Queue::default(),
             shared: SharedMemory::default(),
             target: NO_SURFACE,
             abilities_3d,
+            more_abilities,
             renderer: None,
             complaints_3d: 0,
             trace: Trace::start(),
@@ -326,7 +349,7 @@ impl Svga {
     }
 
     pub fn abilities(&self) -> Abilities {
-        Abilities::new(!self.abilities_3d.is_empty(), self.is_newer)
+        Abilities::new(!self.abilities_3d.is_empty(), self.level)
     }
 
     /// Fills in what the ring's memory tells about the card.
@@ -380,21 +403,28 @@ impl Svga {
             SCREEN_COUNT => 1,
             MOST_REGIONS => LARGEST_REGION_ID,
             MOST_PAGES => LARGEST_REGIONS,
-            MOST_FOR_SCREENS if self.is_newer => 2 * PICTURE_SIZE,
-            SHARED_KILOBYTES if self.is_newer => 1 << 20,
-            ABILITY_3D_VALUE if self.is_newer => self.ability_3d(self.registers[register]),
-            MOST_TARGET_WIDTH | MOST_TARGET_HEIGHT if self.is_newer => LARGEST_SCREEN,
-            LARGEST_SHARED if self.is_newer => svga_memory::LARGEST,
+            MOST_FOR_SCREENS if self.is_newer() => 2 * PICTURE_SIZE,
+            SHARED_KILOBYTES if self.is_newer() => 1 << 20,
+            ABILITY_3D_VALUE if self.is_newer() => self.ability_3d(self.registers[register]),
+            MOST_TARGET_WIDTH | MOST_TARGET_HEIGHT if self.is_newer() => LARGEST_SCREEN,
+            LARGEST_SHARED if self.is_newer() => svga_memory::LARGEST,
             MEMORY => LARGEST_REGIONS / 2 * PAGE as u32 + PICTURE_SIZE,
             _ => self.registers.get(register).copied().unwrap_or(0),
         }
+    }
+
+    /// Whether it has the newer way to take commands and to use memory.
+    fn is_newer(&self) -> bool {
+        self.level >= Level::SharedMemory
     }
 
     /// One of the abilities for 3D by its number, or 0 if there is none.
     fn ability_3d(&self, number: u32) -> u32 {
         // Their count and kind come first, and then a number before each.
         let entries = self.abilities_3d.get(2..).unwrap_or(&[]).chunks_exact(2);
-        entries.clone().find(|entry| entry[0] == number).map_or(0, |entry| entry[1])
+        let entry = entries.clone().find(|entry| entry[0] == number);
+        let more = || self.more_abilities.iter().find(|entry| entry[0] == number);
+        entry.map(|entry| entry[1]).or_else(|| more().map(|entry| entry[1])).unwrap_or(0)
     }
 
     fn write_register(&mut self, register: usize, val: u32, mem: &GuestMemory) {
@@ -415,7 +445,7 @@ impl Svga {
                 }
                 self.tell_abilities();
             }
-            BUFFER_LOW if self.is_newer => {
+            BUFFER_LOW if self.is_newer() => {
                 let low = val & !(HEADER_SIZE as u32 - 1);
                 let address = (self.registers[BUFFER_HIGH] as u64) << 32 | low as u64;
                 self.take_buffer(address, val % HEADER_SIZE as u32, mem);
@@ -540,7 +570,7 @@ impl Svga {
                 (self.has_screen, self.target) = (false, NO_SURFACE);
             }
             BIND_TARGET if arg(0) == ONLY_SCREEN => self.target = [arg(1), arg(2), arg(3)],
-            UPDATE_TARGET if arg(0) == ONLY_SCREEN => {
+            UPDATE_TARGET | UPDATE_TARGET_2 if arg(0) == ONLY_SCREEN => {
                 let shown = self.renderer.as_mut().and_then(|renderer| {
                     renderer.part(self.target, [arg(1), arg(2), arg(3), arg(4)])
                 });
@@ -549,7 +579,7 @@ impl Svga {
                 }
                 self.tell_complaints();
             }
-            DESTROY_TARGET | BIND_TARGET | UPDATE_TARGET => {}
+            DESTROY_TARGET | BIND_TARGET | UPDATE_TARGET | UPDATE_TARGET_2 => {}
             _ => return false,
         }
         if !is_fine {
@@ -612,11 +642,18 @@ impl Svga {
         }
     }
 
+    fn make_renderer(&self) -> windows::core::Result<Box<dyn Engine>> {
+        Ok(match self.level {
+            Level::DirectX11 => Box::new(dx::Renderer::new()?),
+            _ => Box::new(Renderer::new()?),
+        })
+    }
+
     /// Runs a command for 3D.
     fn run_3d(&mut self, words: &[u32], mem: &GuestMemory) {
         let mut renderer = match self.renderer.take() {
             Some(renderer) => renderer,
-            None => match Renderer::new() {
+            None => match self.make_renderer() {
                 Ok(renderer) => {
                     println!("[AetherVM] The guest uses 3D on the graphics card.");
                     renderer
@@ -635,7 +672,7 @@ impl Svga {
     }
 
     fn tell_complaints(&mut self) {
-        let complaints = self.renderer.as_mut().map(Renderer::take_complaints);
+        let complaints = self.renderer.as_mut().map(|renderer| renderer.take_complaints());
         for complaint in complaints.unwrap_or_default() {
             self.complain_about_3d(&complaint);
         }
@@ -717,7 +754,7 @@ impl Svga {
             }
             FILL_REGION => self.fill_region(&words[1..], mem),
             _ if COMMANDS_3D.contains(&words[0]) && !self.abilities_3d.is_empty() => {
-                if !(self.is_newer && self.run_shared(words, mem)) {
+                if !(self.is_newer() && self.run_shared(words, mem)) {
                     self.run_3d(words, mem);
                 }
             }
@@ -1109,11 +1146,15 @@ mod tests {
     }
 
     fn card_with(abilities_3d: Vec<u32>) -> (Svga, Seen) {
+        card_like(Level::SharedMemory, abilities_3d, Vec::new())
+    }
+
+    fn card_like(level: Level, abilities_3d: Vec<u32>, more: Vec<[u32; 2]>) -> (Svga, Seen) {
         let seen = Seen::default();
         let waker = Waker::new(&Arc::default(), 0);
         let mappers = [Mapper::for_tests(), Mapper::for_tests()];
         let display = Box::new(Screen(Arc::clone(&seen)));
-        let mut card = Svga::new(display, mappers, waker, abilities_3d, true).unwrap();
+        let mut card = Svga::new(display, mappers, waker, abilities_3d, more, level).unwrap();
         for (number, val) in [(MIN, START), (MAX, END), (NEXT, START), (STOP, START)] {
             card.set_number(number, val);
         }
@@ -1351,13 +1392,31 @@ mod tests {
 
     #[test]
     fn the_usual_card_has_nothing_newer() {
-        let (mut card, _) = card_with(some_3d());
-        card.is_newer = false;
+        let (mut card, _) = card_like(Level::DirectX9, some_3d(), Vec::new());
         let mem = GuestMemory::for_tests(0x10000);
         assert_eq!(get(&mut card, ABILITIES) & NEWER_ABILITIES, 0);
         let header = send_buffer(&mut card, 0, 0, &[SET_FENCE, 5], &mem);
         card.poll(&mem);
         assert_eq!((mem.read_u32(header), card.number(FENCE)), (0, 0));
         assert_eq!(get(&mut card, LARGEST_SHARED), 0);
+    }
+
+    #[test]
+    fn only_the_newest_card_is_for_directx_11() {
+        const CONTEXTS: u32 = 95;
+        for level in [Level::DirectX9, Level::SharedMemory, Level::DirectX11] {
+            let is_newest = level == Level::DirectX11;
+            let more = if is_newest { vec![[CONTEXTS, 1]] } else { Vec::new() };
+            let (mut card, _) = card_like(level, some_3d(), more);
+            let mem = GuestMemory::for_tests(0x1000);
+            assert_eq!(get(&mut card, ABILITIES) & ABILITY_DIRECTX_11 != 0, is_newest);
+            if level == Level::DirectX9 {
+                continue; // It cannot be asked.
+            }
+            set(&mut card, ABILITY_3D_VALUE, CONTEXTS, &mem);
+            assert_eq!(get(&mut card, ABILITY_3D_VALUE), is_newest as u32);
+        }
+        let (mut card, _) = card_like(Level::DirectX11, Vec::new(), Vec::new());
+        assert_eq!(get(&mut card, ABILITIES) & (ABILITY_DIRECTX_11 | NEWER_ABILITIES), 0);
     }
 }

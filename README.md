@@ -299,6 +299,10 @@ newer_vmware = on
 
 It adds no new 3D features yet and has not been tried with Windows.
 
+With `directx` instead of `on`, the guest is also told of DirectX 10 and 11. Its textures and buffers then
+live in Direct3D 11, and can be copied and shown. The guest cannot draw with them yet, so this is slower
+than `on`: Linux still shows its desktop, but draws it on the processor.
+
 ## Known limits
 
 **Android**

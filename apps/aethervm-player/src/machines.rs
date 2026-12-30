@@ -13,7 +13,7 @@ use crate::machine_screen::Screen;
 use crate::manager::start_with_output;
 use aethervm_core::boot::load_linux_bzimage;
 use aethervm_core::devices::cd_drive::CdDrive;
-use aethervm_core::{BootDevice, Exit, Link, NetworkCard, VirtualMachine};
+use aethervm_core::{BootDevice, Exit, Link, NetworkCard, SvgaLevel, VirtualMachine};
 use std::env;
 use std::error::Error;
 use std::fs::{self, File};
@@ -230,8 +230,8 @@ pub struct Config {
     /// and Mesa 25.2 or newer in Linux: with an older one the desktop stays black.
     pub opengl: bool,
     /// Whether VMware's graphics card has the newer way to take commands and use memory. It is not
-    /// finished, so only the file can switch it on.
-    pub newer_vmware: bool,
+    /// finished, so only the file can switch it on. For DirectX 11, no guest can draw yet.
+    pub newer_vmware: SvgaLevel,
 }
 
 impl Default for Config {
@@ -258,7 +258,7 @@ impl Default for Config {
             sound: SoundCard::Virtio,
             gpu: false,
             opengl: false,
-            newer_vmware: false,
+            newer_vmware: SvgaLevel::default(),
         }
     }
 }
@@ -341,7 +341,13 @@ impl Config {
                 "sound" => sound = named(&SOUND_CARDS, value),
                 "gpu" => config.gpu = value == "on",
                 "opengl" => config.opengl = value == "on",
-                "newer_vmware" => config.newer_vmware = value == "on",
+                "newer_vmware" => {
+                    config.newer_vmware = match value {
+                        "on" => SvgaLevel::SharedMemory,
+                        "directx" => SvgaLevel::DirectX11,
+                        _ => SvgaLevel::DirectX9,
+                    }
+                }
                 _ => {}
             }
         }
@@ -385,7 +391,11 @@ impl Config {
         let sound = name_of(&SOUND_CARDS, self.sound);
         let switches = [self.has_disk, self.follow_window, self.stretch, self.gpu, self.opengl];
         let [has_disk, follow, stretch, gpu, opengl] = switches.map(|on| if on { "on" } else { "off" });
-        let newer = if self.newer_vmware { "newer_vmware = on\n" } else { "" };
+        let newer = match self.newer_vmware {
+            SvgaLevel::DirectX9 => "",
+            SvgaLevel::SharedMemory => "newer_vmware = on\n",
+            SvgaLevel::DirectX11 => "newer_vmware = directx\n",
+        };
         format!(
             "start = {start}\nboot_order = {order}\ncores = {cores}\nmemory_mb = {memory_mb}\n\
              disk = {has_disk}\ndisk_gb = {disk_gb}\ndisk_type = {disk_type}\ngraphics = {graphics}\n\
@@ -747,7 +757,7 @@ mod tests {
             sound: SoundCard::Off,
             gpu: true,
             opengl: true,
-            newer_vmware: true,
+            newer_vmware: SvgaLevel::DirectX11,
         };
         assert_eq!(Config::parse(&config.to_text()), config);
         assert_eq!(Config::parse(&Config::default().to_text()), Config::default());

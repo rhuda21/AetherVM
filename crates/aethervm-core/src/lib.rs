@@ -24,6 +24,7 @@ use devices::cd_drive::CdDrive;
 use devices::e1000e::{E1000e, Model};
 use devices::ps2::Ps2Keyboard;
 use devices::svga::Svga;
+pub use devices::svga::Level as SvgaLevel;
 use devices::svga3d;
 use devices::usb_sound::UsbSound;
 use devices::xhci::Xhci;
@@ -409,17 +410,27 @@ impl VirtualMachine {
         &mut self,
         display: Box<dyn Display>,
         has_3d: bool,
-        is_newer: bool,
+        level: SvgaLevel,
     ) -> Result<()> {
         let abilities = if has_3d { svga3d::abilities() } else { Ok(Vec::new()) };
         let abilities = abilities.unwrap_or_else(|e| {
             eprintln!("[AetherVM] No 3D: {e}");
             Vec::new()
         });
+        let (mut level, mut more) = (level, Vec::new());
+        if level == SvgaLevel::DirectX11 && !abilities.is_empty() {
+            match svga3d::dx::abilities() {
+                Ok(entries) => more = entries,
+                Err(e) => {
+                    eprintln!("[AetherVM] No DirectX 11: {e}");
+                    level = SvgaLevel::SharedMemory;
+                }
+            }
+        }
         let queue = Arc::new(WakeQueue::default());
         let waker = Waker::new(&queue, self.pci.device_count());
         let mappers = [self.memory.mapper(), self.memory.mapper()];
-        let card = Svga::new(display, mappers, waker, abilities, is_newer)?;
+        let card = Svga::new(display, mappers, waker, abilities, more, level)?;
         self.clocks.graphics = Some(card.abilities());
         self.clocks.messages = Some(Messages::default());
         if let Err(e) = self.catch_questions() {

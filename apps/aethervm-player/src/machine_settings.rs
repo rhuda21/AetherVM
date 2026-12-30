@@ -1276,6 +1276,7 @@ extern "system" fn settings_proc(window: HWND, message: u32, w: WPARAM, l: LPARA
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aethervm_core::SvgaLevel;
 
     fn page() -> Page {
         Page {
@@ -1369,7 +1370,7 @@ mod tests {
             sound: SoundCard::Off,
             gpu: true,
             opengl: true,
-            newer_vmware: false,
+            newer_vmware: SvgaLevel::default(),
         };
         assert_eq!(page.config, config);
         pick(&mut page, Control::Disc, "No disc");

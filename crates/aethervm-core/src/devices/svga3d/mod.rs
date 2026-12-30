@@ -2,6 +2,7 @@
 //! card runs them through that.
 
 mod device;
+pub mod dx;
 mod surface;
 
 pub use device::abilities;
@@ -93,6 +94,17 @@ pub enum Home {
 pub trait Regions {
     fn read(&self, home: Home, start: usize, bytes: &mut [u8]) -> bool;
     fn write(&self, home: Home, start: usize, bytes: &[u8]) -> bool;
+}
+
+/// What runs the commands
+pub trait Engine: Send {
+    /// Runs a command with a number and what follows it, and gives what should be on the screen.
+    fn run(&mut self, command: u32, args: &[u32], regions: &dyn Regions) -> Option<Shown>;
+    /// A part of a picture for the same place on the screen.
+    fn part(&mut self, from: Place, part: [u32; 4]) -> Option<Shown>;
+    /// Tells the guest what the graphics card has found out, where that is known now.
+    fn answer(&mut self, in_haste: bool, regions: &dyn Regions);
+    fn take_complaints(&mut self) -> Vec<String>;
 }
 
 /// Something to show: `width` pixels for each line, at a place on the screen
@@ -268,6 +280,24 @@ pub struct Renderer {
 
 /// The device is told that several threads may use it, and only one does at a time.
 unsafe impl Send for Renderer {}
+
+impl Engine for Renderer {
+    fn run(&mut self, command: u32, args: &[u32], regions: &dyn Regions) -> Option<Shown> {
+        self.run(command, args, regions)
+    }
+
+    fn part(&mut self, from: Place, part: [u32; 4]) -> Option<Shown> {
+        self.part(from, part)
+    }
+
+    fn answer(&mut self, in_haste: bool, regions: &dyn Regions) {
+        self.answer(in_haste, regions);
+    }
+
+    fn take_complaints(&mut self) -> Vec<String> {
+        self.take_complaints()
+    }
+}
 
 /// The numbers after a command, of which some may be missing.
 struct Args<'a>(&'a [u32]);
@@ -1713,7 +1743,7 @@ mod tests {
     use std::cell::RefCell;
 
     /// One region with some bytes, which are also shared memory
-    struct Memory(RefCell<Vec<u8>>);
+    pub(super) struct Memory(RefCell<Vec<u8>>);
 
     const HOMES: [Home; 2] = [Home::Region(1), Home::Shared(2)];
 
@@ -1738,7 +1768,7 @@ mod tests {
     }
 
     impl Memory {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             Self(RefCell::new(vec![0; 0x10000]))
         }
 
