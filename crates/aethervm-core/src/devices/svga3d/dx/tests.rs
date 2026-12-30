@@ -771,3 +771,259 @@ fn survives_nonsense_in_contexts() {
     }
     assert!(!bench.renderer.take_complaints().is_empty());
 }
+
+/// Where the tests have answers
+const ANSWERS: usize = PLACE + 0x100;
+
+impl Bench {
+    fn define_query(&mut self, id: u32, kind: u32) {
+        self.run(1165, &[id, kind, 0]);
+        self.run(1167, &[id, HOME]);
+        self.run(1168, &[id, ANSWERS as u32 + id * 0x80]);
+    }
+
+    fn count(&mut self, id: u32, draw: impl FnOnce(&mut Self)) {
+        self.run(1169, &[id]);
+        draw(self);
+        self.run(1170, &[id]);
+    }
+
+    fn state(&self, id: u32) -> u32 {
+        u32::from_le_bytes(self.answer(id, 0))
+    }
+
+    fn answer<const N: usize>(&self, id: u32, at: usize) -> [u8; N] {
+        let mut bytes = [0; N];
+        let place = ANSWERS + id as usize * 0x80 + at;
+        assert!(self.memory.read(Home::Shared(HOME), place, &mut bytes));
+        bytes
+    }
+
+    fn number(&self, id: u32) -> u32 {
+        u32::from_le_bytes(self.answer(id, 4))
+    }
+
+    fn large_number(&self, id: u32, index: usize) -> u64 {
+        u64::from_le_bytes(self.answer(id, 4 + index * 8))
+    }
+
+    /// Prepares everything for a green picture.
+    fn prepare_green(&mut self) {
+        self.prepare_drawing();
+        self.use_shaders();
+        self.fill(2, &[255; 8]);
+    }
+}
+
+#[test]
+fn answers_questions() {
+    let Some(mut bench) = Bench::new() else { return };
+    bench.use_context(CONTEXT + 1);
+    bench.prepare_green();
+    bench.use_context(CONTEXT);
+    bench.prepare_green();
+    for (id, kind) in [(0, 0), (1, 7), (2, 4), (3, 3), (4, 2), (5, 1), (6, 1), (7, 4)] {
+        bench.define_query(id, kind);
+        bench.run(1169, &[id]);
+    }
+    bench.run(1170, &[5]);
+    bench.run(DRAW, &[3, 0]);
+    // Things that nobody has asked about
+    bench.renderer.choose_context(Some(CONTEXT + 1));
+    bench.run(DRAW, &[3, 0]);
+    bench.renderer.choose_context(Some(CONTEXT));
+    bench.run(CONVERT_ALL, &[2, 1]);
+    bench.run(DRAW, &[3, 0]);
+    (0..5).for_each(|id| bench.run(1170, &[id]));
+    bench.run(1170, &[6]);
+    bench.count(7, |_| {});
+    assert_eq!(bench.state(0), 0, "not yet");
+    bench.renderer.finish_answers(&bench.memory);
+    assert!((0..8).all(|id| bench.state(id) == 1));
+    assert_eq!((bench.number(0), bench.large_number(1, 0)), (128, 128));
+    assert_eq!((bench.number(2), bench.number(7)), (1, 0));
+    // Vertices, triangles, and pixels
+    assert_eq!((bench.large_number(3, 0), bench.large_number(3, 1)), (6, 2));
+    assert!(bench.large_number(3, 7) >= 128);
+    assert_eq!((bench.large_number(4, 0), bench.answer(4, 12)), (1_000_000_000, [0; 4]));
+    let (before, after) = (bench.large_number(5, 0), bench.large_number(6, 0));
+    assert!(before > 0 && after >= before && after - before < 2_000_000_000, "{before} {after}");
+    // Answers also come without waiting, to the place that was told before.
+    bench.count(0, |bench| bench.run(DRAW, &[3, 0]));
+    bench.run(1212, &[0, HOME, ANSWERS as u32 + 0x400]);
+    assert_eq!((bench.state(0), bench.number(0)), (1, 64));
+    bench.count(1, |bench| bench.run(DRAW, &[3, 0]));
+    for _ in 0..1000 {
+        if bench.state(1) != 0 {
+            break;
+        }
+        unsafe { bench.renderer.device.context.Flush() };
+        bench.renderer.answer(false, &bench.memory);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!((bench.state(1), bench.large_number(1, 0)), (1, 64));
+    // Forgotten ones, unknown ones, and an end without a start
+    bench.run(1169, &[0]);
+    bench.run(1166, &[0]);
+    bench.run(1170, &[0]);
+    bench.define_query(0, 99);
+    bench.count(0, |bench| bench.run(DRAW, &[3, 0]));
+    bench.renderer.finish_answers(&bench.memory);
+    assert_eq!((bench.state(0), bench.renderer.take_complaints().len()), (2, 1));
+    bench.define_query(3, 0);
+    bench.run(1170, &[3]);
+    bench.run(1214, &[CONTEXT]);
+    assert_eq!((bench.state(3), bench.number(3)), (1, 0));
+    bench.run(1169, &[3]);
+    bench.run(1144, &[CONTEXT]);
+    assert!(bench.renderer.active.is_empty() && bench.renderer.queries.is_empty());
+    bench.finish();
+}
+
+#[test]
+fn draws_only_if_wanted() {
+    let Some(mut bench) = Bench::new() else { return };
+    bench.use_context(CONTEXT);
+    bench.prepare_green();
+    for (id, kind) in [(1, 4), (2, 4), (3, 4), (4, 0)] {
+        bench.define_query(id, kind);
+    }
+    let nothing: &[u32] = &[0, 1];
+    let all: &[u32] = &[3, 0];
+    bench.count(1, |bench| bench.run(DRAW, nothing));
+    bench.count(2, |bench| bench.run(DRAW, all));
+    // In several parts
+    for id in [3, 4] {
+        bench.count(id, |bench| {
+            bench.run(DRAW, all);
+            bench.run(CONVERT_ALL, &[2, 1]);
+            bench.fill(2, &[255; 8]);
+            bench.run(DRAW, nothing);
+        });
+    }
+    // Asked again after the guest has the answers
+    for _ in 0..2 {
+        for (id, unwanted, is_drawn) in [
+            (1, 0, false),
+            (1, 1, true),
+            (2, 0, true),
+            (2, 1, false),
+            (3, 0, true),
+            (3, 1, false),
+            (4, 1, false),
+            (NONE, 0, true),
+        ] {
+            bench.run(1172, &[NONE, 0]);
+            bench.clear(4, BLACK);
+            bench.run(1172, &[id, unwanted]);
+            bench.run(DRAW, all);
+            let color = if is_drawn { GREEN } else { [0; 4] };
+            assert_eq!(bench.pixel(4, 4), color, "{id} {unwanted}");
+            bench.clear(4, [0.0, 0.0, 1.0, 1.0]);
+            let color = if is_drawn { BLUE } else { [0; 4] };
+            assert_eq!(bench.pixel(4, 4), color, "clearing {id} {unwanted}");
+        }
+        bench.renderer.finish_answers(&bench.memory);
+    }
+    bench.finish();
+}
+
+#[test]
+fn writes_into_streams_and_draws_from_them() {
+    const STREAM: u64 = 1 << 26;
+    const FOUR_FLOATS: u32 = 25;
+    let Some(mut bench) = Bench::new() else { return };
+    bench.use_context(CONTEXT + 1);
+    bench.prepare_green();
+    bench.use_context(CONTEXT);
+    bench.prepare_green();
+    bench.define(6, 37, STREAM | 1 << 20, [1, 1], [24 * 9, 1, 1]);
+    bench.define_query(1, 5);
+    bench.define_query(2, 6);
+    // Nothing for 8 bytes, and then the position
+    let gap = [0, NONE, 0b11, 0];
+    let position = [0, 0, 0xF, 0];
+    let mut order = vec![7, 2];
+    order.extend(gap.iter().chain(&position));
+    order.resize(2 + 64 * 4, 0);
+    order.extend([24, 0, 0, 0, 0]);
+    bench.run(1204, &order);
+    bench.run(1206, &[7]);
+    bench.run(1173, &[0, 6, 0, 24 * 9]);
+    bench.count(1, |bench| bench.run(DRAW, &[3, 0]));
+    // Goes on after others have drawn
+    bench.renderer.choose_context(Some(CONTEXT + 1));
+    bench.run(DRAW, &[3, 0]);
+    bench.renderer.choose_context(Some(CONTEXT));
+    bench.count(2, |bench| {
+        bench.run(DRAW, &[3, 0]);
+        bench.run(DRAW, &[3, 0]);
+        bench.run(DRAW, &[3, 0]);
+    });
+    bench.renderer.finish_answers(&bench.memory);
+    assert_eq!((bench.large_number(1, 0), bench.large_number(1, 1)), (1, 1));
+    assert_eq!(bench.number(2), 1, "there is no room for the last");
+    bench.run(1206, &[NONE]);
+    bench.run(1173, &[0]);
+    let bytes = bench.contents(6);
+    let triangle = [[-1.0, 1.0, 0.5, 1.0], [3.0, 1.0, 0.5, 1.0], [-1.0, -3.0, 0.5, 1.0]];
+    for (i, vertex) in bytes.chunks_exact(24).enumerate() {
+        assert_eq!(vertex[8..], bytes_of(&triangle[i % 3]), "{i}");
+    }
+    // As many as there are, without saying how many
+    bench.define_query(3, 3);
+    bench.run(1191, &[4, 0, 8, FOUR_FLOATS, 0, 0, 0]);
+    bench.run(1157, &[4]);
+    bench.run(SET_VERTEX_BUFFERS, &[0, 6, 24, 0]);
+    bench.clear(4, BLACK);
+    bench.count(3, |bench| bench.run(1156, &[0]));
+    assert_eq!(bench.pixel(4, 4), GREEN);
+    bench.renderer.finish_answers(&bench.memory);
+    assert_eq!(bench.large_number(3, 0), 9);
+    // One with a shader for geometry, described in shared memory, from the second place on
+    let program = "[maxvertexcount(1)]
+        void geometry(triangle float4 from[3] : SV_Position, inout PointStream<float4_> to) {
+            float4_ point_; point_.at = from[1] * 2; to.Append(point_);
+        }";
+    let program = format!("struct float4_ {{ float4 at : AT; }};{program}");
+    bench.give_shader(6, &program, s!("geometry"), s!("gs_4_0"));
+    let words: Vec<_> = position.iter().flat_map(|word| word.to_le_bytes()).collect();
+    assert!(bench.memory.write(Home::Shared(HOME), PLACE + 0x80, &words));
+    bench.run(1273, &[8, 1, 1, 16, 0, 0, 0, NONE]);
+    bench.run(1275, &[8, HOME, PLACE as u32 + 0x80, 16]);
+    bench.run(1206, &[8]);
+    bench.run(SET_VERTEX_BUFFERS, &[0, 4, 8, 8]);
+    bench.run(1157, &[3]);
+    bench.run(1173, &[0, 6, 32, 24 * 9]);
+    bench.run(DRAW, &[3, 0]);
+    bench.run(1206, &[NONE]);
+    bench.run(1173, &[0]);
+    assert_eq!(bench.contents(6)[32..48], bytes_of(&[6.0, 2.0, 1.0, 2.0]));
+    // Nonsense is refused.
+    bench.run(1273, &[9, u32::MAX, 1, 16, 0, 0, 0, 0]);
+    bench.run(1206, &[9]);
+    bench.run(DRAW, &[3, 0]);
+    assert_eq!(bench.renderer.take_complaints().len(), 1);
+    bench.finish();
+}
+
+#[test]
+fn draws_by_numbers_in_buffers() {
+    const INDIRECT: u64 = 1 << 38;
+    let Some(mut bench) = Bench::new() else { return };
+    bench.use_context(CONTEXT);
+    bench.prepare_green();
+    bench.run(1159, &[4, 89, 32]);
+    bench.define(6, 37, INDIRECT, [1, 1], [64, 1, 1]);
+    let numbers = [9u32, 3, 1, 0, 0, 3, 1, 1, 0, 0];
+    let mut bytes: Vec<_> = numbers.iter().flat_map(|number| number.to_le_bytes()).collect();
+    bytes.resize(64, 0);
+    bench.fill(6, &bytes);
+    for (command, offset) in [(1252, 4), (1251, 20)] {
+        bench.clear(4, BLACK);
+        bench.run(command, &[6, offset]);
+        assert_eq!(bench.pixel(4, 4), GREEN, "{command}");
+    }
+    bench.run(1252, &[NONE, 0]);
+    bench.finish();
+}

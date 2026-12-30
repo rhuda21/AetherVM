@@ -7,6 +7,7 @@ mod blit;
 mod context;
 mod device;
 mod format;
+mod query;
 mod shader;
 mod state;
 mod surface;
@@ -79,6 +80,12 @@ pub struct Renderer {
     view_counts: [usize; STAGE_COUNT],
     /// The kinds of textures that they want in which places
     wanted_views: [Vec<(u32, u32)>; STAGE_COUNT],
+    queries: HashMap<query::Key, query::Query>,
+    /// Those that count now, and those with an end but no answer yet
+    active: Vec<query::Key>,
+    waiting: Vec<query::Key>,
+    /// How often the host's clock ticks each second
+    frequency: Option<u64>,
     unknown: HashSet<u32>,
     complaints: Vec<String>,
 }
@@ -106,7 +113,17 @@ impl Engine for Renderer {
         Some(Shown { left, top, width, pixels: pixels.ok()?, parts })
     }
 
-    fn answer(&mut self, _: bool, _: &dyn Regions) {}
+    fn answer(&mut self, _: bool, regions: &dyn Regions) {
+        if !self.waiting.is_empty() {
+            self.give_answers(false, regions);
+        }
+    }
+
+    fn finish_answers(&mut self, regions: &dyn Regions) {
+        if !self.waiting.is_empty() {
+            self.give_answers(true, regions);
+        }
+    }
 
     fn choose_context(&mut self, id: Option<u32>) {
         self.current = id;
@@ -132,6 +149,10 @@ impl Renderer {
             parts: PartsOfConstants::new(),
             view_counts: [0; STAGE_COUNT],
             wanted_views: Default::default(),
+            queries: HashMap::new(),
+            active: Vec::new(),
+            waiting: Vec::new(),
+            frequency: None,
             unknown: HashSet::new(),
             complaints: Vec::new(),
         })
@@ -722,6 +743,7 @@ impl Renderer {
         is_smooth: bool,
     ) -> Result<()> {
         self.forget_bindings();
+        self.pause_queries();
         let device = &self.device;
         if self.blitter.is_none() {
             self.blitter = Some(Blitter::new(device)?);

@@ -104,6 +104,8 @@ pub trait Engine: Send {
     fn part(&mut self, from: Place, part: [u32; 4]) -> Option<Shown>;
     /// Tells the guest what the graphics card has found out, where that is known now.
     fn answer(&mut self, in_haste: bool, regions: &dyn Regions);
+    /// Tells the guest all answers, and waits for them. After that it hears that the work is done.
+    fn finish_answers(&mut self, _regions: &dyn Regions) {}
     fn take_complaints(&mut self) -> Vec<String>;
     /// Says which context the next commands are for. Those for DirectX 9 say it themselves.
     fn choose_context(&mut self, _id: Option<u32>) {}

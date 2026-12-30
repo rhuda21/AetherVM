@@ -6,7 +6,7 @@ use super::shader::Shader;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
-use windows::Win32::Graphics::Direct3D11::ID3D11InputLayout;
+use windows::Win32::Graphics::Direct3D11::{ID3D11GeometryShader, ID3D11InputLayout};
 
 /// In numbers of 4 bytes
 const SIZE: usize = 2048;
@@ -59,11 +59,14 @@ pub enum Kind {
     Raster = 6,
     Sampler = 7,
     StreamOutput = 8,
+    Query = 9,
     Shader = 10,
 }
 
 /// How many numbers each entry of the tables has
 const ENTRY_SIZES: [usize; 12] = [8, 8, 8, 256, 32, 4, 8, 16, 512, 4, 8, 16];
+/// Instead of a place in a stream
+pub const GO_ON: u32 = u32::MAX;
 /// For one table
 const MOST_ENTRIES: u32 = 0xFFFF - 2;
 
@@ -82,6 +85,7 @@ const NEW_SAMPLERS: u32 = 1 << 15;
 const NEW_CONSTANTS: u32 = 1 << 21;
 pub const NEW_LAYOUT: u32 = 1 << 27;
 pub const NEW_SHADERS: u32 = 1 << 28;
+pub const NEW_STREAMS: u32 = 1 << 29;
 const ALL_STAGES: u32 = (1 << STAGE_COUNT) - 1;
 pub const EVERYTHING: u32 = u32::MAX;
 
@@ -112,6 +116,10 @@ pub struct Context {
     /// What the host has made of shaders and layouts of vertices, or `None` if it could not
     pub shaders: HashMap<u32, Option<Rc<Shader>>>,
     pub layouts: HashMap<u32, Option<ID3D11InputLayout>>,
+    /// For a stream output with a shader
+    pub stream_shaders: HashMap<(u32, u32), Option<ID3D11GeometryShader>>,
+    /// Where the host starts to write into each stream. Afterwards it goes on where it was.
+    pub stream_starts: [u32; STREAMS.end - STREAMS.start],
     pub changes: u32,
 }
 
@@ -162,6 +170,8 @@ impl Context {
             tables: Default::default(),
             shaders: HashMap::new(),
             layouts: HashMap::new(),
+            stream_shaders: HashMap::new(),
+            stream_starts: [GO_ON; STREAMS.end - STREAMS.start],
             changes: EVERYTHING,
         }
     }
@@ -217,9 +227,20 @@ impl Context {
         self.changes |= NEW_SCISSORS;
     }
 
-    pub fn set_streams(&mut self, items: impl Iterator<Item = [u32; 1]>) {
+    /// Each is a surface and where to start in it.
+    pub fn set_streams(&mut self, items: impl Iterator<Item = [u32; 2]>) {
         self.words[STREAMS].fill(NONE);
-        self.fill(STREAMS, 0, items);
+        self.stream_starts.fill(GO_ON);
+        let slots = self.words[STREAMS].iter_mut().zip(&mut self.stream_starts);
+        slots.zip(items).for_each(|((id, start), item)| (*id, *start) = item.into());
+        self.changes |= NEW_STREAMS;
+    }
+
+    /// Lets all queries have their answers in other shared memory.
+    pub fn move_queries(&mut self, home: u32) {
+        const HOME: usize = 2;
+        let entries = self.tables[Kind::Query as usize].entries.values_mut();
+        entries.for_each(|entry| entry[HOME] = home);
     }
 
     pub fn ports(&self) -> impl Iterator<Item = [f32; 6]> + '_ {
@@ -253,6 +274,9 @@ impl Context {
     fn drop_made(&mut self, table: usize, id: u32) {
         if table == Kind::Shader as usize {
             self.shaders.remove(&id);
+            self.stream_shaders.clear();
+        } else if table == Kind::StreamOutput as usize {
+            self.stream_shaders.clear();
         } else if table == Kind::Layout as usize {
             self.layouts.remove(&id);
         }
@@ -334,6 +358,7 @@ impl Context {
         }
         // The shaders are the same there, but maybe some could not be found before.
         self.shaders.retain(|_, made| made.is_some());
+        self.stream_shaders.retain(|_, made| made.is_some());
         self.changes |= NEW_SHADERS;
     }
 
@@ -367,6 +392,9 @@ impl Context {
         (table.entries, table.end) = (HashMap::new(), 0);
         if index == Kind::Shader as usize {
             self.shaders.clear();
+            self.stream_shaders.clear();
+        } else if index == Kind::StreamOutput as usize {
+            self.stream_shaders.clear();
         } else if index == Kind::Layout as usize {
             self.layouts.clear();
         }
@@ -413,7 +441,7 @@ fn changes_by(table: usize) -> u32 {
         5 => NEW_DEPTH,
         6 => NEW_RASTER,
         7 => NEW_SAMPLERS * ALL_STAGES,
-        10 => NEW_SHADERS,
+        8 | 10 => NEW_SHADERS,
         _ => 0,
     }
 }

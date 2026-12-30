@@ -4,6 +4,7 @@ use super::super::{Args, Home, Regions, NONE};
 use super::context::*;
 use super::device::{Plan, Shape};
 use super::format::Format;
+use super::query::Choice;
 use super::shader::{self, Shader};
 use super::state;
 use super::surface::{area, Surface};
@@ -33,6 +34,7 @@ const DRAW: u32 = 1152;
 const DRAW_INDEXED: u32 = 1153;
 const DRAW_INSTANCES: u32 = 1154;
 const DRAW_INDEXED_INSTANCES: u32 = 1155;
+const DRAW_AUTO: u32 = 1156;
 const SET_LAYOUT: u32 = 1157;
 const SET_VERTEX_BUFFERS: u32 = 1158;
 const SET_INDEX_BUFFER: u32 = 1159;
@@ -41,6 +43,13 @@ const SET_TARGETS: u32 = 1161;
 const SET_BLEND: u32 = 1162;
 const SET_DEPTH: u32 = 1163;
 const SET_RASTER: u32 = 1164;
+const DEFINE_QUERY: u32 = 1165;
+const DESTROY_QUERY: u32 = 1166;
+const BIND_QUERY: u32 = 1167;
+const SET_PLACE_OF_ANSWER: u32 = 1168;
+const BEGIN_QUERY: u32 = 1169;
+const END_QUERY: u32 = 1170;
+const GIVE_ANSWER: u32 = 1171;
 const SET_PREDICATE: u32 = 1172;
 const SET_STREAMS: u32 = 1173;
 const SET_PORTS: u32 = 1174;
@@ -65,6 +74,9 @@ const DESTROY_STREAM_OUTPUT: u32 = 1205;
 const SET_STREAM_OUTPUT: u32 = 1206;
 const BIND_TABLE: u32 = 1207;
 const GIVE_TABLE: u32 = 1208;
+const MOVE_QUERY: u32 = 1212;
+const BIND_ALL_QUERIES: u32 = 1213;
+const GIVE_ALL_ANSWERS: u32 = 1214;
 const FENCE: u32 = 1216;
 const BIND_ALL_SHADERS: u32 = 1217;
 const HINT: u32 = 1218;
@@ -73,6 +85,8 @@ const MOVE_CONSTANTS: u32 = 1220;
 const MOVE_CONSTANTS_LAST: u32 = 1225;
 const BIND_ALL_SHADERS_IF: u32 = 1226;
 const GROW_TABLE: u32 = 1237;
+const DRAW_INDEXED_BY_BUFFER: u32 = 1251;
+const DRAW_BY_BUFFER: u32 = 1252;
 const COPY_TABLE: u32 = 1265;
 const SET_SMALLEST_LEVEL: u32 = 1269;
 const DEFINE_DEPTH_VIEW_2: u32 = 1272;
@@ -123,6 +137,7 @@ impl Renderer {
     ) -> Result<bool> {
         match command {
             DEFINE_CONTEXT => {
+                self.forget_queries_of(args.get(0));
                 self.forget_bindings();
                 if self.contexts.len() < MOST_CONTEXTS {
                     self.contexts.insert(args.get(0), Context::new());
@@ -131,6 +146,7 @@ impl Renderer {
                 }
             }
             DESTROY_CONTEXT => {
+                self.forget_queries_of(args.get(0));
                 if self.contexts.remove(&args.get(0)).is_some() {
                     self.forget_bindings();
                 }
@@ -180,6 +196,7 @@ impl Renderer {
                 });
             }
             FENCE => {
+                self.give_answers(true, regions);
                 let [low, high, home, offset] = args.take(0);
                 let fence = (low as u64 | (high as u64) << 32).to_le_bytes();
                 if !regions.write(Home::Shared(home), offset as usize, &fence) {
@@ -203,7 +220,7 @@ impl Renderer {
                 };
                 if let Some(surface) = self.surfaces.get_mut(&view[0]) {
                     let view = surface.target_view(&self.device, &view)?;
-                    unsafe { self.device.context.ClearRenderTargetView(&view, &color) };
+                    self.if_wanted(|host| unsafe { host.ClearRenderTargetView(&view, &color) });
                 }
             }
             CLEAR_DEPTH => {
@@ -214,8 +231,10 @@ impl Renderer {
                 let Some(view) = self.described(Kind::DepthView, id) else { return Ok(true) };
                 if let Some(surface) = self.surfaces.get_mut(&view[0]) {
                     let view = surface.depth_view(&self.device, &view)?;
-                    let (context, depth) = (&self.device.context, f32::from_bits(depth));
-                    unsafe { context.ClearDepthStencilView(&view, what, depth, stencil) };
+                    let depth = f32::from_bits(depth);
+                    self.if_wanted(|host| unsafe {
+                        host.ClearDepthStencilView(&view, what, depth, stencil);
+                    });
                 }
             }
             MAKE_LEVELS => {
@@ -223,12 +242,68 @@ impl Renderer {
                     self.make_levels(&view)?;
                 }
             }
-            DRAW | DRAW_INDEXED | DRAW_INSTANCES | DRAW_INDEXED_INSTANCES => {
+            DRAW | DRAW_INDEXED | DRAW_INSTANCES | DRAW_INDEXED_INSTANCES | DRAW_AUTO
+            | DRAW_INDEXED_BY_BUFFER | DRAW_BY_BUFFER => {
                 self.draw_vertices(command, args, regions)?;
             }
+            DEFINE_QUERY..=GIVE_ANSWER | MOVE_QUERY => {
+                let Some(context) = self.current else { return Ok(true) };
+                self.run_query(command, (context, args.get(0)), args, regions)?;
+            }
+            BIND_ALL_QUERIES => {
+                // Answers still go to the place before.
+                self.give_answers(true, regions);
+                let [id, home] = args.take(0);
+                self.change(id, |context| {
+                    context.move_queries(home);
+                    true
+                });
+            }
+            GIVE_ALL_ANSWERS => self.give_answers(true, regions),
             _ => return Ok(self.change_drawing(command, args)),
         }
         Ok(true)
+    }
+
+    fn run_query(
+        &mut self,
+        command: u32,
+        key: (u32, u32),
+        args: &Args,
+        regions: &dyn Regions,
+    ) -> Result<()> {
+        if [BIND_QUERY, SET_PLACE_OF_ANSWER, MOVE_QUERY, GIVE_ANSWER].contains(&command) {
+            // Answers still go to the place before.
+            self.give_answers(true, regions);
+        }
+        let Some(context) = self.contexts.get_mut(&key.0) else { return Ok(()) };
+        let Some(entry) = context.entry_mut(Kind::Query, key.1) else {
+            if command == DEFINE_QUERY {
+                let [kind, flags] = args.take(1);
+                let entry = [kind & 0xFF, flags, NONE, 0];
+                self.change(key.0, |context| context.describe(Kind::Query, key.1, &[&entry]));
+            }
+            return Ok(());
+        };
+        let kind = entry[0] & 0xFF;
+        match command {
+            DEFINE_QUERY => {
+                let [kind, flags] = args.take(1);
+                entry.copy_from_slice(&[kind & 0xFF, flags, NONE, 0]);
+                self.forget_query(key);
+            }
+            DESTROY_QUERY => {
+                context.forget(Kind::Query, key.1);
+                self.forget_query(key);
+            }
+            BIND_QUERY => entry[2] = args.get(1),
+            SET_PLACE_OF_ANSWER => entry[3] = args.get(1),
+            MOVE_QUERY => entry[2..].copy_from_slice(&args.take::<2>(1)),
+            BEGIN_QUERY => self.begin_query(key, kind),
+            END_QUERY => self.end_query(key, kind, regions)?,
+            _ => {}
+        }
+        Ok(())
     }
 
     /// Changes a context, and complains if that fails.
@@ -299,8 +374,8 @@ impl Renderer {
                 }
             }
             DESTROY_STREAM_OUTPUT => context.forget(Kind::StreamOutput, id),
-            SET_STREAM_OUTPUT => context.set(STREAM_OUTPUT, id, 0),
-            SET_STREAMS => context.set_streams(args.groups(1).map(|[id, _, _]| [id])),
+            SET_STREAM_OUTPUT => context.set(STREAM_OUTPUT, id, NEW_SHADERS),
+            SET_STREAMS => context.set_streams(args.groups(1).map(|[id, start, _]| [id, start])),
             SET_PREDICATE => {
                 context.set(PREDICATE, id, 0);
                 context.set(PREDICATE + 1, args.get(1), 0);
@@ -393,17 +468,53 @@ impl Renderer {
         if !self.prepare(regions) {
             return Ok(());
         }
-        let context = &self.device.context;
         let [a, b, c, d, e] = args.take(0);
-        unsafe {
+        let numbers = match command {
+            DRAW_INDEXED_BY_BUFFER | DRAW_BY_BUFFER => {
+                let Some(surface) = self.surfaces.get_mut(&a) else { return Ok(()) };
+                Some(buffer(&surface.object(&self.device)?).ok_or(E_INVALIDARG)?)
+            }
+            _ => None,
+        };
+        self.if_wanted(|context| unsafe {
             match command {
                 DRAW => context.Draw(a, b),
                 DRAW_INDEXED => context.DrawIndexed(a, b, c as i32),
                 DRAW_INSTANCES => context.DrawInstanced(a, b, c, d),
-                _ => context.DrawIndexedInstanced(a, b, c, d as i32, e),
+                DRAW_INDEXED_INSTANCES => context.DrawIndexedInstanced(a, b, c, d as i32, e),
+                DRAW_AUTO => context.DrawAuto(),
+                DRAW_BY_BUFFER => context.DrawInstancedIndirect(numbers.as_ref(), b),
+                _ => context.DrawIndexedInstancedIndirect(numbers.as_ref(), b),
+            }
+        });
+        Ok(())
+    }
+
+    /// Draws or clears, unless the current context wants that to depend on something else.
+    fn if_wanted(&mut self, draw: impl FnOnce(&ID3D11DeviceContext1)) {
+        let choice = self.choice();
+        let host = &self.device.context;
+        match &choice {
+            Choice::Skip => {}
+            Choice::Draw => draw(host),
+            Choice::Ask(predicate, unwanted) => {
+                unsafe { host.SetPredication(predicate, *unwanted) };
+                draw(host);
+                // Copies must not depend on it.
+                unsafe { host.SetPredication(None, false) };
             }
         }
-        Ok(())
+    }
+
+    fn choice(&mut self) -> Choice {
+        let Some(id) = self.current else { return Choice::Draw };
+        let Some(context) = self.contexts.remove(&id) else { return Choice::Draw };
+        let choice = match context.get(PREDICATE) {
+            NONE => Choice::Draw,
+            _ => self.choose(&context, id),
+        };
+        self.contexts.insert(id, context);
+        choice
     }
 
     /// Tells the graphics card what has changed in the current context. Returns whether there is
@@ -419,6 +530,7 @@ impl Renderer {
         self.applied = Some(id);
         self.apply(&mut context, changes, regions);
         self.contexts.insert(id, context);
+        self.count_for(id);
         true
     }
 
@@ -490,7 +602,11 @@ impl Renderer {
             let layout = self.layout(context);
             unsafe { host.IASetInputLayout(layout.as_ref()) };
         }
-        if has(NEW_VERTICES) {
+        if has(NEW_STREAMS) {
+            self.apply_streams(context);
+        }
+        // The host takes buffers away that it writes into.
+        if has(NEW_VERTICES | NEW_STREAMS) {
             self.apply_vertex_buffers(context);
         }
         if has(NEW_INDICES) {
@@ -545,11 +661,21 @@ impl Renderer {
             }
             shader
         });
-        let host = &self.device.context;
         let [vertices, pixels, geometry] = &shaders;
+        // Without one for geometry, that for vertices can write into streams.
+        let last = geometry.as_ref().map(|shader| (2, shader));
+        let last = last.or(vertices.as_ref().map(|shader| (0, shader)));
+        let geometry = match last {
+            Some((stage, shader)) if context.get(STREAM_OUTPUT) != NONE => {
+                self.stream_shader(context, stage, shader, regions)
+            }
+            _ => None,
+        };
+        let plain = shaders[2].as_ref().and_then(|shader| shader.object.cast().ok());
+        let geometry = geometry.or(plain);
+        let host = &self.device.context;
         let vertices = vertices.as_ref().and_then(|shader| shader.object.cast().ok());
         let pixels = pixels.as_ref().and_then(|shader| shader.object.cast().ok());
-        let geometry = geometry.as_ref().and_then(|shader| shader.object.cast().ok());
         unsafe {
             host.VSSetShader::<Option<&ID3D11VertexShader>>(vertices.as_ref(), None);
             host.PSSetShader::<Option<&ID3D11PixelShader>>(pixels.as_ref(), None);
@@ -579,6 +705,59 @@ impl Renderer {
         let made = self.take(&format!("shader {id}"), made).map(std::rc::Rc::new);
         context.shaders.insert(id, made.clone());
         made.filter(|shader| shader.stage() == stage)
+    }
+
+    /// Gives a shader for geometry that also writes into streams.
+    fn stream_shader(
+        &mut self,
+        context: &mut Context,
+        stage: usize,
+        shader: &Shader,
+        regions: &dyn Regions,
+    ) -> Option<ID3D11GeometryShader> {
+        const MOST: usize = 512;
+        // Where things are in the table
+        const STRIDES: usize = 257;
+        const SHOWN: usize = 261;
+        const HOME: usize = 263;
+        const HAS_HOME: usize = 265;
+        let id = context.get(STREAM_OUTPUT);
+        let key = (id, context.shader(stage));
+        if let Some(made) = context.stream_shaders.get(&key) {
+            return made.clone();
+        }
+        let entry = context.entry(Kind::StreamOutput, id)?;
+        let count = (entry[0] as usize).min(MOST);
+        let parts = if entry[HAS_HOME] & 0xFF != 0 {
+            read_words(regions, entry[HOME], entry[HOME + 1] as usize, count * 4)
+        } else {
+            entry[1..STRIDES].get(..count * 4).map(|parts| parts.to_vec())
+        };
+        let made = parts.ok_or(E_INVALIDARG.into()).and_then(|parts| {
+            let parts: Vec<[u32; 4]> =
+                parts.chunks_exact(4).map(|part| std::array::from_fn(|i| part[i])).collect();
+            let last = parts.iter().map(|part| part[0] as usize).max().unwrap_or(0);
+            let strides = entry[STRIDES..SHOWN].get(..=last).ok_or(E_INVALIDARG)?;
+            shader.with_streams(&self.device, &parts, strides, entry[SHOWN])
+        });
+        let made = self.take(&format!("stream output {id}"), made);
+        context.stream_shaders.insert(key, made.clone());
+        made
+    }
+
+    fn apply_streams(&mut self, context: &mut Context) {
+        let mut buffers = [const { None }; STREAMS.end - STREAMS.start];
+        for (buffer, at) in buffers.iter_mut().zip(STREAMS) {
+            let id = context.get(at);
+            *buffer = self.buffer_of(id, D3D11_BIND_STREAM_OUTPUT);
+            if let Some(surface) = self.surfaces.get_mut(&id).filter(|_| buffer.is_some()) {
+                // What is known of its contents is wrong from now on.
+                _ = surface.target(&self.device);
+            }
+        }
+        let starts = std::mem::replace(&mut context.stream_starts, [GO_ON; 4]);
+        let (count, starts) = (buffers.len() as u32, Some(starts.as_ptr()));
+        unsafe { self.device.context.SOSetTargets(count, Some(buffers.as_ptr()), starts) };
     }
 
     fn layout(&mut self, context: &mut Context) -> Option<ID3D11InputLayout> {

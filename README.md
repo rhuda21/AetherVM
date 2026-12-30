@@ -301,7 +301,8 @@ It adds no new 3D features yet and has not been tried with Windows.
 
 With `directx` instead of `on`, the guest is also told of DirectX 10 and 11. Its textures and buffers then
 live in Direct3D 11, and are drawn into with the guest's own shaders. Linux gets OpenGL 3.3 this way.
-Queries, stream output, tessellation and compute shaders are still missing, so some programs will not work.
+Tessellation and compute shaders are still missing, so some programs will not work. Browsers have WebGL 1 but
+not WebGL 2 on the graphics card.
 
 ## Known limits
 

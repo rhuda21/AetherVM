@@ -3,7 +3,7 @@
 //! few more instructions, which are replaced.
 
 use super::device::Device;
-use windows::core::{Interface, Result};
+use windows::core::{s, Interface, Result, PCSTR};
 use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG};
 use windows::Win32::Graphics::Direct3D11::*;
 
@@ -73,6 +73,9 @@ pub struct Shader {
     pub object: ID3D11DeviceChild,
     /// Which kinds of textures it wants in which places, by Direct3D's numbers for instructions
     pub views: Vec<(u32, u32)>,
+    /// To make another from it that also writes into streams
+    code: Vec<u8>,
+    outputs: Vec<Value>,
 }
 
 /// How many words something takes that an instruction works with
@@ -157,6 +160,20 @@ fn name_of(meaning: u32) -> Option<&'static str> {
         "SV_SampleIndex",
     ];
     NAMES.get((meaning as usize).checked_sub(1)?).copied()
+}
+
+/// The same names, but with an end that Direct3D can find
+fn name_for_streams(name: &str) -> Option<PCSTR> {
+    const NAMES: [(&str, PCSTR); 7] = [
+        ("V", s!("V")),
+        ("SV_Position", s!("SV_Position")),
+        ("SV_ClipDistance", s!("SV_ClipDistance")),
+        ("SV_CullDistance", s!("SV_CullDistance")),
+        ("SV_RenderTargetArrayIndex", s!("SV_RenderTargetArrayIndex")),
+        ("SV_ViewportArrayIndex", s!("SV_ViewportArrayIndex")),
+        ("SV_PrimitiveID", s!("SV_PrimitiveID")),
+    ];
+    NAMES.iter().find(|names| names.0 == name).map(|names| names.1)
 }
 
 /// Reads what a declaration says about a value. `words` are those after the first.
@@ -415,7 +432,51 @@ impl Shader {
                 }
             }
         };
-        Ok(Self { kind: program.kind, object, views: program.views })
+        let Program { kind, views, outputs, .. } = program;
+        Ok(Self { kind, object, views, code, outputs })
+    }
+
+    /// Makes a shader that also writes into streams what this one gives. `parts` are the guest's
+    /// words for each value: the stream's buffer, the register, a mask, and the stream.
+    pub fn with_streams(
+        &self,
+        device: &Device,
+        parts: &[[u32; 4]],
+        strides: &[u32],
+        shown: u32,
+    ) -> Result<ID3D11GeometryShader> {
+        let part = |&[slot, register, mask, stream]: &[u32; 4]| {
+            let mask = mask & 0xF;
+            let mut entry = D3D11_SO_DECLARATION_ENTRY {
+                Stream: stream,
+                ComponentCount: mask.count_ones() as u8,
+                OutputSlot: slot as u8,
+                ..Default::default()
+            };
+            // Without a name it is a gap.
+            if register != NO_REGISTER {
+                let is_it = |value: &&Value| value.register == register && value.mask & mask != 0;
+                let value = self.outputs.iter().find(is_it)?;
+                entry.SemanticName = name_for_streams(value.name)?;
+                entry.SemanticIndex = value.index;
+                entry.StartComponent = mask.trailing_zeros() as u8;
+            }
+            Some(entry)
+        };
+        let entries: Option<Vec<_>> = parts.iter().map(part).collect();
+        let entries = entries.ok_or(E_INVALIDARG)?;
+        let mut made = None;
+        unsafe {
+            device.device.CreateGeometryShaderWithStreamOutput(
+                &self.code,
+                Some(&entries),
+                Some(strides),
+                shown,
+                None,
+                Some(&mut made),
+            )?;
+        }
+        Ok(made.ok_or(E_FAIL)?)
     }
 
     /// Which kind of shader it is, counted like the guest does from 0.
@@ -441,7 +502,7 @@ pub fn layout(device: &Device, entry: &[u32]) -> Result<ID3D11InputLayout> {
         let format = super::format::Format::of(number).ok_or(E_INVALIDARG)?;
         let is_for_each = class != 0;
         elements.push(D3D11_INPUT_ELEMENT_DESC {
-            SemanticName: windows::core::s!("A"),
+            SemanticName: s!("A"),
             SemanticIndex: register,
             Format: format.view,
             InputSlot: slot,
@@ -461,7 +522,6 @@ pub fn layout(device: &Device, entry: &[u32]) -> Result<ID3D11InputLayout> {
 pub mod tests {
     use super::super::blit::compile;
     use super::*;
-    use windows::core::{s, PCSTR};
     use windows::Win32::Graphics::Direct3D::Fxc::D3DDisassemble;
 
     fn words_of(bytes: &[u8]) -> Vec<u32> {

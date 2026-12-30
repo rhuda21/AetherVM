@@ -75,6 +75,7 @@ const ABILITY_3D_VALUE: usize = 52;
 const MOST_TARGET_WIDTH: usize = 55;
 const MOST_TARGET_HEIGHT: usize = 56;
 const LARGEST_SHARED: usize = 57;
+const SECOND_ABILITIES: usize = 59;
 const REGISTER_COUNT: usize = 85;
 
 const ENABLED: u32 = 1 << 0;
@@ -122,8 +123,10 @@ const VERSION_3D: u32 = 0x2_0001;
 /// The newer card also takes commands from buffers, which can start anywhere, and keeps objects in
 /// shared memory.
 const NEWER_ABILITIES: u32 = 1 << 24 | 1 << 26 | 1 << 27;
-/// The newest one knows what DirectX 10 and 11 need.
-const ABILITY_DIRECTX_11: u32 = 1 << 28;
+/// The newest one knows what DirectX 10 and 11 need, and has a second register with abilities.
+const ABILITY_DIRECTX_11: u32 = 1 << 28 | 1 << 31;
+/// What is in that: copies within a surface, and surfaces for DirectX 10.1
+const SECOND_ABILITY_BITS: u32 = 1 << 1 | 1 << 2;
 
 // Events
 const ANY_FENCE: u32 = 1 << 0;
@@ -249,6 +252,7 @@ pub enum Level {
 #[derive(Clone, Copy)]
 pub struct Abilities {
     card: u32,
+    second: u32,
     ring: u32,
     version_3d: u32,
 }
@@ -259,10 +263,12 @@ impl Abilities {
         if has_3d && level >= Level::SharedMemory {
             more |= NEWER_ABILITIES;
         }
+        let mut second = 0;
         if has_3d && level == Level::DirectX11 {
             more |= ABILITY_DIRECTX_11;
+            second = SECOND_ABILITY_BITS;
         }
-        Self { card: ABILITY_BITS | more, ring: RING_ABILITY_BITS, version_3d }
+        Self { card: ABILITY_BITS | more, second, ring: RING_ABILITY_BITS, version_3d }
     }
 
     /// The answer to a question of the given kind, or `None` if it is unknown.
@@ -272,7 +278,7 @@ impl Abilities {
             0 => Some(self.card),
             1 => Some(self.ring),
             2 => Some(self.version_3d),
-            MORE_ABILITIES => Some(0),
+            MORE_ABILITIES => Some(self.second),
             _ => None,
         }
     }
@@ -399,6 +405,7 @@ impl Svga {
             PICTURE_MEMORY => PICTURE_SIZE,
             PICTURE_BYTES => self.line().saturating_mul(self.size().1).min(PICTURE_SIZE),
             ABILITIES => self.abilities().card,
+            SECOND_ABILITIES => self.abilities().second,
             RING_START => self.ring.address(&self.config),
             RING_BYTES => RING_SIZE,
             BUSY => self.is_rung as u32,
@@ -566,6 +573,7 @@ impl Svga {
             DESTROY_SHARED => self.shared.remove(arg(0)),
             SHARED_TABLE_CHANGED => is_fine = self.shared.update(arg(0), mem),
             SHARED_FENCE => {
+                self.finish_answers(mem);
                 let (id, at, mut fence) = (arg(1), arg(2) as usize, arg(0).to_le_bytes());
                 is_fine = self.shared.move_bytes(id, at, &mut fence, true, mem);
             }
@@ -643,6 +651,14 @@ impl Svga {
     fn answer_queries(&mut self, mem: &GuestMemory) {
         if let Some(mut renderer) = self.renderer.take() {
             renderer.answer(false, &Reach { card: self, mem });
+            self.renderer = Some(renderer);
+        }
+    }
+
+    /// Before the guest hears that its work is done, it must have all answers.
+    fn finish_answers(&mut self, mem: &GuestMemory) {
+        if let Some(mut renderer) = self.renderer.take() {
+            renderer.finish_answers(&Reach { card: self, mem });
             self.renderer = Some(renderer);
         }
     }
@@ -729,7 +745,10 @@ impl Svga {
             UPDATE | UPDATE_VERBOSE => {
                 self.update([arg(0), arg(1), arg(2), arg(3)].map(|val| val as usize));
             }
-            SET_FENCE => self.set_fence(arg(0)),
+            SET_FENCE => {
+                self.finish_answers(mem);
+                self.set_fence(arg(0));
+            }
             DEFINE_SCREEN => {
                 self.make_screen(arg(1), (arg(3), arg(4)));
             }
@@ -1416,6 +1435,7 @@ mod tests {
             let (mut card, _) = card_like(level, some_3d(), more);
             let mem = GuestMemory::for_tests(0x1000);
             assert_eq!(get(&mut card, ABILITIES) & ABILITY_DIRECTX_11 != 0, is_newest);
+            assert_eq!(get(&mut card, SECOND_ABILITIES) != 0, is_newest);
             if level == Level::DirectX9 {
                 continue; // It cannot be asked.
             }

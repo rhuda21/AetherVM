@@ -296,6 +296,17 @@ pub fn abilities() -> Result<Vec<[u32; 2]>> {
     let device = Device::new()?;
     let mut entries = vec![[CONTEXTS, 1], [VERTEX_BUFFERS, 32], [CONSTANT_BUFFERS, 14]];
     let buffer = Format::of(BUFFER).map(|format| (BUFFER, format));
+    // DirectX 10.1, and several samples for each pixel
+    const NEWER: u32 = 244;
+    const SAMPLES: [(u32, u32); 2] = [(245, 2), (246, 4)];
+    const ALL_QUALITIES: u32 = 247;
+    entries.extend([[NEWER, 1], [ALL_QUALITIES, 1]]);
+    for (entry, count) in SAMPLES {
+        let kinds = [DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_D24_UNORM_S8_UINT].map(|format| {
+            unsafe { device.device.CheckMultisampleQualityLevels(format, count) }.unwrap_or(0)
+        });
+        entries.push([entry, kinds.iter().all(|&kinds| kinds > 0) as u32]);
+    }
     for (number, format) in Format::all().chain(buffer) {
         if let Some(entry) = entry_of(number) {
             entries.push([entry, format_abilities(&device, &format)]);
