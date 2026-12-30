@@ -8,7 +8,7 @@ It also has a second window, in the style of VirtualBox, for virtual machines th
 AetherVM is its own virtual machine monitor. It is not based on QEMU or VirtualBox: it runs guests
 through the Windows Hypervisor Platform and emulates the devices itself.
 
-> **Status:** a private project in active development. Android is the main focus and works day to
+> **Status:** in active development. Android is the main focus and works day to
 > day. Linux machines work well, and Windows machines are newer and less tested. See
 > [Known limits](#known-limits).
 
