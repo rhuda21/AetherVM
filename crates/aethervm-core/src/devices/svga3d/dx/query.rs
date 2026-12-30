@@ -113,7 +113,7 @@ fn read(device: &Device, query: &ID3D11Query, size: u32, hurries: bool) -> Resul
 }
 
 /// Waits for the host's answer.
-fn wait(device: &Device, query: &ID3D11Query, size: u32) -> Result<[u64; LONGEST]> {
+pub(super) fn wait(device: &Device, query: &ID3D11Query, size: u32) -> Result<[u64; LONGEST]> {
     const PATIENCE: Duration = Duration::from_secs(2);
     let start = Instant::now();
     loop {

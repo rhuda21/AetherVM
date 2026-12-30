@@ -4,7 +4,7 @@
 //! composes that one's contents, turned, into the visible window. All of that stays on the GPU.
 
 use crate::rotation::Rotation;
-use aethervm_core::devices::virtio_gpu::GpuScreen;
+use aethervm_core::devices::virtio_gpu::{CardScreen, GpuScreen};
 use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::{BOOL, COLORREF, E_FAIL, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::DirectComposition::*;
@@ -97,6 +97,66 @@ impl GpuView {
             self.visual.SetTransform2(&transform)?;
             self.device.cast::<IDCompositionDevice2>()?.Commit()
         }
+    }
+}
+
+/// Shows the pictures of VMware's graphics card, straight from the host's.
+pub struct CardView {
+    screen: CardScreen,
+    device: IDCompositionDesktopDevice,
+    visual: IDCompositionVisual2,
+    target: IDCompositionTarget,
+}
+
+impl CardView {
+    /// Prepares to show `screen` in `window`, which must belong to the calling thread.
+    pub fn new(window: HWND, screen: CardScreen) -> Result<Self> {
+        unsafe {
+            let device: IDCompositionDesktopDevice =
+                DCompositionCreateDevice2(None::<&IUnknown>)?;
+            let target = device.CreateTargetForHwnd(window, true)?;
+            let visual = device.CreateVisual()?;
+            visual.SetContent(&screen.content())?;
+            Ok(Self { screen, device, visual, target })
+        }
+    }
+
+    /// Shows the pictures, which have this size, in `area`.
+    pub fn show(&self, area: Area, size: (u32, u32)) -> Result<()> {
+        let is_scaled = (area.width as u32, area.height as u32) != size;
+        let transform = Matrix3x2 {
+            M11: area.width as f32 / size.0 as f32,
+            M12: 0.0,
+            M21: 0.0,
+            M22: area.height as f32 / size.1 as f32,
+            M31: area.x as f32,
+            M32: area.y as f32,
+        };
+        unsafe {
+            self.visual.SetBitmapInterpolationMode(if is_scaled {
+                DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR
+            } else {
+                DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR
+            })?;
+            self.visual.SetTransform2(&transform)?;
+            self.target.SetRoot(&self.visual)?;
+            self.commit()
+        }
+    }
+
+    /// Uncovers the window.
+    pub fn hide(&self) -> Result<()> {
+        unsafe { self.target.SetRoot(None)? };
+        self.commit()
+    }
+
+    fn commit(&self) -> Result<()> {
+        unsafe { self.device.cast::<IDCompositionDevice2>()?.Commit() }
+    }
+
+    /// The size and pixels of what is shown
+    pub fn copy(&self) -> Option<((u32, u32), Vec<u8>)> {
+        self.screen.copy()
     }
 }
 

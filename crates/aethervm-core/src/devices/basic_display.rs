@@ -4,7 +4,7 @@
 
 use super::edid;
 use super::pci::{ConfigSpace, Msi, PciDevice};
-use super::virtio_gpu::Display;
+use super::virtio_gpu::{CardScreen, Display};
 use crate::memory::{GuestMemory, HostMemory, Mapper};
 use crate::wake::Waker;
 use std::ops::Range;
@@ -87,11 +87,36 @@ pub(super) struct Picture {
     size: (u32, u32),
     pixels: Vec<u8>,
     changed: Range<usize>,
+    /// Whether the graphics card has something newer than `pixels`
+    is_on_card: bool,
+    /// The size of what the display was told to show from there
+    told: Option<(u32, u32)>,
 }
 
 impl Picture {
     pub fn new(display: Box<dyn Display>) -> Self {
-        Self { display, size: (0, 0), pixels: Vec::new(), changed: 0..0 }
+        Self {
+            display,
+            size: (0, 0),
+            pixels: Vec::new(),
+            changed: 0..0,
+            is_on_card: false,
+            told: None,
+        }
+    }
+
+    /// Whether the display can show pictures from the graphics card.
+    pub fn offer(&mut self, screen: CardScreen) -> bool {
+        self.display.use_card_screen(screen)
+    }
+
+    /// Says that the graphics card has all of the picture. That ends when anything is changed here.
+    pub fn use_card(&mut self) {
+        (self.is_on_card, self.changed) = (true, 0..0);
+    }
+
+    pub fn is_on_card(&self) -> bool {
+        self.is_on_card
     }
 
     /// The size that the user wants.
@@ -135,6 +160,9 @@ impl Picture {
     /// Takes over whatever is different in `memory`.
     pub fn follow(&mut self, memory: &HostMemory, layout: Layout) {
         self.resize(layout.size);
+        if self.is_on_card {
+            self.changed = 0..layout.size.1 as usize;
+        }
         let mut now = vec![0; layout.size.0 as usize * 4];
         for y in 0..layout.size.1 as usize {
             memory.read(layout.start + y * layout.line, &mut now);
@@ -146,12 +174,25 @@ impl Picture {
 
     /// Shows what has changed.
     pub fn show(&mut self) {
-        let changed = std::mem::take(&mut self.changed);
+        let mut changed = std::mem::take(&mut self.changed);
         let (width, height) = self.size;
+        if self.is_on_card {
+            if changed.is_empty() {
+                if self.told != Some(self.size) {
+                    self.told = Some(self.size);
+                    self.display.show_card_screen(self.told);
+                }
+                return;
+            }
+            (self.is_on_card, changed) = (false, 0..height as usize);
+        }
         if changed == (0..height as usize) && height > 0 {
             self.display.present(width, height, &self.pixels);
         } else if !changed.is_empty() {
             self.display.present_rows(width, height, &self.pixels, changed);
+        }
+        if self.told.take().is_some() {
+            self.display.show_card_screen(None);
         }
     }
 }
@@ -363,6 +404,36 @@ mod tests {
         fn present_rows(&mut self, width: u32, height: u32, _: &[u8], changed: Range<usize>) {
             self.0.lock().unwrap().push((width, height, changed));
         }
+    }
+
+    #[test]
+    fn changes_between_the_card_and_memory() {
+        struct Told(Arc<Mutex<Vec<String>>>);
+        impl Display for Told {
+            fn size(&self) -> (u32, u32) {
+                (4, 2)
+            }
+            fn present(&mut self, _: u32, _: u32, pixels: &[u8]) {
+                self.0.lock().unwrap().push(format!("all {}", pixels[0]));
+            }
+            fn show_card_screen(&mut self, size: Option<(u32, u32)>) {
+                self.0.lock().unwrap().push(format!("{size:?}"));
+            }
+        }
+        let told = Arc::default();
+        let mut picture = Picture::new(Box::new(Told(Arc::clone(&told))));
+        let take = || std::mem::take(&mut *told.lock().unwrap());
+        picture.resize((4, 2));
+        picture.use_card();
+        picture.show();
+        picture.use_card();
+        picture.show();
+        assert_eq!(take(), ["Some((4, 2))"]);
+        // Memory looks as it did before the card took over, but the window does not.
+        let memory = HostMemory::new(4096).unwrap();
+        picture.follow(&memory, Layout { size: (4, 2), line: 16, start: 0 });
+        picture.show();
+        assert_eq!((take(), picture.is_on_card()), (vec!["all 0".into(), "None".into()], false));
     }
 
     #[test]

@@ -5,7 +5,7 @@ use crate::androids;
 use crate::controls;
 use crate::file_dialog;
 use crate::fluent;
-use crate::gpu_view::{Area, GpuView};
+use crate::gpu_view::{Area, CardView, GpuView};
 use crate::key_map::pc_key;
 use crate::machine_bar::{self, Action};
 use crate::machine_settings::{self, Section, Subject};
@@ -16,7 +16,7 @@ use crate::screenshot;
 use crate::settings::Settings;
 use crate::window::{fit, set_title};
 use aethervm_core::devices::cd_drive::DiscTray;
-use aethervm_core::devices::virtio_gpu::{Display, GpuScreen};
+use aethervm_core::devices::virtio_gpu::{CardScreen, Display, GpuScreen};
 use aethervm_core::Plug;
 use aethervm_core::devices::virtio_input::{Keyboard, Mouse, MouseButton};
 use std::cell::{Cell, RefCell};
@@ -58,6 +58,10 @@ pub const WM_NEW_DISC: u32 = WM_APP + 5;
 pub const WM_NEW_NETWORK: u32 = WM_APP + 7;
 /// The system has ejected the disc.
 const WM_DISC_EJECTED: u32 = WM_APP + 6;
+/// Whether the pictures of `card_screen` can be shown: the answer is not 0 then.
+const WM_CARD_SCREEN: u32 = WM_APP + 8;
+/// `shows_card` or the size of its pictures has changed.
+const WM_SHOW_CARD: u32 = WM_APP + 9;
 const KEY_POWER: u16 = 116;
 
 /// The smallest and largest screen a machine is asked for, in pixels. Its monitor's description has
@@ -93,6 +97,9 @@ struct Shared {
     picture: Mutex<Picture>,
     /// On its way to the window's thread
     gpu_screen: Mutex<Option<GpuScreen>>,
+    card_screen: Mutex<Option<CardScreen>>,
+    /// Whether that one is shown now, instead of the pixels of `picture`
+    shows_card: AtomicBool,
     /// See `Display::crop_gpu_screen`
     crop: Mutex<((u32, u32), (u32, u32))>,
     input: OnceLock<(Keyboard, Mouse)>,
@@ -138,6 +145,8 @@ thread_local! {
     static SHARED: RefCell<Option<Arc<Shared>>> = const { RefCell::new(None) };
     /// Shows the picture instead of `Shared::pixels` when the GPU draws it
     static GPU_VIEW: RefCell<Option<GpuView>> = const { RefCell::new(None) };
+    /// The same for VMware's graphics card, which only shows it at times
+    static CARD_VIEW: RefCell<Option<CardView>> = const { RefCell::new(None) };
     /// The size of the window's inside that the machine knows about, or that it started with
     static KNOWN_SIZE: Cell<(u32, u32)> = const { Cell::new((0, 0)) };
     /// The size of the machine's screen that the window was last fitted to
@@ -178,6 +187,8 @@ impl Screen {
             announce: OnceLock::new(),
             picture: Mutex::new(Picture { size, pixels: Vec::new() }),
             gpu_screen: Mutex::default(),
+            card_screen: Mutex::default(),
+            shows_card: AtomicBool::new(false),
             crop: Mutex::new(((1, 1), (1, 1))),
             input: OnceLock::new(),
             plugs: OnceLock::new(),
@@ -276,6 +287,26 @@ impl Display for Screen {
         // The window's thread must create the view, and does so before this returns.
         let window = HWND(self.window as *mut _);
         unsafe { SendMessageW(window, WM_GPU_SCREEN, WPARAM(0), LPARAM(0)).0 != 0 }
+    }
+
+    fn use_card_screen(&mut self, screen: CardScreen) -> bool {
+        *self.shared.card_screen.lock().unwrap() = Some(screen);
+        let window = HWND(self.window as *mut _);
+        unsafe { SendMessageW(window, WM_CARD_SCREEN, WPARAM(0), LPARAM(0)).0 != 0 }
+    }
+
+    fn show_card_screen(&mut self, size: Option<(u32, u32)>) {
+        self.shared.shows_card.store(size.is_some(), Ordering::Release);
+        let window = HWND(self.window as *mut _);
+        if let Some(size) = size {
+            let mut picture = self.shared.picture.lock().unwrap();
+            let before = std::mem::replace(&mut picture.size, size);
+            drop(picture);
+            if before != size {
+                announce_size(window);
+            }
+        }
+        let _ = unsafe { PostMessageW(window, WM_SHOW_CARD, WPARAM(0), LPARAM(0)) };
     }
 }
 
@@ -707,7 +738,11 @@ fn take_screenshot(
     folder: &Path,
 ) -> std::result::Result<String, String> {
     let on_gpu = GPU_VIEW.with_borrow(Option::is_some);
-    let (size, pixels) = if on_gpu {
+    let on_card = shared.shows_card.load(Ordering::Acquire);
+    let (size, pixels) = if on_card {
+        let copy = CARD_VIEW.with_borrow(|view| view.as_ref().and_then(CardView::copy));
+        copy.ok_or("The screen cannot be copied.")?
+    } else if on_gpu {
         copy_from_window(window, shared).ok_or("The screen cannot be copied.")?
     } else {
         let picture = shared.picture.lock().unwrap();
@@ -819,7 +854,35 @@ fn create_gpu_view(window: HWND, shared: &Shared) -> bool {
     }
 }
 
+fn create_card_view(window: HWND, shared: &Shared) -> bool {
+    let Some(screen) = shared.card_screen.lock().unwrap().take() else { return false };
+    match CardView::new(window, screen) {
+        Ok(view) => {
+            CARD_VIEW.set(Some(view));
+            true
+        }
+        Err(e) => {
+            eprintln!("[AetherVM] Copying frames from the graphics card: {e}");
+            false
+        }
+    }
+}
+
+/// Shows or hides the pictures from VMware's graphics card.
+fn place_card_view(window: HWND, shared: &Shared) {
+    let size = shared.size();
+    CARD_VIEW.with_borrow(|view| {
+        let Some(view) = view else { return };
+        if !shared.shows_card.load(Ordering::Acquire) {
+            let _ = view.hide();
+        } else if let Some((x, y, width, height)) = placement(window, size) {
+            let _ = view.show(Area { x, y, width, height }, size);
+        }
+    });
+}
+
 fn place_gpu_view(window: HWND, shared: &Shared) {
+    place_card_view(window, shared);
     let Some((x, y, width, height)) = placement(window, shared.size()) else { return };
     let (picture, visible) = *shared.crop.lock().unwrap();
     GPU_VIEW.with_borrow_mut(|view| {
@@ -833,7 +896,8 @@ fn place_gpu_view(window: HWND, shared: &Shared) {
 /// Shuts the machine down like its power button, or switches it off the second time.
 fn close(window: HWND, shared: &Shared) {
     let on_gpu = GPU_VIEW.with_borrow(Option::is_some);
-    let has_started = on_gpu || !shared.picture.lock().unwrap().pixels.is_empty();
+    let on_card = shared.shows_card.load(Ordering::Acquire);
+    let has_started = on_gpu || on_card || !shared.picture.lock().unwrap().pixels.is_empty();
     match shared.input.get() {
         Some((keyboard, _)) if has_started && !CLOSING.replace(true) => {
             set_title(window, &shared.folder, "Shutting down... Close again to switch it off");
@@ -891,6 +955,11 @@ extern "system" fn screen_proc(window: HWND, message: u32, w: WPARAM, l: LPARAM)
                 toggle_full_screen(window, &shared);
             }
             WM_GPU_SCREEN => return LRESULT(create_gpu_view(window, &shared) as isize),
+            WM_CARD_SCREEN => return LRESULT(create_card_view(window, &shared) as isize),
+            WM_SHOW_CARD => {
+                place_card_view(window, &shared);
+                let _ = InvalidateRect(window, None, false);
+            }
             WM_CLOSE | WM_SHUT_DOWN => close(window, &shared),
             WM_SWITCH_OFF => drop(DestroyWindow(window)),
             WM_DESTROY => PostQuitMessage(0),
@@ -1009,6 +1078,15 @@ fn use_mouse(
 }
 
 unsafe fn draw(window: HWND, dc: HDC, shared: &Shared) {
+    if shared.shows_card.load(Ordering::Acquire) {
+        // Only the space around the picture can be seen.
+        let mut client = RECT::default();
+        unsafe {
+            let _ = GetClientRect(window, &mut client);
+            FillRect(dc, &client, HBRUSH(GetStockObject(BLACK_BRUSH).0));
+        }
+        return;
+    }
     DRAWN.with_borrow_mut(|drawn| {
         let picture = shared.picture.lock().unwrap();
         drawn.size = picture.size;

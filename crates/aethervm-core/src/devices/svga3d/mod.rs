@@ -102,6 +102,17 @@ pub trait Engine: Send {
     fn run(&mut self, command: u32, args: &[u32], regions: &dyn Regions) -> Option<Shown>;
     /// A part of a picture for the same place on the screen.
     fn part(&mut self, from: Place, part: [u32; 4]) -> Option<Shown>;
+    /// Gives what a window needs to show pictures straight from the graphics card.
+    fn make_screen(&mut self) -> Option<dx::CardScreen> {
+        None
+    }
+    /// Like `part`, for a window that has what `make_screen` gave, and a screen of this size.
+    /// Returns false if `part` is needed.
+    fn update_screen(&mut self, _size: (u32, u32), _from: Place, _part: [u32; 4]) -> bool {
+        false
+    }
+    /// Has the window show the updates since the last call.
+    fn present(&mut self) {}
     /// Tells the guest what the graphics card has found out, where that is known now.
     fn answer(&mut self, in_haste: bool, regions: &dyn Regions);
     /// Tells the guest all answers, and waits for them. After that it hears that the work is done.

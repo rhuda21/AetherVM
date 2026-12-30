@@ -300,7 +300,8 @@ newer_vmware = on
 It adds no new 3D features yet and has not been tried with Windows.
 
 With `directx` instead of `on`, the guest is also told of DirectX 10 and 11. Its textures and buffers then
-live in Direct3D 11, and are drawn into with the guest's own shaders.
+live in Direct3D 11, and are drawn into with the guest's own shaders. The window shows them straight
+from the graphics card, without a copy through the processor.
 Tessellation and compute shaders work too. Linux gets OpenGL 4.3 with a recent system (tested with q4OS 6.11) and
 OpenGL 4.1 with an older one (Bodhi 7), and browsers have WebGL 2. OpenGL 4.3 needs a graphics card with DirectX
 11.1. Tested on one AMD card only, and not in Windows yet. Two rare instructions for double precision are missing.

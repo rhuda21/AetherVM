@@ -1353,3 +1353,41 @@ fn reads_raw_buffers() {
     assert_eq!(bench.pixel(4, 4), GREEN);
     bench.finish();
 }
+
+#[test]
+fn shows_the_screen_itself() {
+    let Some(mut bench) = Bench::new() else { return };
+    let Some(screen) = bench.renderer.make_screen() else { return };
+    let screen = std::sync::Arc::new(std::sync::Mutex::new(screen));
+    let pixels = pattern(16 * 8 * 4);
+    for (kind, swaps, size) in [(X8, false, (16, 8)), (A8, false, (16, 8)), (68, true, (12, 6))] {
+        bench.define(1, kind, 1 << 16, [1, 1], [16, 8, 1]);
+        bench.fill(1, &pixels);
+        // More pictures than Windows and the graphics card may be behind
+        for _ in 0..8 {
+            assert!(bench.renderer.update_screen(size, [1, 0, 0], [5, 2, 100, 3]));
+            bench.renderer.present();
+        }
+        let copying = std::sync::Arc::clone(&screen);
+        let copy = std::thread::spawn(move || copying.lock().unwrap().copy());
+        while !copy.is_finished() {
+            bench.renderer.present();
+            std::thread::yield_now();
+        }
+        let (copied_size, copied) = copy.join().unwrap().unwrap();
+        assert_eq!(copied_size, size);
+        let width = size.0 as usize;
+        let at = (3 * width + 6) * 4;
+        let mut pixel = [0, 1, 2].map(|i| pixels[(3 * 16 + 6) * 4 + i]);
+        if swaps {
+            pixel.reverse();
+        }
+        assert_eq!(copied[at..at + 3], pixel);
+        if size.0 == 12 {
+            assert_eq!(copied[..3], [0; 3]); // A new size starts empty.
+        }
+    }
+    // Nothing to show, but no reason to go back to copying either
+    assert!(bench.renderer.update_screen((16, 8), [9, 0, 0], [0, 0, 5, 5]));
+    bench.finish();
+}

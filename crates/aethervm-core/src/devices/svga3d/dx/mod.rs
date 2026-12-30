@@ -8,6 +8,7 @@ mod context;
 mod device;
 mod format;
 mod query;
+mod screen;
 mod shader;
 mod state;
 mod surface;
@@ -16,6 +17,7 @@ mod view;
 pub use device::abilities;
 
 use super::surface::Cuboid;
+pub use screen::CardScreen;
 use super::{Args, Engine, Home, Place, Regions, Shown, MOST_SURFACES, NONE};
 use binding::PartsOfConstants;
 use blit::Blitter;
@@ -82,6 +84,8 @@ pub struct Renderer {
     wanted_views: [Vec<(u32, u32)>; STAGE_COUNT],
     /// The same for what they write into, for drawing and for computing
     wanted_writes: [Vec<(u32, u32)>; 2],
+    /// What a window shows, if there is one that can
+    screen: Option<screen::Screen>,
     queries: HashMap<query::Key, query::Query>,
     /// Those that count now, and those with an end but no answer yet
     active: Vec<query::Key>,
@@ -113,6 +117,31 @@ impl Engine for Renderer {
         let ([left, top, _], parts) = (part.start, vec![[0, 0, width, height]]);
         let (left, top) = (left as i64, top as i64);
         Some(Shown { left, top, width, pixels: pixels.ok()?, parts })
+    }
+
+    fn make_screen(&mut self) -> Option<CardScreen> {
+        self.offer_screen().ok()
+    }
+
+    fn update_screen(
+        &mut self,
+        size: (u32, u32),
+        from: Place,
+        [x, y, width, height]: [u32; 4],
+    ) -> bool {
+        let Some(index) = self.find(from) else { return self.screen.is_some() };
+        let from = (from[0], index);
+        let Some(part) = self.part_of(from, ([x, y, 0], [width, height, 1])) else {
+            return self.screen.is_some();
+        };
+        self.change_screen(size, from, &part).unwrap_or_else(|e| {
+            self.complain(format!("could not put a surface on the screen: {e}"));
+            false
+        })
+    }
+
+    fn present(&mut self) {
+        self.show_screen();
     }
 
     fn answer(&mut self, _: bool, regions: &dyn Regions) {
@@ -152,6 +181,7 @@ impl Renderer {
             view_counts: [0; STAGE_COUNT],
             wanted_views: Default::default(),
             wanted_writes: Default::default(),
+            screen: None,
             queries: HashMap::new(),
             active: Vec::new(),
             waiting: Vec::new(),

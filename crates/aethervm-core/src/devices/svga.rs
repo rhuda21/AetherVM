@@ -227,6 +227,8 @@ pub struct Svga {
     target: [u32; 3],
     /// Started when the guest uses 3D for the first time
     renderer: Option<Box<dyn Engine>>,
+    /// Whether the display shows pictures from the graphics card, once that is known
+    shows_card: Option<bool>,
     /// What the commands that run now are for
     context: Option<u32>,
     complaints_3d: usize,
@@ -339,6 +341,7 @@ impl Svga {
             abilities_3d,
             more_abilities,
             renderer: None,
+            shows_card: None,
             context: None,
             complaints_3d: 0,
             trace: Trace::start(),
@@ -583,12 +586,7 @@ impl Svga {
             }
             BIND_TARGET if arg(0) == ONLY_SCREEN => self.target = [arg(1), arg(2), arg(3)],
             UPDATE_TARGET | UPDATE_TARGET_2 if arg(0) == ONLY_SCREEN => {
-                let shown = self.renderer.as_mut().and_then(|renderer| {
-                    renderer.part(self.target, [arg(1), arg(2), arg(3), arg(4)])
-                });
-                if let Some(shown) = shown.filter(|_| self.has_screen) {
-                    self.show(&shown);
-                }
+                self.update_target([arg(1), arg(2), arg(3), arg(4)]);
                 self.tell_complaints();
             }
             DESTROY_TARGET | BIND_TARGET | UPDATE_TARGET | UPDATE_TARGET_2 => {}
@@ -598,6 +596,26 @@ impl Svga {
             self.complain_about_3d(&format!("was told of wrong shared memory: {words:x?}"));
         }
         true
+    }
+
+    /// Shows a part of the surface that is on the screen.
+    fn update_target(&mut self, part: [u32; 4]) {
+        if !self.has_screen {
+            return;
+        }
+        let Some(renderer) = &mut self.renderer else { return };
+        let picture = &mut self.picture;
+        let shows_card = *self.shows_card.get_or_insert_with(|| {
+            let is_shown = renderer.make_screen().is_some_and(|screen| picture.offer(screen));
+            let way = if is_shown { "come straight from" } else { "are copied from" };
+            println!("[AetherVM] The guest's pictures {way} the graphics card.");
+            is_shown
+        });
+        if shows_card && renderer.update_screen(picture.size(), self.target, part) {
+            picture.use_card();
+        } else if let Some(shown) = renderer.part(self.target, part) {
+            self.show(&shown);
+        }
     }
 
     fn make_screen(&mut self, id: u32, size: (u32, u32)) {
@@ -1132,6 +1150,9 @@ impl PciDevice for Svga {
         };
         if let Some(layout) = shown {
             self.picture.follow(&self.memory.memory, layout);
+        }
+        if let Some(renderer) = self.renderer.as_mut().filter(|_| self.picture.is_on_card()) {
+            renderer.present();
         }
         self.picture.show();
     }

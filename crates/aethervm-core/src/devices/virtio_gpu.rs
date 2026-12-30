@@ -1,4 +1,5 @@
 pub use super::gfxstream::GpuScreen;
+pub use super::svga3d::dx::CardScreen;
 use super::edid;
 use super::virtio_pci::VirtioDevice;
 use super::virtqueue::Descriptor;
@@ -58,6 +59,13 @@ pub trait Display: Send {
     /// Tells how large the pictures on the GPU screen are, and how much of that, from the top left
     /// corner, is meant to be seen.
     fn crop_gpu_screen(&mut self, _picture: (u32, u32), _visible: (u32, u32)) {}
+    /// Offers to show frames straight from the graphics card, for a guest with VMware's. Returns
+    /// whether the display can do that whenever `show_card_screen` says so.
+    fn use_card_screen(&mut self, _screen: CardScreen) -> bool {
+        false
+    }
+    /// Shows the offered screen of this size from now on, or again what `present` gives.
+    fn show_card_screen(&mut self, _size: Option<(u32, u32)>) {}
     /// Whether to describe the monitor to the guest, which then uses its exact size.
     fn is_described(&self) -> bool {
         false
