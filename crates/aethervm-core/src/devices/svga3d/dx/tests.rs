@@ -330,3 +330,307 @@ fn survives_nonsense() {
     }
     assert!(!bench.renderer.take_complaints().is_empty());
 }
+
+const CONTEXT: u32 = 3;
+const DEFINE_CONTEXT: u32 = 1143;
+const SET_CONSTANTS: u32 = 1148;
+const SET_VIEWS: u32 = 1149;
+const SET_SAMPLERS: u32 = 1151;
+const DRAW: u32 = 1152;
+const DRAW_INDEXED: u32 = 1153;
+const SET_VERTEX_BUFFERS: u32 = 1158;
+const SET_TOPOLOGY: u32 = 1160;
+const SET_TARGETS: u32 = 1161;
+const SET_BLEND: u32 = 1162;
+const SET_PORTS: u32 = 1174;
+const CLEAR_TARGET: u32 = 1176;
+const DEFINE_READ_VIEW: u32 = 1185;
+const DEFINE_TARGET_VIEW: u32 = 1187;
+const DEFINE_DEPTH_VIEW: u32 = 1189;
+const FLAT: u32 = 3;
+const PIXEL_SHADER: u32 = 2;
+const CAN_BE_TARGET: u64 = 1 << 24;
+const CAN_BE_READ: u64 = 1 << 23;
+
+fn bits<const N: usize>(floats: [f32; N]) -> [u32; N] {
+    floats.map(f32::to_bits)
+}
+
+fn bytes_of(floats: &[f32]) -> Vec<u8> {
+    floats.iter().flat_map(|float| float.to_le_bytes()).collect()
+}
+
+impl Bench {
+    fn use_context(&mut self, id: u32) {
+        self.run(DEFINE_CONTEXT, &[id]);
+        self.renderer.choose_context(Some(id));
+    }
+
+    fn clear(&mut self, view: u32, color: [f32; 4]) {
+        self.run(CLEAR_TARGET, &[&[view][..], &bits(color)].concat());
+    }
+
+    /// Has the host use shaders that take places from a buffer. The color is one from the constants
+    /// times one from a texture.
+    fn use_shaders(&self) {
+        use windows::core::s;
+        use windows::Win32::Graphics::Direct3D11::*;
+        const PROGRAM: &str = "
+            cbuffer Constants : register(b1) { float4 color; };
+            Texture2D picture : register(t2);
+            SamplerState filtering : register(s3);
+            float4 vertices(float2 at : AT) : SV_Position { return float4(at, 0.5, 1); }
+            float4 pixels() : SV_Target {
+                return color * picture.SampleLevel(filtering, float2(1.3, 0.5), 0);
+            }";
+        let device = &self.renderer.device;
+        let code = blit::compile(PROGRAM, s!("vertices"), s!("vs_5_0")).unwrap();
+        let part = D3D11_INPUT_ELEMENT_DESC {
+            SemanticName: s!("AT"),
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32G32_FLOAT,
+            ..Default::default()
+        };
+        let (mut vertices, mut pixels, mut layout) = (None, None, None);
+        let host = &device.device;
+        unsafe {
+            host.CreateVertexShader(&code, None, Some(&mut vertices)).unwrap();
+            host.CreateInputLayout(&[part], &code, Some(&mut layout)).unwrap();
+            let code = blit::compile(PROGRAM, s!("pixels"), s!("ps_5_0")).unwrap();
+            host.CreatePixelShader(&code, None, Some(&mut pixels)).unwrap();
+            device.context.VSSetShader(&vertices.unwrap(), None);
+            device.context.PSSetShader(&pixels.unwrap(), None);
+            device.context.IASetInputLayout(&layout.unwrap());
+        }
+    }
+
+    /// Prepares a target of 8 by 8 pixels, a texture, constants and a triangle that covers all.
+    fn prepare_drawing(&mut self) {
+        const WRAPS: u32 = 0x01_0101;
+        self.define(1, A8, CAN_BE_TARGET, [1, 1], [8, 8, 1]);
+        self.run(DEFINE_TARGET_VIEW, &[4, 1, A8, FLAT, 0, 0, 1]);
+        self.define(2, A8, CAN_BE_READ, [1, 1], [2, 1, 1]);
+        self.fill(2, &[0, 0, 0, 0, 255, 255, 255, 255]);
+        self.run(DEFINE_READ_VIEW, &[5, 2, A8, FLAT, 0, 0, 1, 1]);
+        self.define(3, 37, 1 << 22, [1, 1], [512, 1, 1]);
+        let mut constants = vec![0; 512];
+        constants[..16].copy_from_slice(&bytes_of(&[0.0, 1.0, 0.0, 1.0])); // Green
+        constants[48..64].copy_from_slice(&bytes_of(&[0.0, 0.0, 1.0, 1.0])); // Blue
+        constants[256..272].copy_from_slice(&bytes_of(&[1.0, 0.0, 0.0, 1.0])); // Red
+        self.fill(3, &constants);
+        self.define(4, 37, 1 << 20 | 1 << 21, [1, 1], [100, 1, 1]);
+        let mut vertices = bytes_of(&[9.0, 9.0, -1.0, 1.0, 3.0, 1.0, -1.0, -3.0]);
+        vertices.extend([2u16, 0, 1, 2].iter().flat_map(|index| index.to_le_bytes()));
+        vertices.resize(100, 0);
+        self.fill(4, &vertices);
+        let port = bits([0.0, 0.0, 8.0, 8.0, 0.0, 1.0]);
+        self.run(SET_PORTS, &[&[0][..], &port].concat());
+        self.run(SET_TARGETS, &[NONE, 4]);
+        self.run(SET_TOPOLOGY, &[1]);
+        self.run(SET_VERTEX_BUFFERS, &[0, 4, 8, 8]);
+        self.run(SET_VIEWS, &[2, PIXEL_SHADER, 5]);
+        // The nearest pixel, over and over, so that 1.3 is the first pixel
+        let sampler = [&[6, 0, WRAPS, 0, 1][..], &[0; 4], &bits([0.0, 9.0])].concat();
+        self.run(1199, &sampler);
+        self.run(SET_SAMPLERS, &[3, PIXEL_SHADER, 6]);
+        self.run(SET_CONSTANTS, &[1, PIXEL_SHADER, 3, 0, 16]);
+    }
+
+    fn pixel(&mut self, x: usize, y: usize) -> [u8; 4] {
+        self.contents(1)[(y * 8 + x) * 4..][..4].try_into().unwrap()
+    }
+}
+
+const BLACK: [f32; 4] = [0.0, 0.0, 0.0, 0.0];
+const RED: [u8; 4] = [0, 0, 255, 255];
+const GREEN: [u8; 4] = [0, 255, 0, 255];
+const BLUE: [u8; 4] = [255, 0, 0, 255];
+
+#[test]
+fn clears_what_views_show() {
+    let Some(mut bench) = Bench::new() else { return };
+    bench.use_context(CONTEXT);
+    // The smaller picture of the second side
+    bench.define(1, A8, CAN_BE_TARGET, [2, 3], [4, 4, 1]);
+    bench.fill(1, &[7; 3 * (64 + 16)]);
+    bench.run(DEFINE_TARGET_VIEW, &[9, 1, A8, FLAT, 1, 1, 1]);
+    bench.clear(9, [1.0, 0.0, 0.0, 1.0]);
+    let bytes = bench.contents(1);
+    assert_eq!((bytes[80 + 63], &bytes[80 + 64..][..16], bytes[160]), (7, &RED.repeat(4)[..], 7));
+    // Without opacity, though the surface has some
+    bench.run(DEFINE_TARGET_VIEW, &[9, 1, X8, FLAT, 0, 0, 1]);
+    bench.clear(9, [0.0, 0.0, 1.0, 1.0]);
+    assert_eq!(bench.contents(1)[..4], BLUE);
+    // Some depths of a volume
+    bench.define(2, A8, CAN_BE_TARGET, [1, 1], [2, 2, 4]);
+    bench.fill(2, &[7; 64]);
+    bench.run(DEFINE_TARGET_VIEW, &[10, 2, A8, 4, 0, 1, 2]);
+    bench.clear(10, BLACK);
+    let bytes = bench.contents(2);
+    assert_eq!((bytes[15], &bytes[16..48], bytes[48]), (7, &[0; 32][..], 7));
+    // Depths alone, and then the stencils
+    bench.define(3, 80, 1 << 25, [1, 1], [2, 2, 1]);
+    bench.fill(3, &[0xFF, 0xFF, 0xFF, 0x33].repeat(4));
+    bench.run(DEFINE_DEPTH_VIEW, &[1, 3, 80, FLAT, 0, 0, 1, 0]);
+    let depths = |bench: &mut Bench| bench.contents(3)[..4].to_vec();
+    if bench.renderer.device.support(Format::of(80).unwrap().view) != 0 {
+        bench.run(1177, &[2 | 0x44 << 16, 1, 0]);
+        assert_eq!(depths(&mut bench), [0, 0, 0, 0x33]);
+        bench.run(1177, &[4 | 0x44 << 16, 1, 1f32.to_bits()]);
+        assert_eq!(depths(&mut bench), [0, 0, 0, 0x44]);
+    }
+    // Other surfaces with the same number, and none
+    bench.define(1, 68, CAN_BE_TARGET, [1, 1], [4, 4, 1]);
+    bench.run(DEFINE_TARGET_VIEW, &[9, 1, 68, FLAT, 0, 0, 1]);
+    bench.clear(9, [1.0, 0.0, 0.0, 1.0]);
+    assert_eq!(bench.contents(1)[..4], [255, 0, 0, 255]);
+    bench.run(super::super::SHARED_SURFACE_DESTROY, &[1]);
+    bench.clear(9, BLACK);
+    bench.clear(77, BLACK);
+    bench.finish();
+}
+
+#[test]
+fn draws_with_what_is_set_up() {
+    let Some(mut bench) = Bench::new() else { return };
+    bench.use_context(CONTEXT);
+    bench.prepare_drawing();
+    bench.use_shaders();
+    bench.clear(4, BLACK);
+    bench.run(DRAW, &[3, 0]);
+    assert_eq!((bench.pixel(0, 0), bench.pixel(7, 7)), ([0; 4], [0; 4]), "the first pixel is black");
+    // The second pixel of the texture instead
+    bench.run(super::super::TAKE_IMAGE, &[2, 0, 0, 0, 0, 0, 1, 1, 1]);
+    bench.fill(2, &[255; 8]);
+    for (offset, color) in [(0, GREEN), (256, RED), (48, BLUE), (0, GREEN)] {
+        bench.clear(4, BLACK);
+        bench.run(1221, &[1, offset]); // Only moves them.
+        bench.run(DRAW, &[3, 0]);
+        assert_eq!((bench.pixel(0, 0), bench.pixel(7, 7)), (color, color), "{offset}");
+    }
+    // Constants from the middle that change without a word about it
+    bench.run(1221, &[1, 48]);
+    bench.run(DRAW, &[3, 0]);
+    bench.memory.write(Home::Shared(HOME), 48, &bytes_of(&[1.0, 0.0, 0.0, 1.0]));
+    bench.run(1219, &[3, 48, 16]);
+    bench.run(DRAW, &[3, 0]);
+    assert_eq!(bench.pixel(3, 3), RED);
+    // Scissors, by numbers that the vertices are taken in
+    bench.run(1221, &[1, 0]);
+    let raster = [3 | 1 << 8, 0, 0, 0, 1 | 1 << 8, 0, 0];
+    bench.run(1197, &[&[8][..], &raster].concat());
+    bench.run(1164, &[8]);
+    bench.run(1175, &[0, 2, 2, 4, 4]);
+    bench.run(1159, &[4, 89, 32]);
+    bench.clear(4, BLACK);
+    bench.run(DRAW_INDEXED, &[3, 1, 0]);
+    let inside = [(1, 2), (2, 2), (3, 3), (4, 3)].map(|(x, y)| bench.pixel(x, y) == GREEN);
+    assert_eq!(inside, [false, true, true, false]);
+    // Every other thing that uses the card must not disturb it.
+    bench.run(CONVERT_ALL, &[2, 1]);
+    bench.fill(2, &[255; 8]);
+    bench.use_shaders();
+    bench.clear(4, BLACK);
+    bench.run(DRAW_INDEXED, &[3, 1, 0]);
+    assert_eq!((bench.pixel(1, 2), bench.pixel(2, 2)), ([0; 4], GREEN));
+    bench.finish();
+}
+
+#[test]
+fn blends_and_keeps_contexts_apart() {
+    let Some(mut bench) = Bench::new() else { return };
+    let blend = |factor: f32| [&[1][..], &bits([factor; 4]), &[u32::MAX]].concat();
+    bench.use_context(CONTEXT);
+    bench.prepare_drawing();
+    bench.fill(2, &[255; 8]);
+    // The chosen part of the new color, and the rest of the old
+    let target = [1 | 12 << 8 | 13 << 16 | 1 << 24, 12 | 13 << 8 | 1 << 16 | 0xF << 24, 0];
+    bench.run(1193, &[&[1, 0][..], &target.repeat(8)].concat());
+    bench.run(SET_BLEND, &blend(0.2));
+    bench.use_context(CONTEXT + 1);
+    // Surfaces are for all, and views are not.
+    bench.prepare_drawing();
+    bench.fill(2, &[255; 8]);
+    bench.use_shaders();
+    let is_near = |val: u8, wanted: u8| val.abs_diff(wanted) <= 1;
+    for _ in 0..2 {
+        bench.renderer.choose_context(Some(CONTEXT));
+        bench.clear(4, BLACK);
+        bench.run(DRAW, &[3, 0]);
+        let [_, green, _, opacity] = bench.pixel(5, 5);
+        assert!(is_near(green, 51) && is_near(opacity, 51), "{green} {opacity}");
+        bench.renderer.choose_context(Some(CONTEXT + 1));
+        bench.run(DRAW, &[3, 0]);
+        assert_eq!(bench.pixel(5, 5), GREEN);
+    }
+    // Into the guest's memory and back into another. Tables and contexts take the same place here,
+    // so one after the other.
+    let homeless = |bench: &mut Bench, table: u32, valid: u32| {
+        let size = [32, 32, 32, 1024, 128, 16, 32, 64][table as usize] * 10;
+        bench.run(1207, &[CONTEXT + 2, HOME, table, if valid != 0 { size } else { 0 }]);
+    };
+    bench.run(DEFINE_CONTEXT, &[CONTEXT + 2]);
+    for table in [0, 2, 4, 7] {
+        bench.run(1265, &[CONTEXT, table, HOME]);
+        homeless(&mut bench, table, 1);
+    }
+    bench.run(1145, &[CONTEXT, HOME, 0]);
+    bench.run(1146, &[CONTEXT]);
+    bench.run(1145, &[CONTEXT + 2, HOME, 1]);
+    bench.run(1144, &[CONTEXT]);
+    bench.renderer.choose_context(Some(CONTEXT + 2));
+    bench.clear(4, BLACK);
+    bench.run(DRAW, &[3, 0]);
+    let green = bench.pixel(5, 5)[1];
+    assert!(is_near(green, 51), "{green}");
+    bench.finish();
+}
+
+#[test]
+fn makes_smaller_pictures() {
+    let Some(mut bench) = Bench::new() else { return };
+    bench.use_context(CONTEXT);
+    // The host can do it for the first, and the other must be drawn.
+    for flags in [CAN_BE_READ | CAN_BE_TARGET, CAN_BE_READ] {
+        bench.define(1, A8, flags, [3, 2], [4, 4, 1]);
+        let mut pixels = vec![100; 2 * (64 + 16 + 4)];
+        pixels[84..84 + 64].fill(200);
+        bench.fill(1, &pixels);
+        bench.run(DEFINE_READ_VIEW, &[1, 1, A8, FLAT, 0, 0, 3, 2]);
+        pixels[64..84].fill(3);
+        bench.memory.write(Home::Shared(HOME), 0, &pixels);
+        bench.run(1181, &[1]);
+        let bytes = bench.contents(1);
+        assert_eq!((bytes[70], bytes[83], bytes[84 + 83]), (100, 100, 200), "{flags:#x}");
+    }
+    bench.finish();
+}
+
+#[test]
+fn survives_nonsense_in_contexts() {
+    let Some(mut bench) = Bench::new() else { return };
+    let mut seed = 1u32;
+    for _ in 0..30 {
+        bench.use_context(CONTEXT);
+        bench.prepare_drawing();
+        for command in (1143..1300).filter(|&command| ![1144, 1093].contains(&command)) {
+            let mut args = [0; 40];
+            for arg in &mut args {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                let val = seed >> 16;
+                *arg = match val % 8 {
+                    0 => NONE,
+                    1 => val << 16 | val,
+                    2 => 1f32.to_bits(),
+                    _ => val >> 3 & 7,
+                };
+            }
+            if (DRAW..=1156).contains(&command) {
+                args[..2].fill(3); // More would only take time.
+                args[3] = 1;
+            }
+            bench.run(command, &args[..(seed >> 20) as usize % 40]);
+            bench.run(DRAW, &[3, 0]);
+        }
+    }
+    assert!(!bench.renderer.take_complaints().is_empty());
+}

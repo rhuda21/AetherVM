@@ -24,8 +24,10 @@ pub enum Shape {
 pub enum Purpose {
     /// The processor can reach it.
     Exchange,
-    /// The graphics card draws into it and from it.
-    Drawing,
+    /// The graphics card draws from it.
+    Source,
+    /// The graphics card draws into it. Both can be needed at once.
+    Target,
 }
 
 /// The shape, format, size and purpose of a spare surface
@@ -34,6 +36,8 @@ type Key = (Shape, DXGI_FORMAT, [u32; 3], Purpose);
 pub struct Device {
     pub device: ID3D11Device,
     pub context: ID3D11DeviceContext1,
+    /// Whether shaders can get constants from the middle of a buffer
+    pub moves_constants: bool,
     spares: RefCell<Vec<(Key, ID3D11Resource)>>,
     /// Bytes on their way to the graphics card
     pub scratch: RefCell<Vec<u8>>,
@@ -67,7 +71,12 @@ impl Device {
             Some(both) => both,
             None => create(usual)?,
         };
+        let mut options = D3D11_FEATURE_DATA_D3D11_OPTIONS::default();
+        let size = size_of_val(&options) as u32;
+        let to = (&raw mut options).cast();
+        _ = unsafe { device.CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS, to, size) };
         Ok(Self {
+            moves_constants: options.ConstantBufferOffsetting.as_bool(),
             device,
             context: context.cast()?,
             spares: RefCell::default(),
@@ -114,7 +123,7 @@ impl Device {
             Purpose::Exchange => {
                 (D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ.0 | D3D11_CPU_ACCESS_WRITE.0)
             }
-            Purpose::Drawing => {
+            Purpose::Source | Purpose::Target => {
                 (D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0, 0)
             }
         };

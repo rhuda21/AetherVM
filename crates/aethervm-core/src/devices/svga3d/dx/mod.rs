@@ -1,19 +1,28 @@
 //! The renderer for DirectX 10 and 11, on Direct3D 11. So far it keeps textures and buffers, and
-//! copies between them, the guest's memory and the screen. It does not draw for the guest yet.
+//! copies between them, the guest's memory and the screen, and knows what programs have set up for
+//! drawing. It has no shaders yet, so nothing is drawn.
 
+mod binding;
 mod blit;
+mod context;
 mod device;
 mod format;
+mod state;
 mod surface;
+mod view;
 
 pub use device::abilities;
 
 use super::surface::Cuboid;
 use super::{Args, Engine, Home, Place, Regions, Shown, MOST_SURFACES, NONE};
+use binding::PartsOfConstants;
 use blit::Blitter;
+use context::{Context, STAGE_COUNT};
 use device::{Device, Purpose, Shape};
 use format::Format;
+use state::States;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use surface::{area, Order, Surface};
 use windows::core::Result;
 use windows::Win32::Foundation::E_NOTIMPL;
@@ -51,13 +60,22 @@ const STAGING_COPY_BUFFER: u32 = 1291;
 type Sub = (u32, usize);
 
 pub struct Renderer {
-    device: Device,
+    device: Rc<Device>,
     blitter: Option<Blitter>,
     surfaces: HashMap<u32, Surface>,
     /// The shared memory that surfaces belong to, with the bytes for each line of the largest
     /// picture, or 0 if there is no room between lines
     homes: HashMap<u32, (u32, usize)>,
     memory: usize,
+    contexts: HashMap<u32, Context>,
+    /// The one that commands are for
+    current: Option<u32>,
+    /// The one that the graphics card was told about, unless something has come in between
+    applied: Option<u32>,
+    states: States,
+    parts: PartsOfConstants,
+    /// How many surfaces the shaders of each kind can read now
+    view_counts: [usize; STAGE_COUNT],
     unknown: HashSet<u32>,
     complaints: Vec<String>,
 }
@@ -87,6 +105,10 @@ impl Engine for Renderer {
 
     fn answer(&mut self, _: bool, _: &dyn Regions) {}
 
+    fn choose_context(&mut self, id: Option<u32>) {
+        self.current = id;
+    }
+
     fn take_complaints(&mut self) -> Vec<String> {
         std::mem::take(&mut self.complaints)
     }
@@ -95,11 +117,17 @@ impl Engine for Renderer {
 impl Renderer {
     pub fn new() -> Result<Self> {
         Ok(Self {
-            device: Device::new()?,
+            device: Rc::new(Device::new()?),
             blitter: None,
             surfaces: HashMap::new(),
             homes: HashMap::new(),
             memory: 0,
+            contexts: HashMap::new(),
+            current: None,
+            applied: None,
+            states: States::default(),
+            parts: PartsOfConstants::new(),
+            view_counts: [0; STAGE_COUNT],
             unknown: HashSet::new(),
             complaints: Vec::new(),
         })
@@ -249,7 +277,8 @@ impl Renderer {
                 }
             }
             _ => {
-                if self.unknown.insert(command) {
+                let is_known = self.run_in_context(command, args, regions)?;
+                if !is_known && self.unknown.insert(command) {
                     self.complain(format!("does not know 3D command {command} yet"));
                 }
             }
@@ -308,12 +337,14 @@ impl Renderer {
         }
         self.memory += bytes;
         self.surfaces.insert(id, surface);
+        self.forget_bindings();
     }
 
     fn destroy(&mut self, id: u32) {
         self.homes.remove(&id);
         if let Some(surface) = self.surfaces.remove(&id) {
             self.memory -= surface.about.byte_count();
+            self.forget_bindings();
         }
     }
 
@@ -686,6 +717,7 @@ impl Renderer {
         target: Cuboid,
         is_smooth: bool,
     ) -> Result<()> {
+        self.forget_bindings();
         let device = &self.device;
         if self.blitter.is_none() {
             self.blitter = Some(Blitter::new(device)?);

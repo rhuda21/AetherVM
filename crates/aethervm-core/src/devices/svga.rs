@@ -224,6 +224,8 @@ pub struct Svga {
     target: [u32; 3],
     /// Started when the guest uses 3D for the first time
     renderer: Option<Box<dyn Engine>>,
+    /// What the commands that run now are for
+    context: Option<u32>,
     complaints_3d: usize,
     trace: Trace,
     waker: Waker,
@@ -331,6 +333,7 @@ impl Svga {
             abilities_3d,
             more_abilities,
             renderer: None,
+            context: None,
             complaints_3d: 0,
             trace: Trace::start(),
             _clock: Clock::start(waker.clone()),
@@ -500,6 +503,7 @@ impl Svga {
     fn run_buffers(&mut self, mem: &GuestMemory) {
         while let Some(address) = self.buffers.take() {
             let header = Header::read(address, mem);
+            self.context = header.context();
             let (status, at) = match header.commands(&self.shared, mem) {
                 Some(commands) => match self.run_buffer(&commands, header.first, mem) {
                     Ok(()) => (Status::Done, 0),
@@ -606,6 +610,7 @@ impl Svga {
             self.is_rung = false;
             return;
         }
+        self.context = None;
         loop {
             // The guest rings again for whatever it adds from here on.
             self.set_number(RING_BUSY, 0);
@@ -663,6 +668,7 @@ impl Svga {
         };
         // The number, and how many bytes follow
         let args = words.get(2..).unwrap_or(&[]);
+        renderer.choose_context(self.context);
         let shown = renderer.run(words[0], args, &Reach { card: self, mem });
         self.renderer = Some(renderer);
         self.tell_complaints();

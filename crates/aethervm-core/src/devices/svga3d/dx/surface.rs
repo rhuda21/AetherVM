@@ -4,6 +4,7 @@
 use super::super::surface::Cuboid;
 use super::device::{Device, Plan, Purpose, Shape};
 use super::format::Format;
+use super::view::Views;
 use windows::core::Result;
 use windows::Win32::Graphics::Direct3D11::*;
 
@@ -11,6 +12,7 @@ use windows::Win32::Graphics::Direct3D11::*;
 const CUBE: u64 = 1 << 0;
 const VOLUME: u64 = 1 << 15;
 const LINE: u64 = 1 << 18;
+const LIST: u64 = 1 << 19;
 const VERTICES: u64 = 1 << 20;
 const INDICES: u64 = 1 << 21;
 const CONSTANTS: u64 = 1 << 22;
@@ -23,6 +25,7 @@ const SHADER_WRITES: u64 = 1 << 33;
 const RAW: u64 = 1 << 36;
 const STRUCTURED: u64 = 1 << 37;
 const INDIRECT: u64 = 1 << 38;
+const LEAVES_LEVELS: u64 = 1 << 39;
 const BINDS: u64 = VERTICES
     | INDICES
     | CONSTANTS
@@ -63,6 +66,8 @@ pub struct Object {
     pub resource: ID3D11Resource,
     /// What Direct3D may use it for
     pub binds: u32,
+    /// Whether Direct3D can make the smaller pictures from the largest
+    pub makes_levels: bool,
 }
 
 pub struct Surface {
@@ -72,6 +77,9 @@ pub struct Surface {
     copy: Option<Vec<u8>>,
     /// Whether the graphics card may have written something else into it
     is_written_there: bool,
+    pub read_views: Views<ID3D11ShaderResourceView>,
+    pub target_views: Views<ID3D11RenderTargetView>,
+    pub depth_views: Views<ID3D11DepthStencilView>,
 }
 
 impl About {
@@ -131,6 +139,11 @@ impl About {
     /// Whether Direct3D only copies whole pictures of it.
     pub fn is_whole(&self) -> bool {
         self.is_depth() || self.samples > 1
+    }
+
+    /// Whether the guest sees it as a list of pictures.
+    pub fn is_array(&self) -> bool {
+        self.has(LIST)
     }
 
     pub fn is_depth(&self) -> bool {
@@ -257,6 +270,9 @@ impl About {
             if self.levels > 1 && is_drawn && can(D3D11_FORMAT_SUPPORT_MIP_AUTOGEN) {
                 misc |= D3D11_RESOURCE_MISC_GENERATE_MIPS.0;
             }
+            if self.has(LEAVES_LEVELS) {
+                misc |= D3D11_RESOURCE_MISC_RESOURCE_CLAMP.0;
+            }
             // The largest picture must have whole blocks.
             let block = self.format.block;
             size = [size[0].next_multiple_of(block), size[1].next_multiple_of(block), size[2]];
@@ -292,7 +308,15 @@ pub fn area(part: &Cuboid) -> D3D11_BOX {
 impl Surface {
     pub fn new(order: &Order) -> Option<Self> {
         let about = About::new(order)?;
-        Some(Self { about, object: None, copy: None, is_written_there: false })
+        Some(Self {
+            about,
+            object: None,
+            copy: None,
+            is_written_there: false,
+            read_views: Views::default(),
+            target_views: Views::default(),
+            depth_views: Views::default(),
+        })
     }
 
     /// Which picture is meant by a side and a level.
@@ -308,7 +332,8 @@ impl Surface {
             return Ok(object.clone());
         }
         let plan = self.about.plan(device);
-        let object = Object { resource: device.make(&plan)?, binds: plan.binds };
+        let makes_levels = plan.misc & D3D11_RESOURCE_MISC_GENERATE_MIPS.0 as u32 != 0;
+        let object = Object { resource: device.make(&plan)?, binds: plan.binds, makes_levels };
         Ok(self.object.insert(object).clone())
     }
 

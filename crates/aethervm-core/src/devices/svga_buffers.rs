@@ -35,6 +35,7 @@ pub struct Header {
     place: u64,
     /// Where the first command is
     pub first: u32,
+    context: u32,
 }
 
 impl Header {
@@ -51,12 +52,19 @@ impl Header {
             length: number(20),
             place: long(24),
             first: number(32),
+            context: number(36),
         }
     }
 
     pub fn wants_event(&self) -> bool {
         const NO_EVENT: u32 = 1 << 0;
         self.flags & NO_EVENT == 0
+    }
+
+    /// The context for DirectX 10 and 11 that the commands are for, if there is one
+    pub fn context(&self) -> Option<u32> {
+        const HAS_CONTEXT: u32 = 1 << 1;
+        (self.flags & HAS_CONTEXT != 0).then_some(self.context)
     }
 
     /// Tells the guest what became of the buffer. `at` is where a wrong command starts.

@@ -105,6 +105,8 @@ pub trait Engine: Send {
     /// Tells the guest what the graphics card has found out, where that is known now.
     fn answer(&mut self, in_haste: bool, regions: &dyn Regions);
     fn take_complaints(&mut self) -> Vec<String>;
+    /// Says which context the next commands are for. Those for DirectX 9 say it themselves.
+    fn choose_context(&mut self, _id: Option<u32>) {}
 }
 
 /// Something to show: `width` pixels for each line, at a place on the screen

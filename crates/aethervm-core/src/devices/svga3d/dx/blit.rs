@@ -45,9 +45,9 @@ pub struct Place<'a> {
     pub part: Cuboid,
 }
 
-fn compile(name: PCSTR, target: PCSTR) -> Result<Vec<u8>> {
+pub(super) fn compile(program: &str, name: PCSTR, target: PCSTR) -> Result<Vec<u8>> {
     let mut code = None;
-    let (from, size) = (PROGRAM.as_ptr().cast(), PROGRAM.len());
+    let (from, size) = (program.as_ptr().cast(), program.len());
     unsafe {
         D3DCompile(from, size, None, None, None, name, target, 0, 0, &mut code, None)?;
         let code = code.ok_or(E_FAIL)?;
@@ -81,9 +81,9 @@ impl Blitter {
         };
         let (mut vertices, mut pixels, mut constants) = (None, None, None);
         unsafe {
-            let code = compile(s!("vertices"), s!("vs_5_0"))?;
+            let code = compile(PROGRAM, s!("vertices"), s!("vs_5_0"))?;
             host.CreateVertexShader(&code, None, Some(&mut vertices))?;
-            let code = compile(s!("pixels"), s!("ps_5_0"))?;
+            let code = compile(PROGRAM, s!("pixels"), s!("ps_5_0"))?;
             host.CreatePixelShader(&code, None, Some(&mut pixels))?;
             host.CreateBuffer(&about, None, Some(&mut constants))?;
         }
@@ -112,8 +112,8 @@ impl Blitter {
         let context = &device.context;
         let (reads, target) =
             (D3D11_BIND_SHADER_RESOURCE.0 as u32, D3D11_BIND_RENDER_TARGET.0 as u32);
-        let drawing = |about: &About, size| {
-            device.spare(Shape::Flat, about.format.store, size, Purpose::Drawing, false)
+        let drawing = |about: &About, size, purpose| {
+            device.spare(Shape::Flat, about.format.store, size, purpose, false)
         };
         // Nothing can be read and drawn at the same time.
         let is_same = from.object.resource == to.object.resource;
@@ -125,7 +125,7 @@ impl Blitter {
         size = [size[0].next_multiple_of(block), size[1].next_multiple_of(block), 1];
         if is_same || from.object.binds & reads == 0 {
             let part = from.about.widen(from.index, &from.part);
-            let (spare, spare_size) = drawing(from.about, part.size())?;
+            let (spare, spare_size) = drawing(from.about, part.size(), Purpose::Source)?;
             let place = area(&part);
             let sub = from.index as u32;
             unsafe {
@@ -139,10 +139,7 @@ impl Blitter {
         let mut corner = to.part.start;
         let is_indirect = to.object.binds & target == 0;
         if is_indirect {
-            let (spare, _) = drawing(to.about, to.part.size())?;
-            if spare == source {
-                return Err(E_NOTIMPL.into());
-            }
+            let (spare, _) = drawing(to.about, to.part.size(), Purpose::Target)?;
             (goal, to_level, to_side, corner) = (spare, 0, 0, [0; 3]);
         }
 

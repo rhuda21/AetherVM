@@ -189,6 +189,31 @@ impl Format {
         DEPTHS.contains(&self.view)
     }
 
+    /// How shaders read it: depths as numbers, and those without a meaning in the usual way.
+    pub fn reading(&self) -> Option<DXGI_FORMAT> {
+        Some(match self.view {
+            DXGI_FORMAT_D16_UNORM => DXGI_FORMAT_R16_UNORM,
+            DXGI_FORMAT_D24_UNORM_S8_UINT => DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
+            DXGI_FORMAT_D32_FLOAT => DXGI_FORMAT_R32_FLOAT,
+            DXGI_FORMAT_D32_FLOAT_S8X24_UINT => DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
+            view if view == self.store && self.is_typeless() && !self.is_buffer() => {
+                return self.plain();
+            }
+            view => view,
+        })
+    }
+
+    /// The kind of depths that is stored like this, if there is one.
+    pub fn depth(&self) -> Option<DXGI_FORMAT> {
+        Some(match self.store {
+            DXGI_FORMAT_R16_TYPELESS => DXGI_FORMAT_D16_UNORM,
+            DXGI_FORMAT_R24G8_TYPELESS => DXGI_FORMAT_D24_UNORM_S8_UINT,
+            DXGI_FORMAT_R32_TYPELESS => DXGI_FORMAT_D32_FLOAT,
+            DXGI_FORMAT_R32G8X24_TYPELESS => DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+            _ => return None,
+        })
+    }
+
     /// How to look at it for copying: without translating brightness, or `None` if its numbers have
     /// no meaning as colors.
     pub fn plain(&self) -> Option<DXGI_FORMAT> {
