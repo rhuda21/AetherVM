@@ -4,6 +4,7 @@
 
 mod binding;
 mod blit;
+mod both;
 mod context;
 mod device;
 mod format;
@@ -14,6 +15,7 @@ mod state;
 mod surface;
 mod view;
 
+pub use both::Both;
 pub use device::abilities;
 
 use super::surface::Cuboid;
@@ -35,11 +37,17 @@ use windows::Win32::Foundation::E_NOTIMPL;
 const MOST_MEMORY: usize = 2 << 30;
 
 // Commands that are only here
+const MAP_FIRST: u32 = 1120;
+const MAP_LAST: u32 = 1123;
+/// Tells more about a shader with interchangeable parts, which are not supported
+const BIND_SHADER_PARTS: u32 = 1277;
 const COPY_WITHIN: u32 = 1238;
 const DEFINE_3: u32 = 1239;
 const DEFINE_4: u32 = 1267;
 const COPY_WHOLE: u32 = 1244;
 const FILL_WITH_ZEROS: u32 = 1255;
+/// Windows' driver sends it for new surfaces
+const FILL_WITH_ZEROS_2: u32 = 1256;
 const COPY_PART: u32 = 1178;
 const COPY_ALL: u32 = 1179;
 const SHOW_STRETCHED: u32 = 1180;
@@ -234,6 +242,9 @@ impl Renderer {
             }
             // It is no mistake to keep what nobody needs.
             super::NOTHING
+            // They let the guest's processor reach shared memory in a way that this card does not have.
+            | MAP_FIRST..=MAP_LAST
+            | BIND_SHADER_PARTS
             | super::FORGET_IMAGE
             | super::FORGET_SURFACE
             | super::FORGET_PART
@@ -325,7 +336,7 @@ impl Renderer {
                     self.stretch((from, index), all, (to, index), all, false)?;
                 }
             }
-            FILL_WITH_ZEROS => {
+            FILL_WITH_ZEROS | FILL_WITH_ZEROS_2 => {
                 let id = args.get(0);
                 let device = &self.device;
                 let Some(surface) = self.surfaces.get_mut(&id) else { return Ok(()) };
@@ -499,14 +510,15 @@ impl Renderer {
                 continue; // Its pictures cannot be changed in parts.
             }
             let Format { block, bytes, .. } = surface.about.format;
+            let block_lines = surface.about.format.block_lines();
             let size = surface.about.size_of(index);
             let line = match pitch {
                 0 => size[0].div_ceil(block) * bytes,
                 _ => pitch as usize,
             };
-            let slice = line * size[1].div_ceil(block);
+            let slice = line * size[1].div_ceil(block_lines);
             let start = from_z as usize * slice
-                + from_y as usize / block * line
+                + from_y as usize / block_lines * line
                 + from_x as usize / block * bytes;
             // Where a line is in the region, and how much of it the guest has.
             let place = move |row: usize, z: usize, length: usize| {
@@ -664,8 +676,9 @@ impl Renderer {
         let [_, _, depth] = part.size();
         let [length, lines, _] = {
             let Format { block, bytes, .. } = about.format;
+            let block_lines = about.format.block_lines();
             let [width, height, depth] = about.widen(index, &part).size();
-            [width / block * bytes, height / block, depth]
+            [width / block * bytes, height / block_lines, depth]
         };
         let line = if line == 0 { length } else { line as usize };
         let slice = if slice == 0 { line * lines } else { slice as usize };

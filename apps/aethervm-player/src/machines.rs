@@ -25,6 +25,8 @@ const MACHINES_FOLDER: &str = "machines";
 pub const CONFIG_FILE: &str = "machine.txt";
 /// What the machine writes to its serial port, and what AetherVM has to say about it
 pub const LOG_FILE: &str = "log.txt";
+/// If there is such an empty file in the folder of a machine, it gets what the graphics card does.
+const GRAPHICS_FILE: &str = "graphics.rec";
 /// The firmware: its program, and the settings it has in a new machine
 const FIRMWARE_FOLDER: &str = "firmware";
 const FIRMWARE_CODE: &str = "OVMF_CODE_4M.fd";
@@ -540,6 +542,10 @@ pub fn run(folder: &Path) -> Result<(), Box<dyn Error>> {
     let has_gpu = match config.graphics {
         Graphics::Virtio => attach_screen(&mut vm, screen, config.gpu, folder),
         Graphics::VmWare => {
+            let file = folder.join(GRAPHICS_FILE);
+            if std::fs::metadata(&file).is_ok_and(|file| file.len() == 0) {
+                aethervm_core::record_graphics_to(&file);
+            }
             vm.attach_svga_display(Box::new(screen), config.gpu, config.newer_vmware)?;
             false
         }

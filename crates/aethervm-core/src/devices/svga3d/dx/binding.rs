@@ -30,11 +30,11 @@ const SET_CONSTANTS: u32 = 1148;
 const SET_VIEWS: u32 = 1149;
 const SET_SHADER: u32 = 1150;
 const SET_SAMPLERS: u32 = 1151;
-const DRAW: u32 = 1152;
+pub(super) const DRAW: u32 = 1152;
 const DRAW_INDEXED: u32 = 1153;
 const DRAW_INSTANCES: u32 = 1154;
 const DRAW_INDEXED_INSTANCES: u32 = 1155;
-const DRAW_AUTO: u32 = 1156;
+pub(super) const DRAW_AUTO: u32 = 1156;
 /// A shape that Direct3D 11 does not have
 const FAN: u32 = 6;
 const SET_LAYOUT: u32 = 1157;
@@ -56,9 +56,9 @@ const SET_PREDICATE: u32 = 1172;
 const SET_STREAMS: u32 = 1173;
 const SET_PORTS: u32 = 1174;
 const SET_SCISSORS: u32 = 1175;
-const CLEAR_TARGET: u32 = 1176;
-const CLEAR_DEPTH: u32 = 1177;
-const MAKE_LEVELS: u32 = 1181;
+pub(super) const CLEAR_TARGET: u32 = 1176;
+pub(super) const CLEAR_DEPTH: u32 = 1177;
+pub(super) const MAKE_LEVELS: u32 = 1181;
 const DEFINE_READ_VIEW: u32 = 1185;
 const DEFINE_TARGET_VIEW: u32 = 1187;
 const DEFINE_DEPTH_VIEW: u32 = 1189;
@@ -82,24 +82,24 @@ const GIVE_ALL_ANSWERS: u32 = 1214;
 const FENCE: u32 = 1216;
 const BIND_ALL_SHADERS: u32 = 1217;
 const HINT: u32 = 1218;
-const TAKE_BUFFER: u32 = 1219;
+pub(super) const TAKE_BUFFER: u32 = 1219;
 const MOVE_CONSTANTS: u32 = 1220;
 const MOVE_CONSTANTS_LAST: u32 = 1225;
 const BIND_ALL_SHADERS_IF: u32 = 1226;
 const GROW_TABLE: u32 = 1237;
 const DEFINE_WRITE_VIEW: u32 = 1245;
-const CLEAR_WRITE_VIEW: u32 = 1247;
-const CLEAR_WRITE_VIEW_FLOATS: u32 = 1248;
-const COPY_STRUCTURE_COUNT: u32 = 1249;
+pub(super) const CLEAR_WRITE_VIEW: u32 = 1247;
+pub(super) const CLEAR_WRITE_VIEW_FLOATS: u32 = 1248;
+pub(super) const COPY_STRUCTURE_COUNT: u32 = 1249;
 const SET_DRAWING_WRITES: u32 = 1250;
-const DRAW_INDEXED_BY_BUFFER: u32 = 1251;
-const DRAW_BY_BUFFER: u32 = 1252;
-const COMPUTE: u32 = 1253;
-const COMPUTE_BY_BUFFER: u32 = 1254;
+pub(super) const DRAW_INDEXED_BY_BUFFER: u32 = 1251;
+pub(super) const DRAW_BY_BUFFER: u32 = 1252;
+pub(super) const COMPUTE: u32 = 1253;
+pub(super) const COMPUTE_BY_BUFFER: u32 = 1254;
 const SET_STRUCTURE_COUNT: u32 = 1258;
 const COPY_TABLE: u32 = 1265;
 const SET_COMPUTING_WRITES: u32 = 1268;
-const SET_SMALLEST_LEVEL: u32 = 1269;
+pub(super) const SET_SMALLEST_LEVEL: u32 = 1269;
 const DEFINE_DEPTH_VIEW_2: u32 = 1272;
 const DEFINE_STREAM_OUTPUT_SHARED: u32 = 1273;
 const BIND_STREAM_OUTPUT: u32 = 1275;
@@ -344,8 +344,14 @@ impl Renderer {
     }
 
     /// Finds what the guest has described in the current context.
-    fn described(&self, kind: Kind, id: u32) -> Option<ViewOrder> {
+    pub(super) fn described(&self, kind: Kind, id: u32) -> Option<ViewOrder> {
         self.contexts.get(&self.current?)?.entry(kind, id).map(view_order)
+    }
+
+    /// The surfaces that the current context could draw or compute with
+    pub(super) fn used_surfaces(&self) -> Vec<u32> {
+        let context = self.current.and_then(|id| self.contexts.get(&id));
+        context.map_or(Vec::new(), Context::surfaces)
     }
 
     /// Runs a command that only changes what the current context knows. Returns whether it is one.

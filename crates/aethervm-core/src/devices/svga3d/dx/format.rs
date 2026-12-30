@@ -10,7 +10,8 @@ pub struct Format {
     /// The family that shares this layout. Textures are made of it, so that programs can look at
     /// them in every way that the family has.
     pub store: DXGI_FORMAT,
-    /// How many pixels wide and high the smallest part is that is stored together
+    /// How many pixels wide the smallest part is that is stored together. It is as high, but pairs
+    /// have just one line.
     pub block: usize,
     /// How many bytes that part takes
     pub bytes: usize,
@@ -22,7 +23,7 @@ pub const BUFFER: u32 = 37;
 /// The guest's number, what it means, the family, the size of a block and its bytes. Those up to 41
 /// and the ones called "Z" are from the time of DirectX 9.
 #[rustfmt::skip]
-const FORMATS: [(u32, DXGI_FORMAT, DXGI_FORMAT, usize, usize); 131] = [
+const FORMATS: [(u32, DXGI_FORMAT, DXGI_FORMAT, usize, usize); 134] = [
     (1, DXGI_FORMAT_B8G8R8X8_UNORM, DXGI_FORMAT_B8G8R8X8_TYPELESS, 1, 4),
     (2, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_TYPELESS, 1, 4),
     (3, DXGI_FORMAT_B5G6R5_UNORM, DXGI_FORMAT_B5G6R5_UNORM, 1, 2),
@@ -52,6 +53,7 @@ const FORMATS: [(u32, DXGI_FORMAT, DXGI_FORMAT, usize, usize); 131] = [
     (39, DXGI_FORMAT_R16G16_SNORM, DXGI_FORMAT_R16G16_TYPELESS, 1, 4),
     (40, DXGI_FORMAT_R16G16_UNORM, DXGI_FORMAT_R16G16_TYPELESS, 1, 4),
     (41, DXGI_FORMAT_R16G16B16A16_UNORM, DXGI_FORMAT_R16G16B16A16_TYPELESS, 1, 8),
+    (43, DXGI_FORMAT_YUY2, DXGI_FORMAT_YUY2, 2, 4),
     (46, DXGI_FORMAT_R32G32B32A32_TYPELESS, DXGI_FORMAT_R32G32B32A32_TYPELESS, 1, 16),
     (47, DXGI_FORMAT_R32G32B32A32_UINT, DXGI_FORMAT_R32G32B32A32_TYPELESS, 1, 16),
     (48, DXGI_FORMAT_R32G32B32A32_SINT, DXGI_FORMAT_R32G32B32A32_TYPELESS, 1, 16),
@@ -104,6 +106,8 @@ const FORMATS: [(u32, DXGI_FORMAT, DXGI_FORMAT, usize, usize); 131] = [
     (95, DXGI_FORMAT_R8_SNORM, DXGI_FORMAT_R8_TYPELESS, 1, 1),
     (96, DXGI_FORMAT_R8_SINT, DXGI_FORMAT_R8_TYPELESS, 1, 1),
     (98, DXGI_FORMAT_R9G9B9E5_SHAREDEXP, DXGI_FORMAT_R9G9B9E5_SHAREDEXP, 1, 4),
+    (99, DXGI_FORMAT_R8G8_B8G8_UNORM, DXGI_FORMAT_R8G8_B8G8_UNORM, 2, 4),
+    (100, DXGI_FORMAT_G8R8_G8B8_UNORM, DXGI_FORMAT_G8R8_G8B8_UNORM, 2, 4),
     (101, DXGI_FORMAT_BC1_TYPELESS, DXGI_FORMAT_BC1_TYPELESS, 4, 8),
     (102, DXGI_FORMAT_BC1_UNORM_SRGB, DXGI_FORMAT_BC1_TYPELESS, 4, 8),
     (103, DXGI_FORMAT_BC2_TYPELESS, DXGI_FORMAT_BC2_TYPELESS, 4, 16),
@@ -172,6 +176,11 @@ impl Format {
         FORMATS.iter().map(|&(number, view, store, block, bytes)| {
             (number, Self { view, store, block, bytes })
         })
+    }
+
+    /// How many lines are stored together.
+    pub fn block_lines(&self) -> usize {
+        if self.block == 2 { 1 } else { self.block }
     }
 
     pub fn is_buffer(&self) -> bool {
@@ -258,13 +267,16 @@ impl Format {
 
     /// Whether the family itself has no meaning, unlike those that are alone.
     fn is_typeless(&self) -> bool {
-        const ALONE: [DXGI_FORMAT; 6] = [
+        const ALONE: [DXGI_FORMAT; 9] = [
             DXGI_FORMAT_B5G6R5_UNORM,
             DXGI_FORMAT_B5G5R5A1_UNORM,
             DXGI_FORMAT_B4G4R4A4_UNORM,
             DXGI_FORMAT_A8_UNORM,
             DXGI_FORMAT_R11G11B10_FLOAT,
             DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+            DXGI_FORMAT_R8G8_B8G8_UNORM,
+            DXGI_FORMAT_G8R8_G8B8_UNORM,
+            DXGI_FORMAT_YUY2,
         ];
         !ALONE.contains(&self.store)
     }

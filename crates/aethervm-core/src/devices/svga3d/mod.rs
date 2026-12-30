@@ -3,6 +3,7 @@
 
 mod device;
 pub mod dx;
+pub mod record;
 mod surface;
 
 pub use device::abilities;

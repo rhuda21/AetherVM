@@ -120,9 +120,10 @@ impl Blitter {
         let mut source = from.object.resource.clone();
         let (mut level, mut side) = (from.index % from.about.levels, from.index / from.about.levels);
         let (mut start, mut size) = (from.part.start, from.about.size_of(from.index));
-        let block = from.about.format.block;
+        let format = from.about.format;
         // What the graphics card has is as large as its blocks.
-        size = [size[0].next_multiple_of(block), size[1].next_multiple_of(block), 1];
+        size[0] = size[0].next_multiple_of(format.block);
+        size = [size[0], size[1].next_multiple_of(format.block_lines()), 1];
         if is_same || from.object.binds & reads == 0 {
             let part = from.about.widen(from.index, &from.part);
             let (spare, spare_size) = drawing(from.about, part.size(), Purpose::Source)?;

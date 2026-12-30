@@ -116,7 +116,7 @@ impl Picture {
     }
 
     pub fn is_on_card(&self) -> bool {
-        self.is_on_card
+        self.is_on_card && self.changed.is_empty()
     }
 
     /// The size that the user wants.

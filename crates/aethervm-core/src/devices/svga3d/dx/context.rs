@@ -359,6 +359,26 @@ impl Context {
     }
 
     /// Gives an entry of a table, if the guest has described it.
+    /// All surfaces that are chosen for something, some of them several times
+    pub fn surfaces(&self) -> Vec<u32> {
+        let stage = |number: usize, part: &Range<usize>| {
+            let start = STAGES + number * STAGE_SIZE;
+            self.words[start + part.start..start + part.end].iter().copied()
+        };
+        let seen = |kind: Kind, id: u32| self.entry(kind, id).map(|entry| entry[0]);
+        let mut surfaces: Vec<_> = self.words[VERTEX_BUFFERS].iter().copied().step_by(3).collect();
+        surfaces.push(self.words[INDEX_BUFFER]);
+        surfaces.extend(&self.words[STREAMS]);
+        surfaces.extend(seen(Kind::DepthView, self.words[DEPTH_VIEW]));
+        surfaces.extend(self.words[TARGETS].iter().filter_map(|&id| seen(Kind::TargetView, id)));
+        surfaces.extend(self.words[WRITE_VIEWS].iter().filter_map(|&id| seen(Kind::WriteView, id)));
+        for number in 0..STAGE_COUNT {
+            surfaces.extend(stage(number, &CONSTANTS).step_by(3));
+            surfaces.extend(stage(number, &VIEWS).filter_map(|id| seen(Kind::ReadView, id)));
+        }
+        surfaces
+    }
+
     pub fn entry(&self, kind: Kind, id: u32) -> Option<&[u32]> {
         self.tables[kind as usize].entries.get(&id).map(|entry| &entry[..])
     }
@@ -428,7 +448,10 @@ impl Context {
         // Without a place nothing can be used. The guest will tell what there is in the next one.
         let Some(home) = table.home else { return true };
         self.changes |= changes_by(index);
-        (table.entries, table.end) = (HashMap::new(), 0);
+        // Windows moves tables to larger memory without asking what is in them. So what the card knows
+        // counts more than what is there.
+        let known = std::mem::take(&mut table.entries);
+        let known_end = std::mem::take(&mut table.end);
         if index == Kind::Shader as usize {
             self.shaders.clear();
             self.stream_shaders.clear();
@@ -445,7 +468,8 @@ impl Context {
         let entries = (0..).zip(words.chunks_exact(size));
         let is_used = |entry: &(u32, &[u32])| entry.1.iter().any(|&word| word != 0);
         table.entries = entries.filter(is_used).map(|(id, entry)| (id, entry.into())).collect();
-        table.end = count as u32;
+        table.entries.extend(known);
+        table.end = known_end.max(count as u32);
         true
     }
 
@@ -491,6 +515,20 @@ mod tests {
     use super::*;
 
     const HOME: u32 = 2;
+
+    #[test]
+    fn keeps_entries_when_tables_move() {
+        let memory = Memory::new();
+        let table = Kind::ReadView as u32;
+        let mut context = Context::new();
+        assert!(context.bind_table(table, HOME, 0, &memory));
+        context.describe(Kind::ReadView, 3, &[&[7, 8]]);
+        // Nobody wrote it into this memory.
+        assert!(context.bind_table(table, HOME, 4096, &memory));
+        assert_eq!(context.entry(Kind::ReadView, 3).unwrap()[..2], [7, 8]);
+        assert!(context.bind_table(table, HOME, 0, &memory));
+        assert!(context.entry(Kind::ReadView, 3).is_none());
+    }
 
     #[test]
     fn comes_back_from_the_guest() {

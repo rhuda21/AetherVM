@@ -1,5 +1,6 @@
 //! They run on the host's graphics card, and do nothing on computers without one.
 
+use super::super as older;
 use super::super::tests::Memory;
 use super::*;
 use windows::core::{s, PCSTR};
@@ -1390,4 +1391,84 @@ fn shows_the_screen_itself() {
     // Nothing to show, but no reason to go back to copying either
     assert!(bench.renderer.update_screen((16, 8), [9, 0, 0], [0, 0, 5, 5]));
     bench.finish();
+}
+
+#[test]
+fn works_beside_directx_9() {
+
+    const RED: u32 = 0xFFFF_0000;
+    let Ok(mut both) = Both::new() else { return };
+    let memory = Memory::new();
+    let run = |both: &mut Both, command: u32, args: &[u32]| {
+        both.run(command, args, &memory);
+    };
+    let define = |id: u32| [id, 0x181_0040, 0, 2, 1, 0, 0, 0, 0, 16, 8, 1, 1, 0];
+    // This one is there before anything of DirectX 9.
+    run(&mut both, DEFINE_4, &define(1));
+    run(&mut both, older::SHARED_SURFACE_BIND, &[1, HOME]);
+    assert!(memory.write(Home::Shared(HOME), 0, &[7; 16 * 8 * 4]));
+    run(&mut both, older::TAKE_SURFACE, &[1]);
+    run(&mut both, older::SHARED_CONTEXT_DEFINE, &[5]);
+    run(&mut both, older::SET_TARGET, &[5, 2, 1, 0, 0]);
+    run(&mut both, older::SET_VIEWPORT, &[5, 0, 0, 16, 8]);
+    run(&mut both, older::CLEAR, &[5, 1, RED, 0, 0, 0, 0, 8, 8]);
+    run(&mut both, DEFINE_4, &define(2));
+    run(&mut both, FILL_WITH_ZEROS_2, &[2]);
+    assert!(both.lent.contains(&1) && both.lent.contains(&2));
+    // What was there and what was drawn
+    let pixels = |shown: Shown| {
+        let at = |x: usize| u32::from_le_bytes(shown.pixels[x * 4..][..4].try_into().unwrap());
+        (at(0), at(12))
+    };
+    assert_eq!(pixels(both.part([1, 0, 0], [0, 0, 16, 8]).unwrap()), (RED, 0x0707_0707));
+    assert_eq!(pixels(both.part([2, 0, 0], [0, 0, 16, 8]).unwrap()), (0, 0));
+    let show = [1, 0, 2, 0, 0, 0, 0, 16, 8, 1, 0, 0, 0, 16, 8, 1, 0];
+    run(&mut both, SHOW_STRETCHED, &show);
+    assert!(both.lent.contains(&2));
+    assert_eq!(pixels(both.part([2, 0, 0], [0, 0, 16, 8]).unwrap()).0 & 0xFF_FFFF, RED & 0xFF_FFFF);
+    // DirectX 10 needs the same again.
+    run(&mut both, COPY_WHOLE, &[2, 1]);
+    assert!(both.lent.is_empty());
+    assert_eq!(pixels(both.part([2, 0, 0], [0, 0, 16, 8]).unwrap()), (RED, 0x0707_0707));
+    // And once more the other way around, into the guest's memory
+    run(&mut both, older::CLEAR, &[5, 1, 0xFF00_00FF, 0, 0, 8, 0, 8, 8]);
+    run(&mut both, older::GIVE_SURFACE, &[1]);
+    let mut line = [0; 64];
+    assert!(memory.read(Home::Shared(HOME), 0, &mut line));
+    assert_eq!((&line[..4], &line[48..52]), (&RED.to_le_bytes()[..], &[0xFF, 0, 0, 0xFF][..]));
+    run(&mut both, older::SHARED_SURFACE_DESTROY, &[1]);
+    run(&mut both, 1120, &[2, 0, 0]);
+    assert_eq!(both.take_complaints(), [""; 0]);
+}
+
+#[test]
+fn keeps_pairs_of_pixels() {
+    let Ok(mut renderer) = Renderer::new() else { return };
+    let memory = Memory::new();
+    let bytes: Vec<u8> = (0..6 * 3 * 2).map(|i| i as u8 * 7).collect();
+    for (id, kind) in [(1, 99), (2, 100), (3, 43)] {
+        let define = [id, 0x1008, 0, kind, 1, 0, 0, 0, 0, 6, 3, 1, 1, 0];
+        renderer.run(DEFINE_4, &define, &memory);
+        renderer.run(older::SHARED_SURFACE_BIND, &[id, HOME], &memory);
+        assert!(memory.write(Home::Shared(HOME), 0, &bytes));
+        renderer.run(older::TAKE_SURFACE, &[id], &memory);
+        renderer.surfaces.get_mut(&id).unwrap().object(&renderer.device).unwrap();
+        assert!(memory.write(Home::Shared(HOME), 0, &[0; 36]));
+        renderer.run(older::GIVE_SURFACE, &[id], &memory);
+        let mut back = [0; 36];
+        assert!(memory.read(Home::Shared(HOME), 0, &mut back));
+        assert_eq!((renderer.take_complaints(), &back[..]), (vec![], &bytes[..]), "{kind}");
+    }
+}
+
+/// VMware's own card has all of these, and Windows' driver only starts DirectX 11 if it finds what
+/// it needs.
+#[test]
+fn offers_what_windows_needs() {
+    let Ok(abilities) = abilities() else { return };
+    let ability = |number| abilities.iter().find(|entry| entry[0] == number).map(|entry| entry[1]);
+    assert_eq!([64, 98, 142].map(ability), [Some(8), Some(15), Some(0x41)]);
+    for (number, needed) in [(198, 0xE3), (199, 0xE3), (107, 0x26B), (108, 0x26B), (149, 0x1E3)] {
+        assert_eq!(ability(number).unwrap() & needed, needed, "{number}");
+    }
 }

@@ -40,6 +40,8 @@ pub struct Device {
     pub moves_constants: bool,
     /// How many places shaders have to write into
     pub write_places: usize,
+    /// Whether colors can be combined bit by bit
+    has_logic: bool,
     spares: RefCell<Vec<(Key, ID3D11Resource)>>,
     /// Bytes on their way to the graphics card
     pub scratch: RefCell<Vec<u8>>,
@@ -80,6 +82,7 @@ impl Device {
         let is_newest = unsafe { device.GetFeatureLevel() }.0 >= D3D_FEATURE_LEVEL_11_1.0;
         Ok(Self {
             moves_constants: options.ConstantBufferOffsetting.as_bool(),
+            has_logic: options.OutputMergerLogicOp.as_bool(),
             write_places: if is_newest { 64 } else { 8 },
             device,
             context: context.cast()?,
@@ -268,19 +271,22 @@ fn entry_of(number: u32) -> Option<u32> {
 }
 
 /// What can be done with surfaces of a format.
-fn format_abilities(device: &Device, format: &Format) -> u32 {
+fn format_abilities(device: &Device, number: u32, format: &Format) -> u32 {
     const VERTICES: u32 = 1 << 8;
     if format.is_buffer() {
         return 1 | VERTICES;
     }
     let has = device.support(format.view);
     let is_flat = has & D3D11_FORMAT_SUPPORT_TEXTURE2D.0 as u32 != 0;
+    // Shaders can read the depths from the time of DirectX 9 as they are. Films are only for copying.
+    let is_older_depth = matches!(number, 8 | 9 | 38 | 118..=120);
+    let is_film = format.view == DXGI_FORMAT_YUY2;
     let is_read = D3D11_FORMAT_SUPPORT_SHADER_SAMPLE.0 | D3D11_FORMAT_SUPPORT_SHADER_LOAD.0;
     let samples = unsafe { device.device.CheckMultisampleQualityLevels(format.view, 4) };
     let bit = |is_there: bool, bit: u32| if is_there { 1 << bit } else { 0 };
     let is = |what: i32, number: u32| bit(has & what as u32 != 0, number);
     bit(has != 0, 0)
-        | is(is_read, 1)
+        | bit(is_older_depth || has & is_read as u32 != 0 && !is_film, 1)
         | is(D3D11_FORMAT_SUPPORT_RENDER_TARGET.0, 2)
         | is(D3D11_FORMAT_SUPPORT_DEPTH_STENCIL.0, 3)
         | is(D3D11_FORMAT_SUPPORT_BLENDABLE.0, 4)
@@ -297,8 +303,12 @@ pub fn abilities() -> Result<Vec<[u32; 2]>> {
     const CONTEXTS: u32 = 95;
     const VERTEX_BUFFERS: u32 = 97;
     const CONSTANT_BUFFERS: u32 = 98;
+    const TARGETS: u32 = 64;
+    const LOGIC: u32 = 248;
     let device = Device::new()?;
-    let mut entries = vec![[CONTEXTS, 1], [VERTEX_BUFFERS, 32], [CONSTANT_BUFFERS, 14]];
+    // Cards count one more place for constants, which programs cannot use.
+    let mut entries = vec![[CONTEXTS, 1], [VERTEX_BUFFERS, 32], [CONSTANT_BUFFERS, 15]];
+    entries.extend([[TARGETS, 8], [LOGIC, device.has_logic as u32]]);
     let buffer = Format::of(BUFFER).map(|format| (BUFFER, format));
     // DirectX 10.1 and 11, and several samples for each pixel
     const NEWER: u32 = 244;
@@ -321,7 +331,7 @@ pub fn abilities() -> Result<Vec<[u32; 2]>> {
     }
     for (number, format) in Format::all().chain(buffer) {
         if let Some(entry) = entry_of(number) {
-            entries.push([entry, format_abilities(&device, &format)]);
+            entries.push([entry, format_abilities(&device, number, &format)]);
         }
     }
     Ok(entries)

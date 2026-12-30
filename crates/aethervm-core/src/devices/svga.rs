@@ -7,7 +7,7 @@
 use super::basic_display::{Clock, Layout, MappedBar, Picture, SizeRegisters};
 use super::svga_buffers::{HEADER_SIZE, Header, Queue, Status};
 use super::svga_memory::{self, PAGE, SharedMemory};
-use super::svga3d::{Engine, Home, Regions, Renderer, Shown, dx};
+use super::svga3d::{Engine, Home, Regions, Renderer, Shown, dx, record};
 use super::svga_trace::{Kind, Trace};
 use super::pci::{ConfigSpace, FIXED_PORTS, Msi, PORT_COUNT, PciDevice};
 use super::virtio_gpu::Display;
@@ -435,9 +435,10 @@ impl Svga {
     fn ability_3d(&self, number: u32) -> u32 {
         // Their count and kind come first, and then a number before each.
         let entries = self.abilities_3d.get(2..).unwrap_or(&[]).chunks_exact(2);
-        let entry = entries.clone().find(|entry| entry[0] == number);
-        let more = || self.more_abilities.iter().find(|entry| entry[0] == number);
-        entry.map(|entry| entry[1]).or_else(|| more().map(|entry| entry[1])).unwrap_or(0)
+        let entry = entries.into_iter().find(|entry| entry[0] == number);
+        // What is only there with DirectX 11 matters more.
+        let newer = self.more_abilities.iter().find(|entry| entry[0] == number);
+        newer.map(|entry| entry[1]).or(entry.map(|entry| entry[1])).unwrap_or(0)
     }
 
     fn write_register(&mut self, register: usize, val: u32, mem: &GuestMemory) {
@@ -611,10 +612,19 @@ impl Svga {
             println!("[AetherVM] The guest's pictures {way} the graphics card.");
             is_shown
         });
+        // The picture on the card and that in memory do not know what the other got.
+        let whole = [0, 0, picture.size().0, picture.size().1];
+        let was_on_card = picture.is_on_card();
         if shows_card && renderer.update_screen(picture.size(), self.target, part) {
+            if !was_on_card {
+                renderer.update_screen(picture.size(), self.target, whole);
+            }
             picture.use_card();
-        } else if let Some(shown) = renderer.part(self.target, part) {
-            self.show(&shown);
+        } else {
+            let part = if was_on_card { whole } else { part };
+            if let Some(shown) = renderer.part(self.target, part) {
+                self.show(&shown);
+            }
         }
     }
 
@@ -682,10 +692,10 @@ impl Svga {
     }
 
     fn make_renderer(&self) -> windows::core::Result<Box<dyn Engine>> {
-        Ok(match self.level {
-            Level::DirectX11 => Box::new(dx::Renderer::new()?),
+        Ok(record::listen_to(match self.level {
+            Level::DirectX11 => Box::new(dx::Both::new()?),
             _ => Box::new(Renderer::new()?),
-        })
+        }))
     }
 
     /// Runs a command for 3D.

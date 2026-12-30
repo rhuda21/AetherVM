@@ -142,6 +142,10 @@ impl About {
         self.is_depth() || self.samples > 1
     }
 
+    pub fn is_cube(&self) -> bool {
+        self.has(CUBE)
+    }
+
     /// Whether the guest sees it as a list of pictures.
     pub fn is_array(&self) -> bool {
         self.has(LIST)
@@ -163,7 +167,7 @@ impl About {
     fn layout(&self, index: usize) -> [usize; 3] {
         let [width, height, depth] = self.size_of(index);
         let Format { block, bytes, .. } = self.format;
-        [width.div_ceil(block) * bytes, height.div_ceil(block), depth]
+        [width.div_ceil(block) * bytes, height.div_ceil(self.format.block_lines()), depth]
     }
 
     pub fn byte_count(&self) -> usize {
@@ -188,20 +192,20 @@ impl About {
         let before = index / self.levels * side + (0..level).map(whole).sum::<usize>();
         let Format { block, bytes, .. } = self.format;
         let [x, y, z] = part.start;
-        let start = before + z * slice(level) + y / block * line(level) + x / block * bytes;
+        let y = y / self.format.block_lines();
+        let start = before + z * slice(level) + y * line(level) + x / block * bytes;
         [start, line(level), slice(level)]
     }
 
     /// Makes a part larger until it has whole blocks, or all if that is needed.
     pub fn widen(&self, index: usize, part: &Cuboid) -> Cuboid {
-        let block = self.format.block;
+        let blocks = [self.format.block, self.format.block_lines(), 1];
         if self.is_whole() {
             return Cuboid::all(self.size_of(index));
         }
-        let round = |i: usize| if i == 2 { 1 } else { block };
         Cuboid {
-            start: [0, 1, 2].map(|i| part.start[i] / round(i) * round(i)),
-            end: [0, 1, 2].map(|i| part.end[i].next_multiple_of(round(i))),
+            start: [0, 1, 2].map(|i| part.start[i] / blocks[i] * blocks[i]),
+            end: [0, 1, 2].map(|i| part.end[i].next_multiple_of(blocks[i])),
         }
     }
 
@@ -209,7 +213,7 @@ impl About {
     fn rows(&self, part: &Cuboid) -> (usize, usize) {
         let Format { block, bytes, .. } = self.format;
         let [width, height, _] = part.size();
-        (width.div_ceil(block) * bytes, height.div_ceil(block))
+        (width.div_ceil(block) * bytes, height.div_ceil(self.format.block_lines()))
     }
 
     /// Finds a way to make it that the graphics card knows.
@@ -275,8 +279,8 @@ impl About {
                 misc |= D3D11_RESOURCE_MISC_RESOURCE_CLAMP.0;
             }
             // The largest picture must have whole blocks.
-            let block = self.format.block;
-            size = [size[0].next_multiple_of(block), size[1].next_multiple_of(block), size[2]];
+            size[0] = size[0].next_multiple_of(self.format.block);
+            size[1] = size[1].next_multiple_of(self.format.block_lines());
         }
         Plan {
             shape: self.shape,
@@ -319,6 +323,11 @@ impl Surface {
             depth_views: Views::default(),
             write_views: Views::default(),
         })
+    }
+
+    /// Whether nothing was ever put into it
+    pub fn is_empty(&self) -> bool {
+        self.object.is_none() && self.copy.is_none()
     }
 
     /// Which picture is meant by a side and a level.

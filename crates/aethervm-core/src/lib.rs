@@ -26,6 +26,7 @@ use devices::ps2::Ps2Keyboard;
 use devices::svga::Svga;
 pub use devices::svga::Level as SvgaLevel;
 use devices::svga3d;
+pub use devices::svga3d::record::record_to as record_graphics_to;
 use devices::usb_sound::UsbSound;
 use devices::xhci::Xhci;
 use devices::virtio_blk::VirtioBlk;

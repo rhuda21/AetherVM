@@ -69,6 +69,11 @@ impl Image {
         self.bytes.resize(self.byte_count(), 0);
     }
 
+    /// Whether nothing was ever put into it
+    pub fn is_empty(&self) -> bool {
+        self.bytes.is_empty() && !self.is_newer_there
+    }
+
     pub fn is_newer_there(&self) -> bool {
         self.is_newer_there
     }
