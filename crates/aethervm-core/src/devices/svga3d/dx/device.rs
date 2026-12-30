@@ -40,6 +40,8 @@ pub struct Device {
     pub moves_constants: bool,
     /// How many places shaders have to write into
     pub write_places: usize,
+    /// The most samples that can be drawn with where there is no picture, or 0
+    pub forced_samples: u32,
     /// Whether colors can be combined bit by bit
     has_logic: bool,
     spares: RefCell<Vec<(Key, ID3D11Resource)>>,
@@ -80,7 +82,20 @@ impl Device {
         let to = (&raw mut options).cast();
         _ = unsafe { device.CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS, to, size) };
         let is_newest = unsafe { device.GetFeatureLevel() }.0 >= D3D_FEATURE_LEVEL_11_1.0;
+        // Not every card has the most.
+        let forces = |count: &u32| {
+            let about = D3D11_RASTERIZER_DESC1 {
+                FillMode: D3D11_FILL_SOLID,
+                CullMode: D3D11_CULL_NONE,
+                ForcedSampleCount: *count,
+                ..Default::default()
+            };
+            let host = device.cast::<ID3D11Device1>();
+            host.is_ok_and(|host| unsafe { host.CreateRasterizerState1(&about, None) }.is_ok())
+        };
+        let forced_samples = [16, 8].into_iter().find(|count| is_newest && forces(count));
         Ok(Self {
+            forced_samples: forced_samples.unwrap_or(0),
             moves_constants: options.ConstantBufferOffsetting.as_bool(),
             has_logic: options.OutputMergerLogicOp.as_bool(),
             write_places: if is_newest { 64 } else { 8 },
@@ -273,6 +288,10 @@ fn entry_of(number: u32) -> Option<u32> {
 /// What can be done with surfaces of a format.
 fn format_abilities(device: &Device, number: u32, format: &Format) -> u32 {
     const VERTICES: u32 = 1 << 8;
+    const ONLY_COPIED: [u32; 2] = [42, 97];
+    if ONLY_COPIED.contains(&number) {
+        return 1;
+    }
     if format.is_buffer() {
         return 1 | VERTICES;
     }
@@ -322,7 +341,7 @@ pub fn abilities() -> Result<Vec<[u32; 2]>> {
     const FORCED_SAMPLES: u32 = 260;
     let is_newest = device.write_places > 8;
     entries.push([WRITES_EVERYWHERE, is_newest as u32]);
-    entries.push([FORCED_SAMPLES, if is_newest { 8 } else { 0 }]);
+    entries.push([FORCED_SAMPLES, device.forced_samples]);
     for (entry, count) in SAMPLES {
         let kinds = [DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_D24_UNORM_S8_UINT].map(|format| {
             unsafe { device.device.CheckMultisampleQualityLevels(format, count) }.unwrap_or(0)
@@ -332,6 +351,13 @@ pub fn abilities() -> Result<Vec<[u32; 2]>> {
     for (number, format) in Format::all().chain(buffer) {
         if let Some(entry) = entry_of(number) {
             entries.push([entry, format_abilities(&device, number, &format)]);
+        }
+    }
+    // DirectX 9 is there as well, and has some kinds that newer ones do not.
+    let older = super::super::newer_abilities().unwrap_or_default();
+    for (number, abilities) in older {
+        if let Some(entry) = entry_of(number).filter(|_| Format::of(number).is_none()) {
+            entries.push([entry, abilities]);
         }
     }
     Ok(entries)

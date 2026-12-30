@@ -21,9 +21,10 @@ pub struct Format {
 pub const BUFFER: u32 = 37;
 
 /// The guest's number, what it means, the family, the size of a block and its bytes. Those up to 41
-/// and the ones called "Z" are from the time of DirectX 9.
+/// and the ones called "Z" are from the time of DirectX 9. 42 and 97 are only for copying, and
+/// stored like something else of their size.
 #[rustfmt::skip]
-const FORMATS: [(u32, DXGI_FORMAT, DXGI_FORMAT, usize, usize); 134] = [
+const FORMATS: [(u32, DXGI_FORMAT, DXGI_FORMAT, usize, usize); 137] = [
     (1, DXGI_FORMAT_B8G8R8X8_UNORM, DXGI_FORMAT_B8G8R8X8_TYPELESS, 1, 4),
     (2, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_TYPELESS, 1, 4),
     (3, DXGI_FORMAT_B5G6R5_UNORM, DXGI_FORMAT_B5G6R5_UNORM, 1, 2),
@@ -43,6 +44,7 @@ const FORMATS: [(u32, DXGI_FORMAT, DXGI_FORMAT, usize, usize); 134] = [
     (20, DXGI_FORMAT_R8G8_SNORM, DXGI_FORMAT_R8G8_TYPELESS, 1, 2),
     (24, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_TYPELESS, 1, 8),
     (25, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32G32B32A32_TYPELESS, 1, 16),
+    (27, DXGI_FORMAT_R8G8_SNORM, DXGI_FORMAT_R8G8_TYPELESS, 1, 2),
     (28, DXGI_FORMAT_R8G8B8A8_SNORM, DXGI_FORMAT_R8G8B8A8_TYPELESS, 1, 4),
     (32, DXGI_FORMAT_A8_UNORM, DXGI_FORMAT_A8_UNORM, 1, 1),
     (33, DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R16_TYPELESS, 1, 2),
@@ -53,6 +55,7 @@ const FORMATS: [(u32, DXGI_FORMAT, DXGI_FORMAT, usize, usize); 134] = [
     (39, DXGI_FORMAT_R16G16_SNORM, DXGI_FORMAT_R16G16_TYPELESS, 1, 4),
     (40, DXGI_FORMAT_R16G16_UNORM, DXGI_FORMAT_R16G16_TYPELESS, 1, 4),
     (41, DXGI_FORMAT_R16G16B16A16_UNORM, DXGI_FORMAT_R16G16B16A16_TYPELESS, 1, 8),
+    (42, DXGI_FORMAT_R8G8_B8G8_UNORM, DXGI_FORMAT_R8G8_B8G8_UNORM, 2, 4),
     (43, DXGI_FORMAT_YUY2, DXGI_FORMAT_YUY2, 2, 4),
     (46, DXGI_FORMAT_R32G32B32A32_TYPELESS, DXGI_FORMAT_R32G32B32A32_TYPELESS, 1, 16),
     (47, DXGI_FORMAT_R32G32B32A32_UINT, DXGI_FORMAT_R32G32B32A32_TYPELESS, 1, 16),
@@ -105,6 +108,7 @@ const FORMATS: [(u32, DXGI_FORMAT, DXGI_FORMAT, usize, usize); 134] = [
     (94, DXGI_FORMAT_R8_UINT, DXGI_FORMAT_R8_TYPELESS, 1, 1),
     (95, DXGI_FORMAT_R8_SNORM, DXGI_FORMAT_R8_TYPELESS, 1, 1),
     (96, DXGI_FORMAT_R8_SINT, DXGI_FORMAT_R8_TYPELESS, 1, 1),
+    (97, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8_TYPELESS, 1, 1),
     (98, DXGI_FORMAT_R9G9B9E5_SHAREDEXP, DXGI_FORMAT_R9G9B9E5_SHAREDEXP, 1, 4),
     (99, DXGI_FORMAT_R8G8_B8G8_UNORM, DXGI_FORMAT_R8G8_B8G8_UNORM, 2, 4),
     (100, DXGI_FORMAT_G8R8_G8B8_UNORM, DXGI_FORMAT_G8R8_G8B8_UNORM, 2, 4),
@@ -302,7 +306,7 @@ mod tests {
             assert_ne!(format.plain(), Some(DXGI_FORMAT_UNKNOWN));
         }
         assert!(Format::of(BUFFER).unwrap().is_buffer());
-        assert_eq!((Format::of(0), Format::of(97), Format::of(5000)), (None, None, None));
+        assert_eq!((Format::of(0), Format::of(121), Format::of(5000)), (None, None, None));
         assert!(Format::of(80).unwrap().is_depth() && !Format::of(79).unwrap().is_depth());
         assert_eq!(Format::of(117).unwrap().plain(), Some(DXGI_FORMAT_B8G8R8X8_UNORM));
         for number in [77, 80, 75, 37, 46 + 3, 82] {

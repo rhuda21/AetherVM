@@ -27,8 +27,8 @@ const fn four(name: &[u8; 4]) -> D3DFORMAT {
 /// Not pixels, but any bytes
 pub const BUFFER: u32 = 37;
 /// The guest's number, the host's, the size of a block and its bytes, and the number of the entry
-/// that tells the guest what can be done with it
-const FORMATS: [(u32, D3DFORMAT, usize, usize, usize); 36] = [
+/// that tells the guest what can be done with it, if there is one
+const FORMATS: [(u32, D3DFORMAT, usize, usize, usize); 39] = [
     (1, D3DFMT_X8R8G8B8, 1, 4, 32),
     (2, D3DFMT_A8R8G8B8, 1, 4, 33),
     (3, D3DFMT_R5G6B5, 1, 2, 38),
@@ -38,6 +38,7 @@ const FORMATS: [(u32, D3DFORMAT, usize, usize, usize); 36] = [
     (8, D3DFMT_D16, 1, 2, 43),
     (9, D3DFMT_D24S8, 1, 4, 44),
     (11, D3DFMT_L8, 1, 1, 42),
+    (12, D3DFMT_A4L4, 1, 1, usize::MAX),
     (13, D3DFMT_L16, 1, 2, 39),
     (14, D3DFMT_A8L8, 1, 2, 40),
     (15, D3DFMT_DXT1, 4, 8, 46),
@@ -50,8 +51,10 @@ const FORMATS: [(u32, D3DFORMAT, usize, usize, usize); 36] = [
     (24, D3DFMT_A16B16G16R16F, 1, 8, 60),
     (25, D3DFMT_A32B32G32R32F, 1, 16, 61),
     (26, D3DFMT_A2R10G10B10, 1, 4, 34),
+    (27, D3DFMT_V8U8, 1, 2, 53),
     (28, D3DFMT_Q8W8V8U8, 1, 4, 54),
     (29, D3DFMT_CxV8U8, 1, 2, 55),
+    (30, D3DFMT_X8L8V8U8, 1, 4, 51),
     (31, D3DFMT_A2W10V10U10, 1, 4, 52),
     (32, D3DFMT_A8, 1, 1, 41),
     (33, D3DFMT_R16F, 1, 2, 56),
@@ -121,6 +124,27 @@ fn format_abilities(d3d: &IDirect3D9Ex, format: D3DFORMAT) -> u32 {
     abilities
 }
 
+/// What can be done with each kind of pixels, the way that cards for DirectX 10 tell it
+pub fn newer_abilities() -> Result<Vec<(u32, u32)>> {
+    let d3d = unsafe { Direct3DCreate9Ex(D3D_SDK_VERSION) }?;
+    let abilities = |format: D3DFORMAT| {
+        let is = |usage: i32| can(&d3d, usage, D3DRTYPE_TEXTURE, format);
+        let blends = D3DUSAGE_RENDERTARGET | D3DUSAGE_QUERY_POSTPIXELSHADER_BLENDING;
+        let bits = [
+            (is(0), 1 << 0 | 1 << 1),
+            (is(D3DUSAGE_RENDERTARGET), 1 << 2),
+            (is(D3DUSAGE_DEPTHSTENCIL), 1 << 3),
+            (is(blends), 1 << 4),
+            (is(D3DUSAGE_QUERY_WRAPANDMIP), 1 << 5),
+            // DirectX 9 has no lists of pictures but cubes.
+            (can(&d3d, 0, D3DRTYPE_CUBETEXTURE, format), 1 << 6),
+            (can(&d3d, 0, D3DRTYPE_VOLUMETEXTURE, format), 1 << 7),
+        ];
+        bits.iter().filter(|bit| bit.0).fold(0, |all, bit| all | bit.1)
+    };
+    Ok(FORMATS.iter().map(|format| (format.0, abilities(format.1))).collect())
+}
+
 const ENTRY_COUNT: usize = 92;
 /// Tells the guest that what follows are numbered abilities
 const RECORD_KIND: u32 = 0x100;
@@ -182,7 +206,9 @@ pub fn abilities() -> Result<Vec<u32>> {
         entries[entry] = val;
     }
     for (_, format, _, _, entry) in FORMATS {
-        entries[entry] = format_abilities(&d3d, format);
+        if let Some(place) = entries.get_mut(entry) {
+            *place = format_abilities(&d3d, format);
+        }
     }
     let mut record = vec![2 + 2 * ENTRY_COUNT as u32, RECORD_KIND];
     record.extend(entries.iter().enumerate().flat_map(|(i, &val)| [i as u32, val]));
@@ -338,7 +364,7 @@ mod tests {
         for (number, _, block, bytes, entry) in FORMATS {
             let format = Format::of(number).unwrap();
             assert_eq!((format.block, format.bytes), (block, bytes));
-            assert!((32..ENTRY_COUNT).contains(&entry));
+            assert!(entry == usize::MAX || (32..ENTRY_COUNT).contains(&entry));
             assert!(!format.is_buffer());
         }
         assert!(Format::of(BUFFER).unwrap().is_buffer());

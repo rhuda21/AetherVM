@@ -8,6 +8,7 @@ mod surface;
 
 pub use device::abilities;
 
+pub use device::newer_abilities;
 use device::{rect, Device, Format};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};

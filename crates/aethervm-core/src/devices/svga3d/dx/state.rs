@@ -218,9 +218,10 @@ impl States {
         let host = &device.device;
         // Direct3D knows these numbers of samples.
         let count = match about.get(FORCED).map_or(0, |count| count & 0xFF) {
-            count if count < 2 || device.write_places <= 8 => 0,
-            2..=4 => 4,
-            _ => 8,
+            0 | 1 => 0,
+            2..=4 => device.forced_samples.min(4),
+            5..=8 => device.forced_samples.min(8),
+            _ => device.forced_samples,
         };
         let make = |made: &mut Option<ID3D11RasterizerState>| unsafe {
             let plain = raster(about);

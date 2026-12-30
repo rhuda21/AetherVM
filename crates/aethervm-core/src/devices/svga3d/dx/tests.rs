@@ -1472,3 +1472,27 @@ fn offers_what_windows_needs() {
         assert_eq!(ability(number).unwrap() & needed, needed, "{number}");
     }
 }
+
+/// Direct3D 11 has nothing like these kinds of pixels, but Direct3D 9 does.
+#[test]
+fn has_kinds_that_only_directx_9_knows() {
+    let Ok(abilities) = abilities() else { return };
+    let memory = Memory::new();
+    for kind in [12, 22, 26, 30, 31] {
+        let ability = abilities.iter().find(|entry| entry[0] == kind + 99).unwrap()[1];
+        if ability & 1 == 0 {
+            continue; // This host's card has it not.
+        }
+        let mut both = Both::new().unwrap();
+        let bytes: Vec<u8> = (1..=if kind == 12 { 32 } else { 128 }).collect();
+        both.run(DEFINE_4, &[1, 0, 0, kind, 1, 0, 0, 0, 0, 8, 4, 1, 1, 0], &memory);
+        both.run(older::SHARED_SURFACE_BIND, &[1, HOME], &memory);
+        assert!(memory.write(Home::Shared(HOME), 0, &bytes));
+        both.run(older::TAKE_SURFACE, &[1], &memory);
+        assert!(memory.write(Home::Shared(HOME), 0, &vec![0; bytes.len()]));
+        both.run(older::GIVE_SURFACE, &[1], &memory);
+        let mut back = vec![0; bytes.len()];
+        assert!(memory.read(Home::Shared(HOME), 0, &mut back));
+        assert_eq!((both.take_complaints(), back), (vec![], bytes), "{kind}");
+    }
+}

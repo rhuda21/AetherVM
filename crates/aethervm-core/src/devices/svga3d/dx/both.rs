@@ -15,7 +15,8 @@ use super::super as older;
 use super::*;
 
 /// What the older renderer calls the kinds of pixels that DirectX 10 has numbers of its own for
-const OLDER_KINDS: [(u32, u32); 21] = [
+const OLDER_KINDS: [(u32, u32); 22] = [
+    (27, 20),
     (114, 2),
     (115, 2),
     (116, 1),
@@ -117,8 +118,13 @@ impl Both {
             if self.newer.contexts.is_empty() {
                 self.lend(id, regions);
             }
-        } else if let Some(older) = &mut self.older {
-            // Only DirectX 9 has some kinds.
+            return;
+        }
+        // Only DirectX 9 has some kinds.
+        if older::Format::of(kind).is_some() {
+            self.start_older();
+        }
+        if let Some(older) = &mut self.older {
             let [levels, samples] = about.take(kind_at + 1);
             let [w, h, d] = about.take(size_at);
             let args = [id, about.get(1), kind, levels, samples, 0, w, h, d];
