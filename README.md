@@ -16,6 +16,7 @@ through the Windows Hypervisor Platform and emulates the devices itself.
 
 - [What it can do](#what-it-can-do)
 - [Requirements](#requirements)
+- [Installing](#installing)
 - [Getting started](#getting-started)
 - [Using Android](#using-android)
 - [Virtual machines for Linux and Windows](#virtual-machines-for-linux-and-windows)
@@ -67,9 +68,29 @@ To switch on the Windows feature, run this in PowerShell as administrator, then 
 Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform
 ```
 
-AetherVM looks for the Android SDK in `ANDROID_HOME`, `ANDROID_SDK_ROOT`,
+AetherVM looks for the renderer in `sdk` beside its programs, then for the Android SDK in `ANDROID_HOME`, `ANDROID_SDK_ROOT`,
 `%LOCALAPPDATA%\Android\Sdk` and `\Android\Sdk` on every drive from C to Z. Without it, Android still
 runs, but draws on the processor, which is much slower.
+
+## Installing
+
+The installer is made for people who only want to use AetherVM. It needs no administrator rights, except
+for switching on the Windows feature. It offers to download:
+
+- Android, from Google's build server
+- Teto, for ARM apps, from GitHub
+- The graphics renderer, from Google's Android SDK. Its licence is shown first and must be accepted.
+
+Uninstalling asks before it deletes Androids and virtual machines. The firmware for Windows machines is
+not included and must be [added by hand](#2-add-the-images), in `images\firmware` beside the programs.
+
+To make the installer, install [Inno Setup 6.7](https://jrsoftware.org/isinfo.php) and run:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File installer\build.ps1
+```
+
+It ends up in `target\installer`. It is not signed, so Windows may warn about it.
 
 ## Getting started
 
