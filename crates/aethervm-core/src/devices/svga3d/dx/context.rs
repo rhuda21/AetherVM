@@ -29,6 +29,8 @@ pub const DEPTH_VIEW: usize = 111;
 pub const TARGETS: Range<usize> = 112..120;
 pub const STREAMS: Range<usize> = 128..132;
 pub const STREAM_OUTPUT: usize = 132;
+/// The first of the places for drawing where shaders write into surfaces, instead of targets
+pub const FIRST_WRITE: usize = 143;
 /// How many view ports there are, and in the second byte how many scissors
 const COUNTS: usize = 144;
 const PORTS: Range<usize> = 148..244;
@@ -37,10 +39,14 @@ pub const PREDICATE: usize = 404;
 const STAGES: usize = 408;
 const QUERIES: Range<usize> = 1592..1656;
 const TABLE_HOMES: usize = 1656;
+/// What shaders can write into, for drawing and for computing
 const WRITE_VIEWS: Range<usize> = 1732..1860;
+pub const DRAWING_WRITES: Range<usize> = 1732..1796;
+pub const COMPUTING_WRITES: Range<usize> = 1796..1860;
 
 /// Shaders for vertices, pixels, geometry, hulls, domains and computing
 pub const STAGE_COUNT: usize = 6;
+pub const COMPUTING: usize = 5;
 const STAGE_SIZE: usize = 193;
 // Within the part of a stage, after its shader
 const CONSTANTS: Range<usize> = 1..49;
@@ -61,12 +67,15 @@ pub enum Kind {
     StreamOutput = 8,
     Query = 9,
     Shader = 10,
+    WriteView = 11,
 }
 
 /// How many numbers each entry of the tables has
 const ENTRY_SIZES: [usize; 12] = [8, 8, 8, 256, 32, 4, 8, 16, 512, 4, 8, 16];
 /// Instead of a place in a stream
 pub const GO_ON: u32 = u32::MAX;
+/// Where a description of what shaders write into has the number of structures there
+const STRUCTURE_COUNT: usize = 8;
 /// For one table
 const MOST_ENTRIES: u32 = 0xFFFF - 2;
 
@@ -120,6 +129,8 @@ pub struct Context {
     pub stream_shaders: HashMap<(u32, u32), Option<ID3D11GeometryShader>>,
     /// Where the host starts to write into each stream. Afterwards it goes on where it was.
     pub stream_starts: [u32; STREAMS.end - STREAMS.start],
+    /// How many structures there are in what shaders write into, if the host was not told yet
+    pub structure_counts: HashMap<u32, u32>,
     pub changes: u32,
 }
 
@@ -172,6 +183,7 @@ impl Context {
             layouts: HashMap::new(),
             stream_shaders: HashMap::new(),
             stream_starts: [GO_ON; STREAMS.end - STREAMS.start],
+            structure_counts: HashMap::new(),
             changes: EVERYTHING,
         }
     }
@@ -236,6 +248,31 @@ impl Context {
         self.changes |= NEW_STREAMS;
     }
 
+    /// Those before the first are targets.
+    pub fn set_drawing_writes(&mut self, first: u32, ids: impl Iterator<Item = [u32; 1]>) {
+        self.words[FIRST_WRITE] = first;
+        self.words[DRAWING_WRITES].fill(NONE);
+        self.fill(DRAWING_WRITES, 0, ids);
+        self.changes |= NEW_TARGETS;
+    }
+
+    pub fn set_computing_writes(&mut self, first: u32, ids: impl Iterator<Item = [u32; 1]>) {
+        self.fill(COMPUTING_WRITES, first, ids);
+    }
+
+    /// The descriptions up to the last that is used
+    pub fn writes(&self, place: Range<usize>) -> &[u32] {
+        let ids = &self.words[place];
+        &ids[..ids.iter().rposition(|&id| id != NONE).map_or(0, |last| last + 1)]
+    }
+
+    pub fn set_structure_count(&mut self, id: u32, count: u32) -> bool {
+        let Some(entry) = self.entry_mut(Kind::WriteView, id) else { return false };
+        entry[STRUCTURE_COUNT] = count;
+        self.structure_counts.insert(id, count);
+        true
+    }
+
     /// Lets all queries have their answers in other shared memory.
     pub fn move_queries(&mut self, home: u32) {
         const HOME: usize = 2;
@@ -279,6 +316,8 @@ impl Context {
             self.stream_shaders.clear();
         } else if table == Kind::Layout as usize {
             self.layouts.remove(&id);
+        } else if table == Kind::WriteView as usize {
+            self.structure_counts.insert(id, 0);
         }
         self.changes |= changes_by(table);
     }
@@ -434,7 +473,7 @@ impl Context {
 /// What must be told to the host again after a change in a table.
 fn changes_by(table: usize) -> u32 {
     match table {
-        0 | 1 => NEW_TARGETS,
+        0 | 1 | 11 => NEW_TARGETS,
         2 => NEW_VIEWS * ALL_STAGES,
         3 => NEW_LAYOUT,
         4 => NEW_BLEND,

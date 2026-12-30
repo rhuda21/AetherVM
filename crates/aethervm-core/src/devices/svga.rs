@@ -125,8 +125,8 @@ const VERSION_3D: u32 = 0x2_0001;
 const NEWER_ABILITIES: u32 = 1 << 24 | 1 << 26 | 1 << 27;
 /// The newest one knows what DirectX 10 and 11 need, and has a second register with abilities.
 const ABILITY_DIRECTX_11: u32 = 1 << 28 | 1 << 31;
-/// What is in that: copies within a surface, and surfaces for DirectX 10.1
-const SECOND_ABILITY_BITS: u32 = 1 << 1 | 1 << 2;
+/// What is in that: copies within a surface, and surfaces for DirectX 10.1 and 11
+const SECOND_ABILITY_BITS: u32 = 1 << 1 | 1 << 2 | 1 << 10;
 
 // Events
 const ANY_FENCE: u32 = 1 << 0;

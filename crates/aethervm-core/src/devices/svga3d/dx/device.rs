@@ -38,6 +38,8 @@ pub struct Device {
     pub context: ID3D11DeviceContext1,
     /// Whether shaders can get constants from the middle of a buffer
     pub moves_constants: bool,
+    /// How many places shaders have to write into
+    pub write_places: usize,
     spares: RefCell<Vec<(Key, ID3D11Resource)>>,
     /// Bytes on their way to the graphics card
     pub scratch: RefCell<Vec<u8>>,
@@ -75,8 +77,10 @@ impl Device {
         let size = size_of_val(&options) as u32;
         let to = (&raw mut options).cast();
         _ = unsafe { device.CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS, to, size) };
+        let is_newest = unsafe { device.GetFeatureLevel() }.0 >= D3D_FEATURE_LEVEL_11_1.0;
         Ok(Self {
             moves_constants: options.ConstantBufferOffsetting.as_bool(),
+            write_places: if is_newest { 64 } else { 8 },
             device,
             context: context.cast()?,
             spares: RefCell::default(),
@@ -296,11 +300,19 @@ pub fn abilities() -> Result<Vec<[u32; 2]>> {
     let device = Device::new()?;
     let mut entries = vec![[CONTEXTS, 1], [VERTEX_BUFFERS, 32], [CONSTANT_BUFFERS, 14]];
     let buffer = Format::of(BUFFER).map(|format| (BUFFER, format));
-    // DirectX 10.1, and several samples for each pixel
+    // DirectX 10.1 and 11, and several samples for each pixel
     const NEWER: u32 = 244;
-    const SAMPLES: [(u32, u32); 2] = [(245, 2), (246, 4)];
+    const NEWEST: u32 = 258;
+    const SAMPLES: [(u32, u32); 3] = [(245, 2), (246, 4), (259, 8)];
     const ALL_QUALITIES: u32 = 247;
-    entries.extend([[NEWER, 1], [ALL_QUALITIES, 1]]);
+    entries.extend([[NEWER, 1], [ALL_QUALITIES, 1], [NEWEST, 1]]);
+    // Linux only has OpenGL 4.3, and so computing, if every kind of shader can write.
+    const WRITES_EVERYWHERE: u32 = 261;
+    // It also wants to draw with several samples where there is no picture.
+    const FORCED_SAMPLES: u32 = 260;
+    let is_newest = device.write_places > 8;
+    entries.push([WRITES_EVERYWHERE, is_newest as u32]);
+    entries.push([FORCED_SAMPLES, if is_newest { 8 } else { 0 }]);
     for (entry, count) in SAMPLES {
         let kinds = [DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_D24_UNORM_S8_UINT].map(|format| {
             unsafe { device.device.CheckMultisampleQualityLevels(format, count) }.unwrap_or(0)

@@ -35,6 +35,8 @@ const DRAW_INDEXED: u32 = 1153;
 const DRAW_INSTANCES: u32 = 1154;
 const DRAW_INDEXED_INSTANCES: u32 = 1155;
 const DRAW_AUTO: u32 = 1156;
+/// A shape that Direct3D 11 does not have
+const FAN: u32 = 6;
 const SET_LAYOUT: u32 = 1157;
 const SET_VERTEX_BUFFERS: u32 = 1158;
 const SET_INDEX_BUFFER: u32 = 1159;
@@ -85,9 +87,18 @@ const MOVE_CONSTANTS: u32 = 1220;
 const MOVE_CONSTANTS_LAST: u32 = 1225;
 const BIND_ALL_SHADERS_IF: u32 = 1226;
 const GROW_TABLE: u32 = 1237;
+const DEFINE_WRITE_VIEW: u32 = 1245;
+const CLEAR_WRITE_VIEW: u32 = 1247;
+const CLEAR_WRITE_VIEW_FLOATS: u32 = 1248;
+const COPY_STRUCTURE_COUNT: u32 = 1249;
+const SET_DRAWING_WRITES: u32 = 1250;
 const DRAW_INDEXED_BY_BUFFER: u32 = 1251;
 const DRAW_BY_BUFFER: u32 = 1252;
+const COMPUTE: u32 = 1253;
+const COMPUTE_BY_BUFFER: u32 = 1254;
+const SET_STRUCTURE_COUNT: u32 = 1258;
 const COPY_TABLE: u32 = 1265;
+const SET_COMPUTING_WRITES: u32 = 1268;
 const SET_SMALLEST_LEVEL: u32 = 1269;
 const DEFINE_DEPTH_VIEW_2: u32 = 1272;
 const DEFINE_STREAM_OUTPUT_SHARED: u32 = 1273;
@@ -100,7 +111,7 @@ const DEFINE_RASTER_2: u32 = 1288;
 
 /// Descriptions whose command is the same as the entry in the table. The command after each forgets
 /// it again.
-const PLAIN_DESCRIPTIONS: [(u32, Kind); 7] = [
+const PLAIN_DESCRIPTIONS: [(u32, Kind); 8] = [
     (DEFINE_READ_VIEW, Kind::ReadView),
     (DEFINE_TARGET_VIEW, Kind::TargetView),
     (DEFINE_DEPTH_VIEW, Kind::DepthView),
@@ -108,6 +119,7 @@ const PLAIN_DESCRIPTIONS: [(u32, Kind); 7] = [
     (DEFINE_DEPTH, Kind::Depth),
     (DEFINE_RASTER, Kind::Raster),
     (DEFINE_SAMPLER, Kind::Sampler),
+    (DEFINE_WRITE_VIEW, Kind::WriteView),
 ];
 
 /// Buffers with a part of the guest's constants, for those that the host cannot use directly
@@ -237,6 +249,23 @@ impl Renderer {
                     });
                 }
             }
+            CLEAR_WRITE_VIEW | CLEAR_WRITE_VIEW_FLOATS => {
+                let Some(view) = self.described(Kind::WriteView, args.get(0)) else {
+                    return Ok(true);
+                };
+                if let Some(surface) = self.surfaces.get_mut(&view[0]) {
+                    let view = surface.write_view(&self.device, &view, None)?;
+                    let (numbers, floats) = (args.take(1), args.floats(1));
+                    self.if_wanted(|host| unsafe {
+                        match command {
+                            CLEAR_WRITE_VIEW => host.ClearUnorderedAccessViewUint(&view, &numbers),
+                            _ => host.ClearUnorderedAccessViewFloat(&view, &floats),
+                        }
+                    });
+                }
+            }
+            COPY_STRUCTURE_COUNT => self.copy_structure_count(args.take(0))?,
+            COMPUTE | COMPUTE_BY_BUFFER => self.compute(command, args, regions)?,
             MAKE_LEVELS => {
                 if let Some(view) = self.described(Kind::ReadView, args.get(0)) {
                     self.make_levels(&view)?;
@@ -405,6 +434,9 @@ impl Renderer {
                 context.set(INDEX_OFFSET, args.get(next + 1), NEW_INDICES);
             }
             SET_TARGETS => context.set_targets(id, after(1)),
+            SET_DRAWING_WRITES => context.set_drawing_writes(id, after(1)),
+            SET_COMPUTING_WRITES => context.set_computing_writes(id, after(1)),
+            SET_STRUCTURE_COUNT => is_fine = context.set_structure_count(id, args.get(1)),
             SET_BLEND => {
                 for (i, val) in args.take::<6>(0).into_iter().enumerate() {
                     context.set(BLEND + i, val, NEW_BLEND);
@@ -465,14 +497,25 @@ impl Renderer {
 
     /// Draws with what is set up.
     fn draw_vertices(&mut self, command: u32, args: &Args, regions: &dyn Regions) -> Result<()> {
-        if !self.prepare(regions) {
+        if !self.prepare(false, regions) {
             return Ok(());
+        }
+        if !self.can_divide() {
+            self.complain("cannot divide surfaces, as shaders for it do not fit".into());
+            return Ok(());
+        }
+        let context = self.current.and_then(|id| self.contexts.get(&id));
+        match context.map_or(0, |context| context.get(TOPOLOGY)) {
+            FAN => return self.draw_fan(command, args),
+            // Windows' own renderer stops working at unknown ones.
+            topology if state::topology(topology).is_none() => return Ok(()),
+            _ => {}
         }
         let [a, b, c, d, e] = args.take(0);
         let numbers = match command {
             DRAW_INDEXED_BY_BUFFER | DRAW_BY_BUFFER => {
-                let Some(surface) = self.surfaces.get_mut(&a) else { return Ok(()) };
-                Some(buffer(&surface.object(&self.device)?).ok_or(E_INVALIDARG)?)
+                let Some(numbers) = self.numbers(a)? else { return Ok(()) };
+                Some(numbers)
             }
             _ => None,
         };
@@ -487,6 +530,179 @@ impl Renderer {
                 _ => context.DrawIndexedInstancedIndirect(numbers.as_ref(), b),
             }
         });
+        Ok(())
+    }
+
+    /// Draws triangles that all share their first corner. Direct3D 11 no longer has these, so they
+    /// are drawn as single ones.
+    fn draw_fan(&mut self, command: u32, args: &Args) -> Result<()> {
+        const MOST: u32 = 1 << 22;
+        let [count, b, c, d, e] = args.take(0);
+        // How often, the first index, what is added to each, and the first instance
+        let (times, start, base, first_time) = match command {
+            DRAW => (1, 0, b, 0),
+            DRAW_INDEXED => (1, b, c, 0),
+            DRAW_INSTANCES => (b, 0, c, d),
+            DRAW_INDEXED_INSTANCES => (b, c, d, e),
+            // The numbers for these are only in the graphics card.
+            _ => {
+                self.complain("cannot draw fans that it counts itself".into());
+                return Ok(());
+            }
+        };
+        if !(3..=MOST).contains(&count) {
+            return Ok(());
+        }
+        let corners = if [DRAW, DRAW_INSTANCES].contains(&command) {
+            (0..count).map(Some).collect()
+        } else {
+            self.indices(start, count)?
+        };
+        let mut triangles = Vec::with_capacity(count as usize * 3);
+        // A mark among the indices starts another.
+        for fan in corners.split(Option::is_none) {
+            let corners: Vec<_> = fan.iter().flatten().copied().collect();
+            let Some((&first, rest)) = corners.split_first() else { continue };
+            triangles.extend(rest.windows(2).flat_map(|pair| [pair[0], pair[1], first]));
+        }
+        if triangles.is_empty() {
+            return Ok(());
+        }
+        let about = D3D11_BUFFER_DESC {
+            ByteWidth: size_of_val(&triangles[..]) as u32,
+            Usage: D3D11_USAGE_IMMUTABLE,
+            BindFlags: D3D11_BIND_INDEX_BUFFER.0 as u32,
+            ..Default::default()
+        };
+        let from = D3D11_SUBRESOURCE_DATA { pSysMem: triangles.as_ptr().cast(), ..Default::default() };
+        let mut made = None;
+        unsafe { self.device.device.CreateBuffer(&about, Some(&from), Some(&mut made))? };
+        let count = triangles.len() as u32;
+        self.if_wanted(|host| unsafe {
+            host.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            host.IASetIndexBuffer(made.as_ref(), DXGI_FORMAT_R32_UINT, 0);
+            host.DrawIndexedInstanced(count, times, 0, base as i32, first_time);
+        });
+        if let Some(context) = self.current.and_then(|id| self.contexts.get_mut(&id)) {
+            context.changes |= NEW_TOPOLOGY | NEW_INDICES;
+        }
+        Ok(())
+    }
+
+    /// Reads what is in the current buffer for indices, with nothing for marks and what is outside.
+    fn indices(&mut self, start: u32, count: u32) -> Result<Vec<Option<u32>>> {
+        let context = self.current.and_then(|id| self.contexts.get(&id));
+        let Some(context) = context else { return Ok(Vec::new()) };
+        let format = Format::of(context.get(INDEX_FORMAT)).map(|format| format.view);
+        let size = match format {
+            Some(DXGI_FORMAT_R16_UINT) => 2,
+            Some(DXGI_FORMAT_R32_UINT) => 4,
+            _ => return Ok(Vec::new()),
+        };
+        let (id, offset) = (context.get(INDEX_BUFFER), context.get(INDEX_OFFSET) as usize);
+        let Some(surface) = self.surfaces.get_mut(&id) else { return Ok(Vec::new()) };
+        if surface.about.shape != Shape::Buffer {
+            return Ok(Vec::new());
+        }
+        let first = offset.saturating_add(start as usize * size);
+        let end = surface.about.size[0].min(first.saturating_add(count as usize * size));
+        if first >= end {
+            return Ok(Vec::new());
+        }
+        let part = Cuboid { start: [first, 0, 0], end: [end, 1, 1] };
+        let mut found = Vec::with_capacity(count as usize);
+        surface.read(&self.device, 0, &part, |_| {
+            |_, _, bytes: &[u8]| {
+                found.extend(bytes.chunks_exact(size).map(|bytes| match *bytes {
+                    [a, b] => Some(u16::from_le_bytes([a, b])).filter(|&i| i != u16::MAX).map(u32::from),
+                    [a, b, c, d] => Some(u32::from_le_bytes([a, b, c, d])).filter(|&i| i != u32::MAX),
+                    _ => None,
+                }));
+                true
+            }
+        })?;
+        Ok(found)
+    }
+
+    /// Whether what is set up for dividing surfaces is complete. Drivers may crash if it is not.
+    fn can_divide(&self) -> bool {
+        const PATCHES: std::ops::RangeInclusive<u32> = 11..=42;
+        let context = self.current.and_then(|id| self.contexts.get(&id));
+        context.is_none_or(|context| {
+            let [hull, domain] = [3, 4].map(|stage| {
+                let made = context.shaders.get(&context.shader(stage))?.as_ref()?;
+                (made.stage() == stage).then_some(made)
+            });
+            let topology = context.get(TOPOLOGY);
+            match (hull, domain) {
+                (Some(hull), Some(domain)) => {
+                    let count = topology.wrapping_sub(PATCHES.start() - 1);
+                    PATCHES.contains(&topology) && hull.divides_for(domain, count)
+                }
+                (hull, domain) => hull.is_none() && domain.is_none(),
+            }
+        })
+    }
+
+    /// Finds a buffer with numbers that tell how much to draw or compute.
+    fn numbers(&mut self, id: u32) -> Result<Option<ID3D11Buffer>> {
+        let Some(surface) = self.surfaces.get_mut(&id) else { return Ok(None) };
+        Ok(Some(buffer(&surface.object(&self.device)?).ok_or(E_INVALIDARG)?))
+    }
+
+    /// Runs the shader for computing.
+    fn compute(&mut self, command: u32, args: &Args, regions: &dyn Regions) -> Result<()> {
+        const MOST: u32 = 65535;
+        let [a, b, c] = args.take(0);
+        let numbers = if command == COMPUTE_BY_BUFFER { self.numbers(a)? } else { None };
+        if command == COMPUTE_BY_BUFFER && numbers.is_none() || !self.prepare(true, regions) {
+            return Ok(());
+        }
+        self.if_wanted(|host| unsafe {
+            match command {
+                COMPUTE if [a, b, c].iter().all(|&count| count <= MOST) => host.Dispatch(a, b, c),
+                COMPUTE => {}
+                _ => host.DispatchIndirect(numbers.as_ref(), b),
+            }
+        });
+        self.stop_computing();
+        Ok(())
+    }
+
+    /// Takes surfaces away from drawing, as the host does not let them be used for both.
+    fn start_computing(&self) {
+        let host = &self.device.context;
+        unsafe {
+            host.OMSetRenderTargets(None, None);
+            host.SOSetTargets(4, Some([const { None }; 4].as_ptr()), Some([0; 4].as_ptr()));
+        }
+    }
+
+    /// Takes surfaces away from computing. What the host took from drawing for it is told again.
+    fn stop_computing(&mut self) {
+        let context = self.current.and_then(|id| self.contexts.get_mut(&id));
+        let Some(context) = context else { return };
+        context.changes |= NEW_TARGETS | NEW_STREAMS;
+        let count = context.writes(COMPUTING_WRITES).len().min(self.device.write_places);
+        if count == 0 {
+            return;
+        }
+        context.changes |= NEW_INDICES;
+        (0..COMPUTING).for_each(|stage| context.changes |= new_constants(stage));
+        let views = vec![None; count];
+        let host = &self.device.context;
+        unsafe { host.CSSetUnorderedAccessViews(0, count as u32, Some(views.as_ptr()), None) };
+    }
+
+    /// Writes into a buffer how many structures shaders have added to another.
+    fn copy_structure_count(&mut self, [id, to, offset]: [u32; 3]) -> Result<()> {
+        let Some(view) = self.described(Kind::WriteView, id) else { return Ok(()) };
+        let Some(surface) = self.surfaces.get_mut(&view[0]) else { return Ok(()) };
+        let view = surface.write_view(&self.device, &view, None)?;
+        let Some(surface) = self.surfaces.get_mut(&to) else { return Ok(()) };
+        let fits = offset as usize + 4 <= surface.about.size[0];
+        let to = buffer(&surface.target(&self.device)?).filter(|_| fits).ok_or(E_INVALIDARG)?;
+        unsafe { self.device.context.CopyStructureCount(&to, offset, &view) };
         Ok(())
     }
 
@@ -517,9 +733,9 @@ impl Renderer {
         choice
     }
 
-    /// Tells the graphics card what has changed in the current context. Returns whether there is
-    /// one.
-    fn prepare(&mut self, regions: &dyn Regions) -> bool {
+    /// Tells the graphics card what has changed in the current context for drawing or computing.
+    /// Returns whether there is one.
+    fn prepare(&mut self, is_computing: bool, regions: &dyn Regions) -> bool {
         let Some(id) = self.current else { return false };
         // Out of the way, as this needs the surfaces as well
         let Some(mut context) = self.contexts.remove(&id) else { return false };
@@ -528,7 +744,7 @@ impl Renderer {
         }
         let changes = std::mem::take(&mut context.changes);
         self.applied = Some(id);
-        self.apply(&mut context, changes, regions);
+        self.apply(&mut context, changes, is_computing, regions);
         self.contexts.insert(id, context);
         self.count_for(id);
         true
@@ -545,10 +761,30 @@ impl Renderer {
         Some((order, self.surfaces.get_mut(&order[0])?))
     }
 
-    fn apply(&mut self, context: &mut Context, mut changes: u32, regions: &dyn Regions) {
+    fn apply(
+        &mut self,
+        context: &mut Context,
+        mut changes: u32,
+        is_computing: bool,
+        regions: &dyn Regions,
+    ) {
         if changes & NEW_SHADERS != 0 {
-            changes |= self.apply_shaders(context, regions);
+            changes |= self.apply_shaders(context, regions) & !NEW_SHADERS;
         }
+        // The rest is told when it is needed.
+        let of_computing =
+            new_views(COMPUTING) | new_samplers(COMPUTING) | new_constants(COMPUTING);
+        let stages = if is_computing {
+            self.start_computing();
+            context.changes |= changes & !of_computing & !NEW_SHADERS;
+            // Drawing may have taken surfaces away.
+            changes = changes & of_computing | new_views(COMPUTING) | new_constants(COMPUTING);
+            COMPUTING..STAGE_COUNT
+        } else {
+            context.changes |= changes & of_computing;
+            changes &= !of_computing;
+            0..COMPUTING
+        };
         let has = |change: u32| changes & change != 0;
         let host = self.device.context.clone();
         let device = std::rc::Rc::clone(&self.device);
@@ -563,7 +799,24 @@ impl Renderer {
             let found = self.viewed(context, Kind::DepthView, context.get(DEPTH_VIEW));
             let made = found.map(|(order, surface)| surface.depth_view(&device, &order));
             let depth = made.and_then(|made| self.take("a surface for depths", made));
-            unsafe { host.OMSetRenderTargets(Some(&colors), depth.as_ref()) };
+            let first = context.get(FIRST_WRITE).min(device.write_places as u32);
+            let (writes, counts) = self.write_views(context, DRAWING_WRITES, first);
+            if writes.is_empty() {
+                // This also takes away those before.
+                unsafe { host.OMSetRenderTargets(Some(&colors), depth.as_ref()) };
+            } else {
+                let colors = &colors[..colors.len().min(first as usize)];
+                unsafe {
+                    host.OMSetRenderTargetsAndUnorderedAccessViews(
+                        Some(colors),
+                        depth.as_ref(),
+                        first,
+                        writes.len() as u32,
+                        Some(writes.as_ptr()),
+                        Some(counts.as_ptr()),
+                    );
+                }
+            }
         }
         if has(NEW_PORTS) {
             let ports: Vec<_> = context.ports().map(port).collect();
@@ -587,9 +840,13 @@ impl Renderer {
             let state = made.and_then(|made| self.take("a test of depths", made));
             unsafe { host.OMSetDepthStencilState(state.as_ref(), context.get(STENCIL)) };
         }
-        if has(NEW_RASTER) {
+        if has(NEW_RASTER | NEW_TARGETS) {
+            // Samples can only be forced where no depths are.
+            const FORCED: usize = 7;
             let entry = context.entry(Kind::Raster, context.get(RASTER));
-            let made = entry.map(|entry| self.states.raster(&device, entry));
+            let has_depths = context.get(DEPTH_VIEW) != NONE;
+            let kept = if has_depths { FORCED } else { FORCED + 1 };
+            let made = entry.map(|entry| self.states.raster(&device, &entry[..kept]));
             let state = made.and_then(|made| self.take("a way to fill", made));
             unsafe { host.RSSetState(state.as_ref()) };
         }
@@ -618,7 +875,15 @@ impl Renderer {
             let format = format.unwrap_or(DXGI_FORMAT_R16_UINT);
             unsafe { host.IASetIndexBuffer(buffer.as_ref(), format, context.get(INDEX_OFFSET)) };
         }
-        for stage in 0..STAGE_COUNT {
+        if is_computing {
+            let (writes, counts) = self.write_views(context, COMPUTING_WRITES, 0);
+            let (count, counts) = (writes.len() as u32, Some(counts.as_ptr()));
+            if count > 0 {
+                let writes = Some(writes.as_ptr());
+                unsafe { host.CSSetUnorderedAccessViews(0, count, writes, counts) };
+            }
+        }
+        for stage in stages {
             if has(new_views(stage) | NEW_TARGETS) {
                 self.apply_views(context, stage);
             }
@@ -648,23 +913,54 @@ impl Renderer {
         }
     }
 
+    /// Gives what shaders write into from the first place on, and how many structures are there, if
+    /// that has changed.
+    fn write_views(
+        &mut self,
+        context: &mut Context,
+        place: std::ops::Range<usize>,
+        first: u32,
+    ) -> (Vec<Option<ID3D11UnorderedAccessView>>, Vec<u32>) {
+        const SAME: u32 = u32::MAX;
+        let device = std::rc::Rc::clone(&self.device);
+        let list = (place == COMPUTING_WRITES) as usize;
+        let ids = context.writes(place).to_vec();
+        let (mut views, mut counts) = (Vec::new(), Vec::new());
+        for (slot, id) in (first..device.write_places as u32).zip(ids) {
+            let wanted = self.wanted_writes[list].iter().find(|wanted| wanted.0 == slot);
+            let wanted = wanted.map(|wanted| wanted.1);
+            let found = self.viewed(context, Kind::WriteView, id);
+            let made = found.map(|(order, surface)| surface.write_view(&device, &order, wanted));
+            let view = made.and_then(|made| self.take("a surface to write into", made));
+            let count = view.as_ref().and_then(|_| context.structure_counts.remove(&id));
+            views.push(view);
+            counts.push(count.unwrap_or(SAME));
+        }
+        (views, counts)
+    }
+
     /// Tells the host which shaders to use. Returns what else must be told then.
     fn apply_shaders(&mut self, context: &mut Context, regions: &dyn Regions) -> u32 {
         let mut changes = 0;
-        // Those for tessellation and computing are not there yet.
-        let shaders: [_; 3] = std::array::from_fn(|stage| {
+        let mut writes = <[Vec<_>; 2]>::default();
+        let shaders: [_; STAGE_COUNT] = std::array::from_fn(|stage| {
             let shader = self.shader(context, stage, regions);
             let wanted = shader.as_ref().map_or(&[][..], |shader| &shader.views);
             if self.wanted_views[stage] != wanted {
                 self.wanted_views[stage] = wanted.to_vec();
                 changes |= new_views(stage);
             }
+            if let Some(shader) = &shader {
+                writes[(stage == COMPUTING) as usize].extend(&shader.writes);
+            }
             shader
         });
-        let [vertices, pixels, geometry] = &shaders;
-        // Without one for geometry, that for vertices can write into streams.
-        let last = geometry.as_ref().map(|shader| (2, shader));
-        let last = last.or(vertices.as_ref().map(|shader| (0, shader)));
+        if self.wanted_writes != writes {
+            self.wanted_writes = writes;
+            changes |= NEW_TARGETS;
+        }
+        // Without one for geometry, that before it can write into streams.
+        let last = [2, 4, 0].into_iter().find_map(|stage| Some((stage, shaders[stage].as_ref()?)));
         let geometry = match last {
             Some((stage, shader)) if context.get(STREAM_OUTPUT) != NONE => {
                 self.stream_shader(context, stage, shader, regions)
@@ -674,12 +970,19 @@ impl Renderer {
         let plain = shaders[2].as_ref().and_then(|shader| shader.object.cast().ok());
         let geometry = geometry.or(plain);
         let host = &self.device.context;
-        let vertices = vertices.as_ref().and_then(|shader| shader.object.cast().ok());
-        let pixels = pixels.as_ref().and_then(|shader| shader.object.cast().ok());
+        fn object<T: Interface>(shader: &Option<std::rc::Rc<Shader>>) -> Option<T> {
+            shader.as_ref().and_then(|shader| shader.object.cast().ok())
+        }
+        let (vertices, pixels) = (object(&shaders[0]), object(&shaders[1]));
+        let (hull, domain, computing) =
+            (object(&shaders[3]), object(&shaders[4]), object(&shaders[COMPUTING]));
         unsafe {
             host.VSSetShader::<Option<&ID3D11VertexShader>>(vertices.as_ref(), None);
             host.PSSetShader::<Option<&ID3D11PixelShader>>(pixels.as_ref(), None);
             host.GSSetShader::<Option<&ID3D11GeometryShader>>(geometry.as_ref(), None);
+            host.HSSetShader::<Option<&ID3D11HullShader>>(hull.as_ref(), None);
+            host.DSSetShader::<Option<&ID3D11DomainShader>>(domain.as_ref(), None);
+            host.CSSetShader::<Option<&ID3D11ComputeShader>>(computing.as_ref(), None);
         }
         changes
     }

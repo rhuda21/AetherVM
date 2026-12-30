@@ -381,7 +381,7 @@ impl Bench {
         let (context, place) = (self.renderer.current.unwrap(), PLACE as u32 + id * 0x1000);
         assert!(self.memory.write(Home::Shared(HOME), place as usize, &bytes));
         // The guest counts vertices as 1, and pixels as 2.
-        let kind = [2, 1, 3][(words[0] >> 16) as usize];
+        let kind = [2, 1, 3, 4, 5, 6][(words[0] >> 16) as usize];
         self.run(1201, &[id, kind, bytes.len() as u32]);
         self.run(1203, &[context, id, HOME, place]);
         self.run(1150, &[id, kind]);
@@ -1025,5 +1025,331 @@ fn draws_by_numbers_in_buffers() {
         assert_eq!(bench.pixel(4, 4), GREEN, "{command}");
     }
     bench.run(1252, &[NONE, 0]);
+    bench.finish();
+}
+
+const CAN_BE_WRITTEN: u64 = 1 << 33;
+const COMPUTE_SHADER: u32 = 6;
+const SET_CONSTANTS_NOW: u32 = 1148;
+
+#[test]
+fn divides_surfaces() {
+    let Some(mut bench) = Bench::new() else { return };
+    bench.use_context(CONTEXT);
+    bench.prepare_green();
+    let program = shader::tests::PATCHES;
+    bench.give_shader(1, program, s!("vertices"), s!("vs_5_0"));
+    bench.give_shader(2, program, s!("pixels"), s!("ps_5_0"));
+    bench.give_shader(3, program, s!("hull"), s!("hs_5_0"));
+    bench.give_shader(4, program, s!("domain"), s!("ds_5_0"));
+    let mut constants = vec![0; 512];
+    constants[..16].copy_from_slice(&bytes_of(&[0.0, 1.0, 0.0, 1.0]));
+    constants[16] = 4; // Edges
+    constants[20] = 1;
+    bench.fill(3, &constants);
+    bench.run(SET_CONSTANTS_NOW, &[0, 4, 3, 0, 32]);
+    bench.run(SET_TOPOLOGY, &[13]); // Patches of 3 points
+    bench.define_query(1, 3);
+    bench.clear(4, BLACK);
+    bench.count(1, |bench| bench.run(DRAW, &[3, 0]));
+    assert_eq!(bench.pixel(4, 4), GREEN);
+    bench.run(1214, &[CONTEXT]);
+    // Several triangles have come of one patch.
+    let (hulls, triangles) = (bench.large_number(1, 8), bench.large_number(1, 6));
+    assert!(hulls >= 1 && triangles > 8, "{hulls} {triangles}");
+    // Incomplete ones draw nothing.
+    bench.clear(4, BLACK);
+    bench.run(SET_TOPOLOGY, &[1]);
+    bench.run(DRAW, &[3, 0]);
+    bench.run(SET_TOPOLOGY, &[13]);
+    bench.run(1150, &[NONE, 5]);
+    bench.run(DRAW, &[3, 0]);
+    assert_eq!(bench.pixel(4, 4), [0; 4]);
+    assert_eq!(bench.renderer.take_complaints().len(), 2);
+    // Nobody gets points, but the hull still has a part for them.
+    let program = "
+        struct Point { float4 at : AT; };
+        struct Edges { float e[3] : SV_TessFactor; float i : SV_InsideTessFactor; };
+        Edges edges() { Edges e; e.e[0] = e.e[1] = e.e[2] = e.i = 3; return e; }
+        [domain(\"tri\")] [partitioning(\"integer\")] [outputtopology(\"triangle_cw\")]
+        [outputcontrolpoints(3)] [patchconstantfunc(\"edges\")]
+        Point hull(InputPatch<Point, 3> from, uint i : SV_OutputControlPointID) {
+            Point p; p.at = from[i].at * 2; return p;
+        }
+        [domain(\"tri\")] float4 domain(Edges e, float3 at : SV_DomainLocation,
+                                        const OutputPatch<Point, 3> p) : SV_Position {
+            return float4(at.z * 4 - 1, at.y * 4 - 1, 0.5, 1);
+        }";
+    let mut hull = shader::tests::guest_shader(program, s!("hull"), s!("hs_5_0"));
+    let mut domain = shader::tests::guest_shader(program, s!("domain"), s!("ds_5_0"));
+    shader::tests::set_points(&mut hull, 0);
+    shader::tests::set_points(&mut domain, 0);
+    bench.give_words(5, &hull);
+    bench.give_words(6, &domain);
+    let program = "float4 pixels() : SV_Target { return float4(0, 1, 0, 1); }";
+    bench.give_shader(7, program, s!("pixels"), s!("ps_5_0"));
+    bench.run(DRAW, &[3, 0]);
+    assert_eq!(bench.pixel(4, 4), GREEN);
+    // And without them again
+    [4, 5].into_iter().for_each(|kind| bench.run(1150, &[NONE, kind]));
+    bench.use_shaders();
+    bench.run(SET_CONSTANTS, &[1, PIXEL_SHADER, 3, 0, 16]);
+    bench.run(SET_TOPOLOGY, &[1]);
+    bench.clear(4, BLACK);
+    bench.run(DRAW, &[3, 0]);
+    assert_eq!(bench.pixel(4, 4), GREEN);
+    bench.finish();
+}
+
+impl Bench {
+    fn numbers_in(&mut self, id: u32) -> Vec<u32> {
+        let bytes = self.contents(id);
+        bytes.chunks_exact(4).map(|word| u32::from_le_bytes(word.try_into().unwrap())).collect()
+    }
+
+    /// Describes how shaders write into a surface.
+    fn define_write(&mut self, id: u32, surface: u32, format: u32, kind: u32, part: [u32; 3]) {
+        self.run(1245, &[&[id, surface, format, kind][..], &part, &[0, 0]].concat());
+    }
+}
+
+#[test]
+fn computes() {
+    const RAW: u64 = 1 << 36;
+    const STRUCTURED: u64 = 1 << 37;
+    const R32: u32 = 77;
+    let Some(mut bench) = Bench::new() else { return };
+    bench.use_context(CONTEXT);
+    bench.prepare_green();
+    let program = "
+        RWTexture2D<uint> picture : register(u0); RWByteAddressBuffer raw : register(u1);
+        AppendStructuredBuffer<uint2> list : register(u2); Buffer<uint> from : register(t1);
+        cbuffer Constants : register(b0) { uint4 more; };
+        [numthreads(4, 4, 1)] void compute(uint3 id : SV_DispatchThreadID, uint i : SV_GroupIndex) {
+            picture[id.xy] = id.x + id.y * 256 + more.x;
+            raw.InterlockedAdd(4, from[i]);
+            if (id.x == 1) list.Append(id.xy);
+        }";
+    bench.give_shader(5, program, s!("compute"), s!("cs_5_0"));
+    bench.define(5, R32, CAN_BE_WRITTEN | CAN_BE_READ, [1, 1], [8, 8, 1]);
+    bench.define(6, 37, CAN_BE_WRITTEN | RAW | 1 << 20, [1, 1], [64, 1, 1]);
+    bench.define(7, 37, CAN_BE_WRITTEN | CAN_BE_READ, [1, 1], [64, 1, 1]);
+    // Structures of 8 bytes
+    let flags = CAN_BE_WRITTEN | STRUCTURED | CAN_BE_READ;
+    bench.run(DEFINE_4, &[8, flags as u32, (flags >> 32) as u32, 37, 1, 0, 0, 0, 0, 128, 1, 1, 1, 8]);
+    bench.run(super::super::SHARED_SURFACE_BIND, &[8, HOME]);
+    for id in [6, 7] {
+        bench.fill(id, &(0..16u32).flat_map(|i| i.to_le_bytes()).collect::<Vec<_>>());
+    }
+    let mut constants = vec![0; 512];
+    constants[256] = 7;
+    bench.fill(3, &constants);
+    bench.define_write(1, 5, R32, FLAT, [0, 0, 1]);
+    bench.define_write(2, 6, 75, 1, [0, 16, 1]);
+    bench.define_write(3, 8, 37, 1, [0, 16, 2]);
+    bench.run(1247, &[1, 9, 9, 9, 9]);
+    assert_eq!(bench.numbers_in(5), [9; 64]);
+    bench.run(DEFINE_READ_VIEW, &[9, 7, R32, 1, 0, 16, 0, 0]);
+    bench.run(SET_VIEWS, &[1, COMPUTE_SHADER, 9]);
+    bench.run(SET_CONSTANTS_NOW, &[0, COMPUTE_SHADER, 3, 256, 16]);
+    bench.run(1268, &[0, 1, 2, 3]);
+    // Drawing goes on as before, in between and with the same surfaces.
+    bench.run(SET_VERTEX_BUFFERS, &[1, 6, 8, 0]);
+    bench.run(DRAW, &[3, 0]);
+    bench.run(1253, &[2, 1, 1]);
+    bench.run(DRAW, &[3, 0]);
+    let picture = bench.numbers_in(5);
+    assert_eq!((picture[0], picture[3 * 8 + 5], picture[4 * 8]), (7, 5 + 3 * 256 + 7, 9));
+    assert_eq!(bench.numbers_in(6)[..3], [0, 1 + 2 * 120, 2]);
+    // How many structures were added, and the same from a buffer
+    bench.define(9, 37, 1 << 38, [1, 1], [64, 1, 1]);
+    bench.fill(9, &[1; 64]);
+    bench.run(1249, &[3, 9, 8]);
+    assert_eq!(bench.numbers_in(9)[1..4], [0x0101_0101, 4, 0x0101_0101]);
+    let mut list: Vec<_> = bench.numbers_in(8).chunks_exact(2).take(4).map(|at| at[1]).collect();
+    list.sort();
+    assert_eq!(list, [0, 1, 2, 3]);
+    bench.fill(9, &[1u32, 2, 1].map(u32::to_le_bytes).concat());
+    bench.run(1258, &[3, 1]);
+    bench.run(1254, &[9, 0]);
+    assert_eq!(bench.numbers_in(5)[7 * 8 + 3], 3 + 7 * 256 + 7);
+    bench.run(1249, &[3, 9, 8]);
+    assert_eq!(bench.numbers_in(9)[2], 1 + 8);
+    bench.finish();
+}
+
+#[test]
+fn writes_while_drawing() {
+    const R32: u32 = 77;
+    let Some(mut bench) = Bench::new() else { return };
+    bench.use_context(CONTEXT);
+    bench.prepare_green();
+    let program = "
+        RWTexture2DArray<uint> picture : register(u1);
+        float4 pixels(float4 at : SV_Position) : SV_Target {
+            picture[uint3(at.xy, 0)] = at.x; return float4(0, 1, 0, 1);
+        }";
+    bench.give_shader(5, program, s!("pixels"), s!("ps_5_0"));
+    // The second of two pictures, which a shader sees as a list
+    bench.define(5, R32, CAN_BE_WRITTEN | CAN_BE_READ, [1, 2], [8, 8, 1]);
+    bench.fill(5, &[0; 512]);
+    bench.define_write(1, 5, R32, FLAT, [0, 1, 1]);
+    bench.run(1250, &[1, 1]);
+    bench.run(DRAW, &[3, 0]);
+    let picture = bench.numbers_in(5);
+    assert_eq!((picture[5], picture[64 + 5], picture[127]), (0, 5, 7));
+    assert_eq!(bench.pixel(3, 3), GREEN);
+    // And no more
+    bench.run(1250, &[1]);
+    bench.run(1247, &[1, 0, 0, 0, 0]);
+    bench.run(DRAW, &[3, 0]);
+    assert_eq!(bench.numbers_in(5), [0; 128]);
+    bench.finish();
+}
+
+#[test]
+fn writes_several_streams() {
+    let Some(mut bench) = Bench::new() else { return };
+    bench.use_context(CONTEXT);
+    bench.prepare_green();
+    let program = "
+        struct A { float2 a : A; }; struct B { float b : B; };
+        float4 vertices(uint i : SV_VertexID) : PLACE { return i; }
+        [maxvertexcount(2)] void geometry(point float4 from[1] : PLACE, inout PointStream<A> a,
+                                          inout PointStream<B> b) {
+            A first; first.a = from[0].xy + 1; a.Append(first);
+            B second; second.b = from[0].x * 10; b.Append(second);
+        }";
+    bench.give_shader(1, program, s!("vertices"), s!("vs_5_0"));
+    bench.give_shader(3, program, s!("geometry"), s!("gs_5_0"));
+    for id in [5, 6] {
+        bench.define(id, 37, 1 << 26, [1, 1], [64, 1, 1]);
+        bench.fill(id, &[0; 64]);
+    }
+    let parts = [[0u32, 0, 3, 0], [1, 0, 1, 1]].concat();
+    let bytes: Vec<_> = parts.iter().flat_map(|part| part.to_le_bytes()).collect();
+    bench.memory.write(Home::Shared(HOME), ANSWERS, &bytes);
+    bench.run(1273, &[2, 2, 2, 8, 4, 0, 0, NONE]);
+    bench.run(1275, &[2, HOME, ANSWERS as u32, 32]);
+    bench.run(1206, &[2]);
+    bench.run(1173, &[0, 5, 0, 64, 6, 0, 64]);
+    bench.run(SET_TOPOLOGY, &[2]);
+    bench.run(DRAW, &[3, 0]);
+    let floats = |bench: &mut Bench, id| {
+        bench.numbers_in(id).into_iter().map(f32::from_bits).collect::<Vec<_>>()
+    };
+    assert_eq!(floats(&mut bench, 5)[..7], [1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 0.0]);
+    assert_eq!(floats(&mut bench, 6)[..4], [0.0, 10.0, 20.0, 0.0]);
+    bench.finish();
+}
+
+#[test]
+fn reads_numbers_from_a_table() {
+    let Some(mut bench) = Bench::new() else { return };
+    bench.use_context(CONTEXT);
+    bench.prepare_green();
+    let one = 1f32.to_bits();
+    let mut words = vec![0x50, 0, 0x0300_0065, 0x0010_20F2, 0, 0x0200_0068, 1];
+    // Two entries, and what is asked for: r0 = -table[1].zwzw, o0 = -r0, o0.x = table[0].y
+    words.extend([0x1835, 10, one, 0, 0, 0, 0, 0, 0, (-1f32).to_bits()]);
+    words.extend([0x0600_0036, 0x0010_00F2, 0, 0x8010_9EE6, 0x41, 1]);
+    words.extend([0x0500_0036, 0x0010_20F2, 0, 0x0010_0E46, 0]);
+    words.extend([0x0500_0036, 0x0010_2012, 0, 0x0010_901A, 0, 0x0100_003E]);
+    words[1] = words.len() as u32;
+    bench.give_words(5, &words);
+    bench.clear(4, BLACK);
+    bench.run(DRAW, &[3, 0]);
+    assert_eq!(bench.pixel(4, 4), GREEN);
+    bench.finish();
+}
+
+#[test]
+fn draws_several_samples_without_a_picture() {
+    let Some(mut bench) = Bench::new() else { return };
+    if bench.renderer.device.write_places <= 8 {
+        return;
+    }
+    bench.use_context(CONTEXT);
+    bench.prepare_green();
+    let program = "
+        RWByteAddressBuffer raw : register(u0);
+        void pixels(uint covered : SV_Coverage) { raw.InterlockedAdd(0, countbits(covered)); }";
+    bench.give_shader(5, program, s!("pixels"), s!("ps_5_0"));
+    bench.define(6, 37, CAN_BE_WRITTEN | 1 << 36, [1, 1], [64, 1, 1]);
+    bench.fill(6, &[0; 64]);
+    bench.define_write(2, 6, 75, 1, [0, 16, 1]);
+    bench.run(SET_TARGETS, &[NONE]);
+    bench.run(1250, &[0, 2]);
+    // Filled, seen from both sides, cut at the depths
+    for (count, expected) in [(0, 64), (4, 64 * 5), (8, 64 * 13)] {
+        bench.run(1288, &[3, 0x0103, 0, 0, 0, 1, 1f32.to_bits(), 0, count]);
+        bench.run(1164, &[3]);
+        bench.run(DRAW, &[3, 0]);
+        assert_eq!(bench.numbers_in(6)[0], expected, "{count}");
+    }
+    bench.finish();
+}
+
+#[test]
+fn draws_fans() {
+    let Some(mut bench) = Bench::new() else { return };
+    bench.use_context(CONTEXT);
+    bench.prepare_green();
+    // Corners of the left half, then those of the right one
+    let program = "
+        float4 vertices(uint i : SV_VertexID) : SV_Position {
+            uint corner = i % 4;
+            float2 at = float2(corner == 1 || corner == 2, corner > 1 ? 1 : -1);
+            return float4(at.x - (i < 4), at.y, 0.5, 1);
+        }";
+    bench.give_shader(5, program, s!("vertices"), s!("vs_5_0"));
+    bench.run(1288, &[3, 0x0103, 0, 0, 0, 1, 1f32.to_bits(), 0, 0]);
+    bench.run(1164, &[3]);
+    bench.define(5, 37, 1 << 21, [1, 1], [64, 1, 1]);
+    let indices = [9, 0, 1, 2, 3, u16::MAX, 4, 5, 6, 7];
+    bench.fill(5, &indices.map(u16::to_le_bytes).concat().iter().copied().chain([0; 44]).collect::<Vec<_>>());
+    let picture = |bench: &mut Bench| {
+        let places = [(0, 0), (3, 7), (0, 7), (3, 0), (4, 0), (7, 7), (4, 7), (7, 0)];
+        let is_green = places.map(|(x, y)| bench.pixel(x, y) == GREEN);
+        bench.clear(4, BLACK);
+        is_green
+    };
+    let left = std::array::from_fn(|i| i < 4);
+    bench.run(SET_TOPOLOGY, &[6]);
+    bench.clear(4, BLACK);
+    bench.run(DRAW, &[4, 0]);
+    assert_eq!(picture(&mut bench), left);
+    bench.run(1159, &[5, 89, 0]);
+    bench.run(DRAW_INDEXED, &[4, 1, 0]);
+    assert_eq!(picture(&mut bench), left);
+    bench.run(DRAW_INDEXED, &[9, 1, 0]);
+    assert_eq!(picture(&mut bench), [true; 8]);
+    // Other shapes are as before, and unknown ones do nothing.
+    bench.run(SET_TOPOLOGY, &[1]);
+    bench.run(DRAW_INDEXED, &[3, 1, 0]);
+    assert!(picture(&mut bench)[1]);
+    bench.run(SET_TOPOLOGY, &[50]);
+    bench.run(DRAW, &[4, 0]);
+    assert_eq!(picture(&mut bench), [false; 8]);
+    bench.finish();
+}
+
+#[test]
+fn reads_raw_buffers() {
+    const UNTYPED: u32 = 75;
+    let Some(mut bench) = Bench::new() else { return };
+    bench.use_context(CONTEXT);
+    bench.prepare_green();
+    let program = "
+        ByteAddressBuffer from : register(t0);
+        float4 pixels() : SV_Target { return asfloat(from.Load4(4)); }";
+    bench.give_shader(5, program, s!("pixels"), s!("ps_5_0"));
+    bench.define(5, 37, CAN_BE_READ | 1 << 36, [1, 1], [64, 1, 1]);
+    let bytes: Vec<u8> = [2.0, 0.0, 1.0, 0.0, 1.0, 5.0].iter().flat_map(|part: &f32| part.to_le_bytes()).collect();
+    bench.fill(5, &[bytes, vec![0; 40]].concat());
+    bench.run(DEFINE_READ_VIEW, &[9, 5, UNTYPED, 6, 0, 16, 1, 0]);
+    bench.run(SET_VIEWS, &[0, PIXEL_SHADER, 9]);
+    bench.run(DRAW, &[3, 0]);
+    assert_eq!(bench.pixel(4, 4), GREEN);
     bench.finish();
 }

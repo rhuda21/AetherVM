@@ -80,6 +80,7 @@ pub struct Surface {
     pub read_views: Views<ID3D11ShaderResourceView>,
     pub target_views: Views<ID3D11RenderTargetView>,
     pub depth_views: Views<ID3D11DepthStencilView>,
+    pub write_views: Views<ID3D11UnorderedAccessView>,
 }
 
 impl About {
@@ -316,6 +317,7 @@ impl Surface {
             read_views: Views::default(),
             target_views: Views::default(),
             depth_views: Views::default(),
+            write_views: Views::default(),
         })
     }
 

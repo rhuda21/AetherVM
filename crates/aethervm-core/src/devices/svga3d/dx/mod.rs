@@ -1,6 +1,6 @@
 //! The renderer for DirectX 10 and 11, on Direct3D 11. So far it keeps textures and buffers, and
 //! copies between them, the guest's memory and the screen, and knows what programs have set up for
-//! drawing. It has no shaders yet, so nothing is drawn.
+//! drawing and computing.
 
 mod binding;
 mod blit;
@@ -80,6 +80,8 @@ pub struct Renderer {
     view_counts: [usize; STAGE_COUNT],
     /// The kinds of textures that they want in which places
     wanted_views: [Vec<(u32, u32)>; STAGE_COUNT],
+    /// The same for what they write into, for drawing and for computing
+    wanted_writes: [Vec<(u32, u32)>; 2],
     queries: HashMap<query::Key, query::Query>,
     /// Those that count now, and those with an end but no answer yet
     active: Vec<query::Key>,
@@ -149,6 +151,7 @@ impl Renderer {
             parts: PartsOfConstants::new(),
             view_counts: [0; STAGE_COUNT],
             wanted_views: Default::default(),
+            wanted_writes: Default::default(),
             queries: HashMap::new(),
             active: Vec::new(),
             waiting: Vec::new(),

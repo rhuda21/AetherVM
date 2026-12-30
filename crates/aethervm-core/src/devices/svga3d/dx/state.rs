@@ -214,8 +214,38 @@ impl States {
     }
 
     pub fn raster(&mut self, device: &Device, about: &[u32]) -> Result<ID3D11RasterizerState> {
+        const FORCED: usize = 7;
         let host = &device.device;
-        let make = |made: &mut _| unsafe { host.CreateRasterizerState(&raster(about), Some(made)) };
+        // Direct3D knows these numbers of samples.
+        let count = match about.get(FORCED).map_or(0, |count| count & 0xFF) {
+            count if count < 2 || device.write_places <= 8 => 0,
+            2..=4 => 4,
+            _ => 8,
+        };
+        let make = |made: &mut Option<ID3D11RasterizerState>| unsafe {
+            let plain = raster(about);
+            if count == 0 {
+                return host.CreateRasterizerState(&plain, Some(made));
+            }
+            let about = D3D11_RASTERIZER_DESC1 {
+                FillMode: plain.FillMode,
+                CullMode: plain.CullMode,
+                FrontCounterClockwise: plain.FrontCounterClockwise,
+                DepthBias: plain.DepthBias,
+                DepthBiasClamp: plain.DepthBiasClamp,
+                SlopeScaledDepthBias: plain.SlopeScaledDepthBias,
+                DepthClipEnable: plain.DepthClipEnable,
+                ScissorEnable: plain.ScissorEnable,
+                MultisampleEnable: plain.MultisampleEnable,
+                AntialiasedLineEnable: plain.AntialiasedLineEnable,
+                ForcedSampleCount: count,
+            };
+            let mut newer = None;
+            let host: ID3D11Device1 = host.cast()?;
+            host.CreateRasterizerState1(&about, Some(&mut newer))?;
+            *made = newer.map(Into::into);
+            Ok(())
+        };
         get(&mut self.rasters, about, make)
     }
 

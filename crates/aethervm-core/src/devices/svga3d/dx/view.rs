@@ -1,4 +1,4 @@
-//! Ways to look at surfaces: which part shaders read, and which is drawn into. They stay with the
+//! Ways to look at surfaces: which part shaders read or write, and which is drawn into. They stay with the
 //! surface, and leave with it.
 
 use super::device::{Device, Shape};
@@ -85,8 +85,13 @@ impl Surface {
         }
         let object = self.object(device)?;
         let [_, number, kind, first, second, third, fourth] = *about;
-        let format = Format::of(number).ok_or(E_INVALIDARG)?;
-        let view_format = fitting(&self.about, &format, format.reading().ok_or(E_INVALIDARG)?);
+        let is_raw = self.about.shape == Shape::Buffer && kind == RAW_BUFFER && third & 1 != 0;
+        let view_format = if is_raw {
+            DXGI_FORMAT_R32_TYPELESS
+        } else {
+            let format = Format::of(number).ok_or(E_INVALIDARG)?;
+            fitting(&self.about, &format, format.reading().ok_or(E_INVALIDARG)?)
+        };
         let mut view =
             D3D11_SHADER_RESOURCE_VIEW_DESC { Format: view_format, ..Default::default() };
         let part = &mut view.Anonymous;
@@ -101,8 +106,7 @@ impl Surface {
         let level_count = third.min(levels.saturating_sub(first));
         let side_count = fourth.min(sides.saturating_sub(second));
         view.ViewDimension = match self.about.shape {
-            Shape::Buffer if kind == RAW_BUFFER && third & 1 != 0 => {
-                view.Format = DXGI_FORMAT_R32_TYPELESS;
+            Shape::Buffer if is_raw => {
                 part.BufferEx = D3D11_BUFFEREX_SRV {
                     FirstElement: first,
                     NumElements: second,
@@ -232,6 +236,83 @@ impl Surface {
         let resource = &object.resource;
         unsafe { device.device.CreateRenderTargetView(resource, Some(&view), Some(&mut made)) }?;
         self.target_views.keep(about, made)
+    }
+
+    /// For shaders that write anywhere into it. The numbers are the level, and the first side or depth
+    /// and how many; or the first element, how many, and what kind of buffer it is. The shader may
+    /// want a kind of texture, like for reading.
+    pub fn write_view(
+        &mut self,
+        device: &Device,
+        about: &ViewOrder,
+        wanted: Option<u32>,
+    ) -> Result<ID3D11UnorderedAccessView> {
+        let object = self.target(device)?;
+        // Each view counts structures by itself, so there must be one for each buffer.
+        let wanted = wanted.filter(|_| self.about.shape != Shape::Buffer);
+        let mut key = *about;
+        key[2] |= wanted.unwrap_or(0) << 16;
+        if let Some(view) = self.write_views.get(&key) {
+            return Ok(view);
+        }
+        let [_, number, _, first, second, third, _] = *about;
+        const RAW: u32 = D3D11_BUFFER_UAV_FLAG_RAW.0 as u32;
+        let view_format = if self.about.shape == Shape::Buffer && third & RAW != 0 {
+            DXGI_FORMAT_R32_TYPELESS
+        } else {
+            let format = Format::of(number).filter(|format| !format.is_depth());
+            let format = format.ok_or(E_INVALIDARG)?;
+            fitting(&self.about, &format, format.reading().ok_or(E_INVALIDARG)?)
+        };
+        let mut view =
+            D3D11_UNORDERED_ACCESS_VIEW_DESC { Format: view_format, ..Default::default() };
+        let part = &mut view.Anonymous;
+        let is_list = match wanted {
+            Some(2 | 3) => false,
+            Some(7 | 8) => true,
+            _ => self.about.is_list(),
+        };
+        let side_count = third.min((self.about.sides as u32).saturating_sub(second));
+        view.ViewDimension = match self.about.shape {
+            Shape::Buffer => {
+                part.Buffer =
+                    D3D11_BUFFER_UAV { FirstElement: first, NumElements: second, Flags: third };
+                D3D11_UAV_DIMENSION_BUFFER
+            }
+            Shape::Volume => {
+                part.Texture3D =
+                    D3D11_TEX3D_UAV { MipSlice: first, FirstWSlice: second, WSize: third };
+                D3D11_UAV_DIMENSION_TEXTURE3D
+            }
+            Shape::Line if is_list => {
+                part.Texture1DArray = D3D11_TEX1D_ARRAY_UAV {
+                    MipSlice: first,
+                    FirstArraySlice: second,
+                    ArraySize: side_count,
+                };
+                D3D11_UAV_DIMENSION_TEXTURE1DARRAY
+            }
+            Shape::Line => {
+                part.Texture1D = D3D11_TEX1D_UAV { MipSlice: first };
+                D3D11_UAV_DIMENSION_TEXTURE1D
+            }
+            Shape::Flat if is_list => {
+                part.Texture2DArray = D3D11_TEX2D_ARRAY_UAV {
+                    MipSlice: first,
+                    FirstArraySlice: second,
+                    ArraySize: side_count,
+                };
+                D3D11_UAV_DIMENSION_TEXTURE2DARRAY
+            }
+            Shape::Flat => {
+                part.Texture2D = D3D11_TEX2D_UAV { MipSlice: first };
+                D3D11_UAV_DIMENSION_TEXTURE2D
+            }
+        };
+        let mut made = None;
+        let resource = &object.resource;
+        unsafe { device.device.CreateUnorderedAccessView(resource, Some(&view), Some(&mut made)) }?;
+        self.write_views.keep(&key, made)
     }
 
     /// For depths. The numbers are the level, the first side, how many, and what stays unchanged.
