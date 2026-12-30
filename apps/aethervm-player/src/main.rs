@@ -30,6 +30,7 @@ mod machines;
 mod manager;
 mod name_box;
 mod phone;
+mod pointer;
 mod ramdisk;
 mod rotation;
 mod screenshot;

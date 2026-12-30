@@ -34,7 +34,7 @@ use devices::virtio_console::{ConsoleInput, VirtioConsole};
 use devices::gfxstream::Gfxstream;
 use devices::virtio_gpu::{Display, VirtioGpu};
 use devices::virtio_gpu_3d::VirtioGpu3d;
-use devices::virtio_input::{Keyboard, Mouse, Touchscreen, VirtioInput};
+use devices::virtio_input::{Keyboard, Mouse, Pointer, Touchscreen, VirtioInput};
 use devices::virtio_net::{Cable, Network, VirtioNet};
 use devices::virtio_pci::{VirtioDevice, VirtioPci};
 use devices::virtio_rng::VirtioRng;
@@ -461,6 +461,13 @@ impl VirtualMachine {
         let (device, keyboard) = VirtioInput::keyboard(self.next_waker(), old);
         self.attach(device);
         keyboard
+    }
+
+    /// Attaches a keyboard with a mouse that moves the pointer from where it is.
+    pub fn attach_keyboard_with_pointer(&mut self) -> (Keyboard, Pointer) {
+        let (device, keyboard, pointer) = VirtioInput::keyboard_with_pointer(self.next_waker());
+        self.attach(device);
+        (keyboard, pointer)
     }
 
     /// Attaches a touchscreen covering a screen of the given size in pixels.

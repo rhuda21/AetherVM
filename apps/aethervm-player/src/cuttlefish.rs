@@ -114,7 +114,8 @@ pub fn boot(image_dir: &Path, data_dir: &Path, options: Options) -> Result<(), B
     let (width, height) = settings.screen;
     let window = Window::open(width, height, settings_file.clone())?;
     let touchscreen = vm.attach_touchscreen(width, height);
-    window.connect_input(touchscreen, vm.attach_keyboard());
+    let (keyboard, mouse) = vm.attach_keyboard_with_pointer();
+    window.connect_input(touchscreen, keyboard, mouse, settings.density());
     let [install_notices, control_notices] = [window.notices(), window.notices()];
     let (dropped, files) = mpsc::channel();
     window.connect_files(dropped);
@@ -149,6 +150,23 @@ pub fn boot(image_dir: &Path, data_dir: &Path, options: Options) -> Result<(), B
     }
     if let Some(network) = network {
         let network = Arc::new(network);
+        if let Some(port) = std::env::var("AETHER_ADB").ok().and_then(|p| p.parse::<u16>().ok()) {
+            let network = Arc::clone(&network);
+            std::thread::spawn(move || {
+                let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+                for host in listener.incoming().flatten() {
+                    let Ok(guest) = network.connect(crate::adb::PORT) else { continue };
+                    let pump = |mut a: std::net::TcpStream, mut b: std::net::TcpStream| {
+                        std::thread::spawn(move || {
+                            _ = io::copy(&mut a, &mut b);
+                            _ = b.shutdown(std::net::Shutdown::Both);
+                        });
+                    };
+                    pump(host.try_clone().unwrap(), guest.try_clone().unwrap());
+                    pump(guest, host);
+                }
+            });
+        }
         let sent = data_dir.join("sent files.txt");
         installer::start(
             files,

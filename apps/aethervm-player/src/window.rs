@@ -16,12 +16,13 @@ use crate::key_map::{
     Button, FIRST_STEP_TIME, KEY_BACK, KEY_F9, KEY_VOLUMEDOWN, KEY_VOLUMEUP, KeyMap, Mapper, Touch,
     linux_key,
 };
+use crate::pointer::{self, Pointer};
 use crate::rotation::Rotation;
 use crate::settings::Settings;
 use crate::settings_window;
 use crate::toolbar::{self, Press, Tool, WM_TOOL};
 use aethervm_core::devices::virtio_gpu::{Display, GpuScreen};
-use aethervm_core::devices::virtio_input::{Keyboard, Touchscreen};
+use aethervm_core::devices::virtio_input::{self, Keyboard, MouseButton, Touchscreen};
 use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
@@ -78,6 +79,7 @@ struct Frame {
 struct Shared {
     frame: Mutex<Frame>,
     input: OnceLock<Input>,
+    pointer: Mutex<Pointer>,
     /// Takes the files that are dropped on the window.
     files: OnceLock<mpsc::Sender<PathBuf>>,
     /// Takes what the user wants to happen in Android.
@@ -94,9 +96,11 @@ struct Shared {
 struct Input {
     touchscreen: Touchscreen,
     keyboard: Keyboard,
+    mouse: virtio_input::Pointer,
 }
 
 const TOUCH_TIMER: usize = 1;
+const REGRIP_TIMER: usize = 2;
 
 thread_local! {
     // Used by the window's thread only.
@@ -120,6 +124,15 @@ thread_local! {
     /// Whether a timer runs for fingers that still have to go on.
     static TOUCHING_LATER: Cell<bool> = const { Cell::new(false) };
     static MAPPER_PAUSED: Cell<bool> = const { Cell::new(false) };
+    /// Whether the mouse is a mouse in the app in front, and not a finger.
+    static IS_MOUSE: Cell<bool> = const { Cell::new(false) };
+    /// One bit for each button of that mouse that is down.
+    static BUTTONS: Cell<u32> = const { Cell::new(0) };
+    /// Where the mouse was before the right button captured it to turn the camera.
+    static LOOKING: Cell<Option<POINT>> = const { Cell::new(None) };
+    static REGRIP: RefCell<Option<Regrip>> = const { RefCell::new(None) };
+    /// The part of a wheel's step that is still missing.
+    static WHEEL: Cell<i32> = const { Cell::new(0) };
     static KEYS_DOWN: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -138,6 +151,7 @@ impl Window {
         let shared = Arc::new(Shared {
             frame,
             input: OnceLock::new(),
+            pointer: Mutex::new(Pointer::new(160)),
             files: OnceLock::new(),
             actions: OnceLock::new(),
             visits: OnceLock::new(),
@@ -162,8 +176,15 @@ impl Window {
     }
 
     /// Sends the window's input to the guest from now on.
-    pub fn connect_input(&self, touchscreen: Touchscreen, keyboard: Keyboard) {
-        let _ = self.shared.input.set(Input { touchscreen, keyboard });
+    pub fn connect_input(
+        &self,
+        touchscreen: Touchscreen,
+        keyboard: Keyboard,
+        mouse: virtio_input::Pointer,
+        density: u32,
+    ) {
+        *self.shared.pointer.lock().unwrap() = Pointer::new(density);
+        let _ = self.shared.input.set(Input { touchscreen, keyboard, mouse });
     }
 
     /// Accepts files that the user drops on the window from now on.
@@ -305,7 +326,6 @@ fn create(width: u32, height: u32, shared: Arc<Shared>) -> Result<HWND> {
         };
         RegisterClassW(&class);
 
-        // Shrink the window to 85% of the desktop if the screen does not fit.
         let mut desktop = RECT::default();
         SystemParametersInfoW(
             SPI_GETWORKAREA,
@@ -315,22 +335,26 @@ fn create(width: u32, height: u32, shared: Arc<Shared>) -> Result<HWND> {
         )?;
         let dpi = GetDpiForSystem();
         let bar = toolbar::width(dpi);
-        let screen = (width as i64, height as i64);
-        let max_width = ((desktop.right - desktop.left) * 85 / 100 - bar) as i64;
-        let max_height = ((desktop.bottom - desktop.top) * 85 / 100) as i64;
-        let (width, height) = fit(screen, (screen.0.min(max_width), screen.1.min(max_height)));
-        let mut outer = RECT { left: 0, top: 0, right: width as i32 + bar, bottom: height as i32 };
-        AdjustWindowRectExForDpi(&mut outer, STYLE, false, WINDOW_EX_STYLE(0), dpi)?;
+        let mut border = RECT { right: bar, ..Default::default() };
+        AdjustWindowRectExForDpi(&mut border, STYLE, false, WINDOW_EX_STYLE(0), dpi)?;
+        let (border_width, border_height) = (border.right - border.left, border.bottom - border.top);
+        let (desktop_width, desktop_height) =
+            (desktop.right - desktop.left, desktop.bottom - desktop.top);
+        let space =
+            ((desktop_width - border_width) as i64, (desktop_height - border_height) as i64);
+        let (width, height) = sharpest((width as i64, height as i64), space);
+        let (width, height) = (width as i32 + border_width, height as i32 + border_height);
 
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             w!("AetherVM"),
             w!("AetherVM"),
             STYLE,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            outer.right - outer.left,
-            outer.bottom - outer.top,
+            // Where Windows would put it, part of a large window could be off the desktop.
+            desktop.left + (desktop_width - width) / 2,
+            desktop.top + (desktop_height - height) / 2,
+            width,
+            height,
             None,
             None,
             instance,
@@ -373,7 +397,8 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam:
         }
         if let Some(shared) = shared
             && let Some(input) = shared.input.get()
-            && handle_input(hwnd, shared, input, message, lparam)
+            && (handle_mouse(hwnd, shared, input, message, wparam, lparam)
+                || handle_input(hwnd, shared, input, message, lparam))
         {
             return LRESULT(0);
         }
@@ -445,8 +470,17 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam:
                 }
                 LRESULT(0)
             }
+            WM_TIMER if wparam.0 == REGRIP_TIMER => {
+                if let Some(shared) = shared {
+                    go_on_regripping(hwnd, shared);
+                }
+                LRESULT(0)
+            }
             WM_APP_SWITCHED | WM_KEYS_SAVED | WM_SETFOCUS => {
                 if let Some(shared) = shared {
+                    if message == WM_APP_SWITCHED && !CLOSING.get() {
+                        set_title(hwnd, shared.folder(), "");
+                    }
                     load_keys(hwnd, shared);
                 }
                 LRESULT(0)
@@ -484,6 +518,15 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam:
                     files.into_iter().for_each(|file| drop(sender.send(file)));
                 }
                 LRESULT(0)
+            }
+            // Android shows its own pointer.
+            WM_SETCURSOR
+                if wparam.0 == hwnd.0 as usize
+                    && lparam.0 as u16 as u32 == HTCLIENT
+                    && shared.is_some_and(|shared| is_pointing(hwnd, shared)) =>
+            {
+                SetCursor(None);
+                LRESULT(1)
             }
             WM_ERASEBKGND => LRESULT(1), // WM_PAINT covers everything
             WM_DESTROY => {
@@ -554,6 +597,7 @@ fn use_tool(hwnd: HWND, shared: &Shared, tool: Tool, press: Press) {
                 files.into_iter().for_each(|file| drop(sender.send(file)));
             }
         }
+        (Tool::Mouse, Press::Up) => switch_mouse(hwnd, shared),
         (Tool::Keys, Press::Up) => edit_keys(hwnd, shared),
         (Tool::Androids, Press::Up) => {
             if let Err(e) = manager::open() {
@@ -580,6 +624,11 @@ fn load_keys(hwnd: HWND, shared: &Shared) {
     let on = Settings::load(&shared.settings_file).map_keys;
     let map = keys_file(shared).filter(|_| on).map(|file| KeyMap::load(&file));
     release_mapper(hwnd, shared);
+    release_buttons(hwnd, shared);
+    let is_mouse = pointer::is_wanted(shared.folder(), &shared.app.lock().unwrap());
+    if IS_MOUSE.replace(is_mouse) != is_mouse {
+        shared.pointer.lock().unwrap().lose();
+    }
     MAPPER.set(Mapper::new(map.unwrap_or_default()));
 }
 
@@ -665,6 +714,12 @@ fn aim(hwnd: HWND, shared: &Shared, lparam: LPARAM) {
         input.data.mouse
     };
     // Pens and remote desktops send places, which do not tell how to turn.
+    if LOOKING.get().is_some() && mouse.usFlags.0 & MOUSE_MOVE_ABSOLUTE.0 == 0 {
+        if let Some(input) = shared.input.get() {
+            look(hwnd, shared, input, (mouse.lLastX, mouse.lLastY));
+        }
+        return;
+    }
     if AIMING.get().is_none() || mouse.usFlags.0 & MOUSE_MOVE_ABSOLUTE.0 != 0 {
         return;
     }
@@ -900,6 +955,7 @@ unsafe fn turn(hwnd: HWND, shared: &Shared, rotation: Rotation) {
             };
             let _ = turn_window(hwnd, picture);
         }
+        shared.pointer.lock().unwrap().lose();
         // The size may be the same as before.
         place_gpu_view(hwnd, shared);
         let _ = InvalidateRect(hwnd, None, false);
@@ -942,10 +998,7 @@ unsafe fn turn_window(hwnd: HWND, picture: (i64, i64)) -> Result<()> {
             (width.max(1) as i64, height.max(1) as i64)
         };
         let outer = placement.rcNormalPosition;
-        let (old_height, old_width) = fit((picture.1, picture.0), inside(outer));
-        let (max_width, max_height) = inside(desktop);
-        let (width, height) =
-            fit(picture, (old_width.min(max_width), old_height.min(max_height)));
+        let (width, height) = turned_size(picture, inside(outer), inside(desktop));
         let (width, height) = (width as i32 + border_width, height as i32 + border_height);
 
         // The placement's coordinates start at the desktop's corner, not the monitor's.
@@ -986,6 +1039,232 @@ unsafe fn dropped_files(drop: HDROP) -> Vec<PathBuf> {
         DragFinish(drop);
         files
     }
+}
+
+/// Changes between a mouse and a finger in the app in front.
+fn switch_mouse(hwnd: HWND, shared: &Shared) {
+    let app = shared.app.lock().unwrap().clone();
+    if app.is_empty() {
+        return;
+    }
+    let wanted = !IS_MOUSE.get();
+    if let Err(e) = pointer::want(shared.folder(), &app, wanted) {
+        eprintln!("[AetherVM] Cannot remember which apps get a mouse: {e}");
+        return;
+    }
+    load_keys(hwnd, shared);
+    let what = if wanted { "a real mouse" } else { "a finger" };
+    set_title(hwnd, shared.folder(), &format!("The mouse is {what} in this app"));
+}
+
+/// Whether Android's pointer is where the host's would be.
+fn is_pointing(hwnd: HWND, shared: &Shared) -> bool {
+    let mut at = POINT::default();
+    if !IS_MOUSE.get()
+        || shared.input.get().is_none()
+        || !unsafe { GetCursorPos(&mut at).is_ok() && ScreenToClient(hwnd, &mut at).as_bool() }
+    {
+        return false;
+    }
+    let place = LPARAM((at.y as u16 as isize) << 16 | at.x as u16 as isize);
+    upright_position(hwnd, shared, place).is_some_and(|(_, inside)| inside)
+}
+
+/// Moves Android's pointer to a place in the picture.
+fn point_at(shared: &Shared, input: &Input, place: (u32, u32)) {
+    let screen = picture_size(shared);
+    let mut pointer = shared.pointer.lock().unwrap();
+    if pointer.is_lost() {
+        let (x, y) = pointer.go_to_corner(screen);
+        input.mouse.move_by(x, y);
+    }
+    let (x, y) = pointer.go_to(place, screen);
+    if (x, y) != (0, 0) {
+        input.mouse.move_by(x, y);
+    }
+}
+
+/// How the mouse starts again from the other side of the screen while it turns the camera, like a
+/// hand that lifts it. Games look at the mouse once per frame, so each step needs some time.
+struct Regrip {
+    step: usize,
+    /// Movements that have to wait
+    waiting: (i32, i32),
+    to: (u32, u32),
+}
+
+/// Milliseconds before letting go, before moving, before pressing and before going on
+const REGRIP_WAITS: [u32; 4] = [100, 100, 100, 150];
+
+/// Moves Android's pointer while the right button turns the camera.
+fn look(hwnd: HWND, shared: &Shared, input: &Input, steps: (i32, i32)) {
+    let waits = REGRIP.with_borrow_mut(|regrip| {
+        if let Some(regrip) = regrip {
+            regrip.waiting.0 += steps.0;
+            regrip.waiting.1 += steps.1;
+        }
+        regrip.is_some()
+    });
+    if waits {
+        return;
+    }
+    let screen = picture_size(shared);
+    let mut pointer = shared.pointer.lock().unwrap();
+    if pointer.would_stop(steps, screen) {
+        // The camera would stop, too.
+        let margin = screen.0 / 16;
+        let x = if steps.0 > 0 { margin } else { screen.0 - margin };
+        REGRIP.set(Some(Regrip { step: 0, waiting: steps, to: (x, screen.1 / 2) }));
+        unsafe { SetTimer(hwnd, REGRIP_TIMER, REGRIP_WAITS[0], None) };
+        return;
+    }
+    pointer.follow(steps, screen);
+    input.mouse.move_by(steps.0, steps.1);
+}
+
+/// Does the next step of a `Regrip`.
+fn go_on_regripping(hwnd: HWND, shared: &Shared) {
+    let _ = unsafe { KillTimer(hwnd, REGRIP_TIMER) };
+    let (Some(mut regrip), Some(input)) = (REGRIP.take(), shared.input.get()) else { return };
+    match regrip.step {
+        0 => input.mouse.button(MouseButton::Right, false),
+        1 => point_at(shared, input, regrip.to),
+        2 => input.mouse.button(MouseButton::Right, true),
+        _ => {
+            // Without another regrip, should this be a lot
+            let limit = picture_size(shared).0 as i32 / 2;
+            let (x, y) = regrip.waiting;
+            return look(hwnd, shared, input, (x.clamp(-limit, limit), y));
+        }
+    }
+    regrip.step += 1;
+    let wait = REGRIP_WAITS[regrip.step];
+    REGRIP.set(Some(regrip));
+    unsafe { SetTimer(hwnd, REGRIP_TIMER, wait, None) };
+}
+
+/// Holds the invisible mouse in its place, so that the camera can turn without end.
+fn start_looking(hwnd: HWND) {
+    let mut at = POINT::default();
+    let device = raw_mouse(hwnd);
+    unsafe {
+        if LOOKING.get().is_some()
+            || GetForegroundWindow() != hwnd
+            || GetCursorPos(&mut at).is_err()
+            || RegisterRawInputDevices(&[device], size_of_val(&device) as u32).is_err()
+        {
+            return;
+        }
+        let place = RECT { left: at.x, top: at.y, right: at.x + 1, bottom: at.y + 1 };
+        let _ = ClipCursor(Some(&place));
+    }
+    LOOKING.set(Some(at));
+}
+
+fn stop_looking(hwnd: HWND) {
+    if LOOKING.take().is_none() {
+        return;
+    }
+    // The button may already be up, which does no harm.
+    REGRIP.take();
+    let device = RAWINPUTDEVICE {
+        dwFlags: RIDEV_REMOVE,
+        hwndTarget: HWND::default(),
+        ..raw_mouse(hwnd)
+    };
+    unsafe {
+        let _ = RegisterRawInputDevices(&[device], size_of_val(&device) as u32);
+        let _ = ClipCursor(None);
+    }
+}
+
+fn press_button(hwnd: HWND, input: &Input, button: MouseButton, down: bool) {
+    let bit = 1 << button as u32;
+    let before = BUTTONS.get();
+    let after = if down { before | bit } else { before & !bit };
+    if before == after {
+        return;
+    }
+    BUTTONS.set(after);
+    input.mouse.button(button, down);
+    unsafe {
+        // Keep following the mouse outside the window
+        if before == 0 {
+            SetCapture(hwnd);
+        } else if after == 0 && GetCapture() == hwnd {
+            let _ = ReleaseCapture();
+        }
+    }
+}
+
+fn release_buttons(hwnd: HWND, shared: &Shared) {
+    stop_looking(hwnd);
+    if let Some(input) = shared.input.get() {
+        for button in [MouseButton::Left, MouseButton::Right, MouseButton::Middle] {
+            press_button(hwnd, input, button, false);
+        }
+    }
+}
+
+/// Passes the mouse's messages on if it is a mouse in Android, too. Returns whether it did.
+fn handle_mouse(
+    hwnd: HWND,
+    shared: &Shared,
+    input: &Input,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> bool {
+    if !IS_MOUSE.get() || AIMING.get().is_some() {
+        return false;
+    }
+    let position = || upright_position(hwnd, shared, lparam);
+    match message {
+        WM_MOUSEMOVE => {
+            if LOOKING.get().is_none()
+                && let Some((place, inside)) = position()
+                && (inside || BUTTONS.get() != 0)
+            {
+                point_at(shared, input, place);
+            }
+        }
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
+            let Some((place, true)) = position() else { return true };
+            if LOOKING.get().is_none() {
+                point_at(shared, input, place);
+            }
+            let button = match message {
+                WM_LBUTTONDOWN => MouseButton::Left,
+                WM_RBUTTONDOWN => MouseButton::Right,
+                _ => MouseButton::Middle,
+            };
+            press_button(hwnd, input, button, true);
+            if button == MouseButton::Right {
+                start_looking(hwnd);
+            }
+        }
+        WM_LBUTTONUP => press_button(hwnd, input, MouseButton::Left, false),
+        WM_MBUTTONUP => press_button(hwnd, input, MouseButton::Middle, false),
+        WM_RBUTTONUP => {
+            stop_looking(hwnd);
+            press_button(hwnd, input, MouseButton::Right, false);
+        }
+        WM_MOUSEWHEEL => {
+            // Fine wheels send parts of a step.
+            let turned = WHEEL.get() + (wparam.0 >> 16) as i16 as i32;
+            WHEEL.set(turned % WHEEL_DELTA as i32);
+            let steps = turned / WHEEL_DELTA as i32;
+            if steps != 0 {
+                input.mouse.wheel(steps);
+            }
+        }
+        WM_CAPTURECHANGED | WM_KILLFOCUS => {
+            release_buttons(hwnd, shared);
+            return false;
+        }
+        _ => return false,
+    }
+    true
 }
 
 /// Passes mouse and keyboard messages to the guest. Returns whether the message was handled.
@@ -1082,6 +1361,14 @@ fn handle_input(
 /// Converts a mouse message's position to guest pixels, limited to the screen. The last value
 /// tells whether the position really was on the screen.
 fn guest_position(hwnd: HWND, shared: &Shared, lparam: LPARAM) -> Option<(u32, u32, bool)> {
+    let (upright, inside) = upright_position(hwnd, shared, lparam)?;
+    let frame = shared.frame.lock().unwrap();
+    let (x, y) = ROTATION.get().to_screen(upright, (frame.width, frame.height));
+    Some((x, y, inside))
+}
+
+/// The same in the picture as the user sees it
+fn upright_position(hwnd: HWND, shared: &Shared, lparam: LPARAM) -> Option<((u32, u32), bool)> {
     let (mouse_x, mouse_y) = (lparam.0 as i16 as i64, (lparam.0 >> 16) as i16 as i64);
     let frame = shared.frame.lock().unwrap();
     let (_, area) = placement(hwnd, &frame)?;
@@ -1093,9 +1380,7 @@ fn guest_position(hwnd: HWND, shared: &Shared, lparam: LPARAM) -> Option<(u32, u
     };
     let screen = (frame.width, frame.height);
     let upright = ROTATION.get().turn_size(screen);
-    let position = (scale(x, width, upright.0), scale(y, height, upright.1));
-    let (x, y) = ROTATION.get().to_screen(position, screen);
-    Some((x, y, inside))
+    Some(((scale(x, width, upright.0), scale(y, height, upright.1)), inside))
 }
 
 /// The largest size with the picture's proportions that fits into `space`.
@@ -1107,6 +1392,34 @@ pub fn fit(picture: (i64, i64), space: (i64, i64)) -> (i64, i64) {
     }
 }
 
+/// The picture's size in Android's own pixels, which looks sharpest, or less if that does not fit.
+fn sharpest(picture: (i64, i64), space: (i64, i64)) -> (i64, i64) {
+    fit(picture, (picture.0.min(space.0), picture.1.min(space.1)))
+}
+
+/// The size for a picture that has just been turned to `picture`, in a window that had the space
+/// `old` for it, on a desktop with the space `desktop`.
+fn turned_size(picture: (i64, i64), old: (i64, i64), desktop: (i64, i64)) -> (i64, i64) {
+    let before = (picture.1, picture.0);
+    let (old_height, old_width) = fit(before, old);
+    let was_sharpest = sharpest(before, desktop);
+    // Rounding one side to whole pixels moves the other one by up to its share, and some more.
+    let is_near = |a: i64, b: i64| (a - b).abs() <= 4;
+    if is_near(old_height, was_sharpest.0) && is_near(old_width, was_sharpest.1) {
+        // It may have been small only because the desktop is.
+        return sharpest(picture, desktop);
+    }
+    fit(picture, (old_width.min(desktop.0), old_height.min(desktop.1)))
+}
+
+/// The size to show a picture at. Stretching it a little would blur it for almost nothing, so it
+/// keeps its own size then.
+fn shown_size(picture: (i64, i64), space: (i64, i64)) -> (i64, i64) {
+    let (width, height) = fit(picture, space);
+    let is_near = width >= picture.0 && width * 100 <= picture.0 * 106;
+    if is_near { picture } else { (width, height) }
+}
+
 /// The window's client area without the toolbar, and the largest centred part of it with the picture's proportions.
 fn placement(hwnd: HWND, frame: &Frame) -> Option<(RECT, Area)> {
     let mut client = RECT::default();
@@ -1114,7 +1427,7 @@ fn placement(hwnd: HWND, frame: &Frame) -> Option<(RECT, Area)> {
     client.right = (client.right - toolbar_width(hwnd)).max(0);
     let picture = ROTATION.get().turn_size((frame.width as i64, frame.height as i64));
     let (max_width, max_height) = (client.right as i64, client.bottom as i64);
-    let (width, height) = fit(picture, (max_width, max_height));
+    let (width, height) = shown_size(picture, (max_width, max_height));
     let [x, y] = [(max_width - width) / 2, (max_height - height) / 2].map(|v| v as i32);
     let area = Area { x, y, width: width as i32, height: height as i32 };
     (width > 0 && height > 0).then_some((client, area))
@@ -1181,5 +1494,25 @@ unsafe fn draw(hwnd: HWND, dc: HDC, frame: &Frame) {
             DIB_RGB_COLORS,
             SRCCOPY,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pictures_keep_their_own_size_where_they_fit() {
+        let desktop = (1616, 963);
+        assert_eq!(sharpest((1600, 900), desktop), (1600, 900));
+        assert_eq!(sharpest((720, 1280), desktop), (541, 963));
+        // Turned, the whole picture fits.
+        assert_eq!(turned_size((1280, 720), (541, 963), desktop), (1280, 720));
+        assert_eq!(turned_size((720, 1280), (1280, 720), desktop), (541, 963));
+        // The user made this window small.
+        assert_eq!(turned_size((1280, 720), (360, 640), desktop), (640, 360));
+        assert_eq!(shown_size((1600, 900), (1632, 970)), (1600, 900));
+        assert_eq!(shown_size((1280, 720), (1632, 970)), (1632, 918));
+        assert_eq!(shown_size((1600, 900), (1599, 900)), (1599, 899));
     }
 }

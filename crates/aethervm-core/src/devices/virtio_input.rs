@@ -21,6 +21,8 @@ const EV_ABS: u16 = 3;
 const BTN_LEFT: u16 = 0x110;
 const ABS_X: u16 = 0;
 const ABS_Y: u16 = 1;
+const REL_X: u16 = 0;
+const REL_Y: u16 = 1;
 const REL_WHEEL: u16 = 8;
 const BTN_TOUCH: u16 = 0x14A;
 const ABS_MT_SLOT: u16 = 0x2F;
@@ -45,6 +47,7 @@ const SELECT_AXIS_INFO: u8 = 0x12;
 
 type Pending = Arc<Mutex<VecDeque<[u8; EVENT_SIZE]>>>;
 
+#[derive(Clone)]
 struct Sender {
     pending: Pending,
     has_driver: Arc<AtomicBool>,
@@ -101,6 +104,9 @@ pub enum MouseButton {
     Middle,
 }
 
+const MOUSE_BUTTONS: std::ops::RangeInclusive<u16> =
+    BTN_LEFT..=BTN_LEFT + MouseButton::Middle as u16;
+
 impl Mouse {
     /// Positions go from 0 to one less than this, from the left or top edge of the screen to the
     /// other one.
@@ -130,6 +136,24 @@ impl Mouse {
             Some(usb) => usb.wheel(steps),
             None => self.sender.send(&[(EV_REL, REL_WHEEL, steps as u32)]),
         }
+    }
+}
+
+/// Moves the guest's pointer from where it is. Belongs to the same device as the keyboard.
+pub struct Pointer(Sender);
+
+impl Pointer {
+    pub fn move_by(&self, x: i32, y: i32) {
+        self.0.send(&[(EV_REL, REL_X, x as u32), (EV_REL, REL_Y, y as u32)]);
+    }
+
+    pub fn button(&self, button: MouseButton, down: bool) {
+        self.0.send(&[(EV_KEY, BTN_LEFT + button as u16, down as u32)]);
+    }
+
+    /// Turns the wheel by this many steps, away from the user if positive.
+    pub fn wheel(&self, steps: i32) {
+        self.0.send(&[(EV_REL, REL_WHEEL, steps as u32)]);
     }
 }
 
@@ -181,7 +205,8 @@ pub struct VirtioInput {
     name: &'static str,
     /// Whether the user touches the screen itself.
     direct: bool,
-    has_wheel: bool,
+    /// Axes that only tell changes
+    changes: Vec<u16>,
     keys: Vec<u16>,
     /// Absolute axes with their highest value.
     axes: Vec<(u16, u32)>,
@@ -198,6 +223,15 @@ impl VirtioInput {
         (device, Keyboard { sender, old })
     }
 
+    /// A keyboard with a mouse in one device
+    pub fn keyboard_with_pointer(waker: Waker) -> (Self, Keyboard, Pointer) {
+        let (mut device, keyboard) = Self::keyboard(waker, None);
+        device.keys.extend(MOUSE_BUTTONS);
+        device.changes = vec![REL_X, REL_Y, REL_WHEEL];
+        let pointer = Pointer(keyboard.sender.clone());
+        (device, keyboard, pointer)
+    }
+
     pub fn touchscreen(width: u32, height: u32, waker: Waker) -> (Self, Touchscreen) {
         let axes = vec![
             (ABS_MT_SLOT, LAST_SLOT),
@@ -211,10 +245,10 @@ impl VirtioInput {
 
     /// `usb` is moved instead while the guest has no driver for this one.
     pub(crate) fn mouse(waker: Waker, usb: Option<UsbMouse>) -> (Self, Mouse) {
-        let keys = (BTN_LEFT..=BTN_LEFT + MouseButton::Middle as u16).collect();
+        let keys = MOUSE_BUTTONS.collect();
         let axes = vec![(ABS_X, Mouse::RANGE - 1), (ABS_Y, Mouse::RANGE - 1)];
         let (device, sender) = Self::new("Mouse", keys, axes, waker);
-        (Self { has_wheel: true, ..device }, Mouse { sender, usb })
+        (Self { changes: vec![REL_WHEEL], ..device }, Mouse { sender, usb })
     }
 
     fn new(
@@ -230,7 +264,7 @@ impl VirtioInput {
         let device = Self {
             name,
             direct: false,
-            has_wheel: false,
+            changes: Vec::new(),
             keys,
             axes,
             pending,
@@ -245,7 +279,7 @@ impl VirtioInput {
             (SELECT_NAME, 0) => self.name.as_bytes().to_vec(),
             (SELECT_PROPERTIES, 0) if self.direct => bitmap([INPUT_PROP_DIRECT]),
             (SELECT_EVENT_BITS, EV_KEY) => bitmap(self.keys.iter().copied()),
-            (SELECT_EVENT_BITS, EV_REL) if self.has_wheel => bitmap([REL_WHEEL]),
+            (SELECT_EVENT_BITS, EV_REL) => bitmap(self.changes.iter().copied()),
             (SELECT_EVENT_BITS, EV_ABS) => bitmap(self.axes.iter().map(|axis| axis.0)),
             (SELECT_AXIS_INFO, code) => match self.axes.iter().find(|axis| axis.0 == code) {
                 // Minimum, maximum, fuzz, flat, resolution
@@ -369,6 +403,26 @@ mod tests {
         assert_eq!(query(SELECT_EVENT_BITS, EV_KEY as u8)[BTN_LEFT as usize / 8], 0b111);
         mouse.wheel(-1);
         assert_eq!(device.pending.lock().unwrap()[0], [2, 0, 8, 0, 255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn keyboard_can_have_a_pointer() {
+        let waker = Waker::new(&Arc::default(), 0);
+        let (mut device, keyboard, pointer) = VirtioInput::keyboard_with_pointer(waker);
+        let mut query = |select, subsel| {
+            device.write_config(0, &[select, subsel]);
+            let size = device.config()[2] as usize;
+            device.config()[CONFIG_PAYLOAD..][..size].to_vec()
+        };
+        assert_eq!(query(SELECT_EVENT_BITS, EV_REL as u8), [0b11, 1]);
+        let keys = query(SELECT_EVENT_BITS, EV_KEY as u8);
+        assert_eq!((keys[2], keys[BTN_LEFT as usize / 8]), (255, 0b111));
+        pointer.move_by(-1, 2);
+        keyboard.key(30, true);
+        let events = device.pending.lock().unwrap();
+        assert_eq!(events[0], [2, 0, 0, 0, 255, 255, 255, 255]);
+        assert_eq!(events[1], [2, 0, 1, 0, 2, 0, 0, 0]);
+        assert_eq!(events[3], [1, 0, 30, 0, 1, 0, 0, 0]);
     }
 
     #[test]

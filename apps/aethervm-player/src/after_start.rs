@@ -2,6 +2,7 @@
 
 use crate::adb::{self, Adb};
 use crate::phone::{self, Phone};
+use crate::pointer;
 use aethervm_core::GuestNetwork;
 use std::sync::Arc;
 use std::time::Duration;
@@ -32,9 +33,10 @@ pub fn set_up(phone: Option<&'static Phone>, network: Arc<GuestNetwork>) {
 
 fn script(phone: Option<&Phone>) -> String {
     let name = phone::name_script(phone);
+    let mouse = pointer::SETUP;
     format!(
         "[ \"$(getprop sys.boot_completed)\" = 1 ] || exit; \
-         {DISABLE_BLUETOOTH} && {{ {name}; }} && echo done"
+         {DISABLE_BLUETOOTH} && {mouse} && {{ {name}; }} && echo done"
     )
 }
 
@@ -45,7 +47,7 @@ mod tests {
     #[test]
     fn everything_is_set_up_after_the_start() {
         let script = script(Phone::find("Xiaomi 15"));
-        let places = ["boot_completed", DISABLE_BLUETOOTH, "device_name", "echo done"];
+        let places = ["boot_completed", DISABLE_BLUETOOTH, pointer::SETUP, "device_name", "echo done"];
         let found = places.map(|part| script.find(part).unwrap());
         assert!(found.is_sorted());
     }
