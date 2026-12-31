@@ -155,6 +155,16 @@ enum FirmwareKind {
     Bios { _rom: HostMemory, screen: Vec<u8> },
 }
 
+/// The kinds of USB controllers. There is none for USB 2.0, as neither the mouse nor the sound card
+/// is that fast: real boards with USB 2.0 connect such devices to a USB 1.1 controller too.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum UsbVersion {
+    /// UHCI, known to every system with USB
+    Usb1,
+    /// xHCI, known to Windows since version 8
+    Usb3,
+}
+
 pub struct VirtualMachine {
     partition: WHV_PARTITION_HANDLE,
     vcpus: Vec<Vcpu>,
@@ -171,6 +181,7 @@ pub struct VirtualMachine {
     /// The name of the part of the BIOS for the graphics card
     screen_file: &'static str,
     usb_sound: bool,
+    usb_version: Option<UsbVersion>,
     old_sound: Option<Mutex<SoundBlaster>>,
     /// The devices it can start from, by their place
     boot_places: Vec<(BootDevice, String)>,
@@ -312,6 +323,7 @@ impl VirtualMachine {
                 network_rom: None,
                 screen_file: Vga::ROM_FILE,
                 usb_sound: false,
+                usb_version: None,
                 old_sound: None,
                 boot_places: Vec::new(),
                 bridged_count: 0,
@@ -614,14 +626,22 @@ impl VirtualMachine {
                     None
                 }
             });
-            let mouse = if self.has_bios() {
-                let (controller, mouse) = Uhci::new(waker, sound);
-                self.pci.attach_to_i440fx(I440FX_USB, controller);
-                mouse
-            } else {
-                let (controller, mouse) = Xhci::new(waker, sound);
-                self.pci.attach(controller, None);
-                mouse
+            let usual = if self.has_bios() { UsbVersion::Usb1 } else { UsbVersion::Usb3 };
+            let mouse = match self.usb_version.unwrap_or(usual) {
+                UsbVersion::Usb1 => {
+                    let (controller, mouse) = Uhci::new(waker, sound);
+                    if self.has_bios() {
+                        self.pci.attach_to_i440fx(I440FX_USB, controller);
+                    } else {
+                        self.pci.attach(controller, None);
+                    }
+                    mouse
+                }
+                UsbVersion::Usb3 => {
+                    let (controller, mouse) = Xhci::new(waker, sound);
+                    self.pci.attach(controller, None);
+                    mouse
+                }
             };
             self.device_queues.push(queue);
             usb = Some(mouse);
@@ -709,6 +729,12 @@ impl VirtualMachine {
         self.boot_places.push((BootDevice::Network, place));
         self.device_queues.push(queue);
         Ok((plug, result))
+    }
+
+    /// Chooses the USB controller, which otherwise fits the board. It comes with the mouse, which must
+    /// be attached after this.
+    pub fn use_usb_version(&mut self, version: UsbVersion) {
+        self.usb_version = Some(version);
     }
 
     /// Adds a USB sound card to the controller that comes with the mouse, which must be attached

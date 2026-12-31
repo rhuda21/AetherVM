@@ -202,6 +202,8 @@ Every choice can also be made by hand.
 - **Fast start** reads the boot menu on the disc or disk and loads the Linux kernel itself. It needs an
   ext2, ext3 or ext4 disk without encryption or LVM. Everything else uses the firmware.
 - **32-bit systems** need the BIOS, because the UEFI firmware is only for 64-bit ones.
+- **USB version:** Automatic means USB 1.1 with the BIOS and USB 3.0 otherwise. Windows 7 and Vista have
+  no driver for USB 3.0, so choose USB 1.1 for them if they start with the firmware.
 - **Older sound cards:** Intel AC'97 is for Windows 2000 and XP. Sound Blaster 16 is for even older
   systems and needs the BIOS (port 220, interrupt 5, DMA 1 and 5). It has no music synthesizer (FM).
 - **BIOS:** all graphics cards work with it. Windows XP has no driver of its own for the Virtio card, so

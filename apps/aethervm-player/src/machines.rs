@@ -14,7 +14,7 @@ use crate::machine_screen::Screen;
 use crate::manager::start_with_output;
 use aethervm_core::boot::load_linux_bzimage;
 use aethervm_core::devices::cd_drive::CdDrive;
-use aethervm_core::{BootDevice, Exit, Link, NetworkCard, SvgaLevel, VirtualMachine};
+use aethervm_core::{BootDevice, Exit, Link, NetworkCard, SvgaLevel, UsbVersion, VirtualMachine};
 use std::env;
 use std::error::Error;
 use std::fs::{self, File};
@@ -128,6 +128,8 @@ const SOUND_CARDS: [(SoundCard, &str); 5] = [
     (SoundCard::Ac97, "ac97"),
     (SoundCard::SoundBlaster, "sb16"),
 ];
+const USB_VERSIONS: [(Option<UsbVersion>, &str); 3] =
+    [(None, "automatic"), (Some(UsbVersion::Usb1), "1.1"), (Some(UsbVersion::Usb3), "3.0")];
 const GRAPHICS: [(Graphics, &str); 3] =
     [(Graphics::Virtio, "virtio"), (Graphics::Basic, "basic"), (Graphics::VmWare, "vmware")];
 const DISK_TYPES: [(DiskType, &str); 3] =
@@ -253,6 +255,8 @@ pub struct Config {
     pub disc: Option<PathBuf>,
     pub adapters: [Adapter; MOST_ADAPTERS],
     pub sound: SoundCard,
+    /// The USB controller, unless the one that fits the way to start is fine
+    pub usb: Option<UsbVersion>,
     /// Whether Linux may draw on this computer's graphics card
     pub gpu: bool,
     /// Whether OpenGL and the desktop use the graphics card too, not only Vulkan. It needs `gpu`,
@@ -286,6 +290,7 @@ impl Default for Config {
                 Adapter::NONE,
             ],
             sound: SoundCard::Virtio,
+            usb: None,
             gpu: false,
             opengl: false,
             newer_vmware: SvgaLevel::default(),
@@ -370,6 +375,7 @@ impl Config {
                 "stretch" => config.stretch = value != "off",
                 "disc" => config.disc = (!value.is_empty()).then(|| value.into()),
                 "sound" => sound = named(&SOUND_CARDS, value),
+                "usb" => config.usb = named(&USB_VERSIONS, value).unwrap_or(config.usb),
                 "gpu" => config.gpu = value == "on",
                 "opengl" => config.opengl = value == "on",
                 "newer_vmware" => {
@@ -420,6 +426,7 @@ impl Config {
             );
         }
         let sound = name_of(&SOUND_CARDS, self.sound);
+        let usb = name_of(&USB_VERSIONS, self.usb);
         let switches =
             [self.has_disk, self.follow_window, self.stretch, self.gpu, self.opengl, self.custom];
         let [has_disk, follow, stretch, gpu, opengl, custom] = switches.map(|on| if on { "on" } else { "off" });
@@ -432,7 +439,7 @@ impl Config {
             "start = {start}\nboot_order = {order}\ncores = {cores}\nmemory_mb = {memory_mb}\n\
              disk = {has_disk}\ndisk_gb = {disk_gb}\ndisk_type = {disk_type}\ngraphics = {graphics}\n\
              screen = {width}x{height}\nfollow_window = {follow}\ncustom = {custom}\nstretch = {stretch}\ndisc = {disc}\n\
-             {adapters}sound = {sound}\ngpu = {gpu}\nopengl = {opengl}\n{newer}"
+             {adapters}sound = {sound}\nusb = {usb}\ngpu = {gpu}\nopengl = {opengl}\n{newer}"
         )
     }
 }
@@ -600,6 +607,9 @@ pub fn run(folder: &Path) -> Result<(), Box<dyn Error>> {
     };
     if config.sound == SoundCard::Usb {
         vm.use_usb_sound_card();
+    }
+    if let Some(version) = config.usb {
+        vm.use_usb_version(version);
     }
     input.connect(vm.attach_keyboard(), vm.attach_mouse());
     if config.start != Start::Bios {
@@ -836,6 +846,7 @@ mod tests {
                 Adapter { card: NetworkCard::Intel82574, ..Adapter::NONE },
             ],
             sound: SoundCard::Off,
+            usb: Some(UsbVersion::Usb1),
             gpu: true,
             opengl: true,
             newer_vmware: SvgaLevel::DirectX11,

@@ -16,7 +16,7 @@ use crate::manager::{to_pixels, window_of};
 use crate::name_box;
 use crate::settings;
 use crate::settings_window;
-use aethervm_core::{BootDevice, NetworkCard, VirtualMachine};
+use aethervm_core::{BootDevice, NetworkCard, UsbVersion, VirtualMachine};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -75,6 +75,7 @@ enum Control {
     Cores,
     Start,
     BootOrder,
+    Usb,
     Screen,
     Graphics,
     Follow,
@@ -98,7 +99,7 @@ enum Control {
 }
 
 /// The cards with their section, icon, title and explanation.
-const CARDS: [(Section, Control, char, &str, &str); 19] = [
+const CARDS: [(Section, Control, char, &str, &str); 20] = [
     (Section::General, Control::Name, '\u{E8AC}', "Name", "Shown in the list and on its window"),
     (
         Section::General,
@@ -122,6 +123,13 @@ const CARDS: [(Section, Control, char, &str, &str); 19] = [
         '\u{E8CB}',
         "Boot order",
         "Where it looks for a system",
+    ),
+    (
+        Section::System,
+        Control::Usb,
+        '\u{E88E}',
+        "USB version",
+        "Windows 7 and older need USB 1.1",
     ),
     (Section::Display, Control::Screen, '\u{E7F4}', "Screen", "Its size when it starts"),
     (
@@ -249,6 +257,12 @@ const GRAPHICS: [(Graphics, &str); 3] = [
     (Graphics::VmWare, "VMware (new)"),
 ];
 
+const USB_VERSIONS: [(Option<UsbVersion>, &str); 3] = [
+    (None, "Automatic"),
+    (Some(UsbVersion::Usb1), "USB 1.1 (older)"),
+    (Some(UsbVersion::Usb3), "USB 3.0"),
+];
+
 const SOUND_CARDS: [(SoundCard, &str); 5] = [
     (SoundCard::Virtio, "Virtio (fastest)"),
     (SoundCard::Usb, "USB"),
@@ -307,6 +321,10 @@ fn graphics_text(card: Graphics) -> String {
 
 fn network_card_text(card: NetworkCard) -> String {
     NETWORK_CARDS.iter().find(|known| known.0 == card).map_or("", |known| known.1).into()
+}
+
+fn usb_text(version: Option<UsbVersion>) -> String {
+    USB_VERSIONS.iter().find(|known| known.0 == version).map_or("", |known| known.1).into()
 }
 
 pub fn sound_card_text(card: SoundCard) -> String {
@@ -418,7 +436,8 @@ impl Page {
             let fits = disk_type == DiskType::Ide
                 && graphics != Graphics::Virtio
                 && !has_virtio
-                && sound != SoundCard::Virtio;
+                && sound != SoundCard::Virtio
+                && self.config.usb != Some(UsbVersion::Usb3);
             return if fits { Guest::WindowsXp } else { Guest::Custom };
         }
         match (disk_type, graphics) {
@@ -444,6 +463,9 @@ impl Page {
         self.config.custom = guest == Guest::Custom;
         let most_memory = self.memory_sizes().into_iter().max().unwrap_or(0);
         let config = &mut self.config;
+        if guest != Guest::Custom {
+            config.usb = None;
+        }
         match guest {
             Guest::Linux => {
                 config.start = Start::Automatic;
@@ -584,6 +606,7 @@ impl Page {
             Control::BootOrder => {
                 list(self.boot_orders(), config.boot_order.clone(), |order| boot_order_text(&order))
             }
+            Control::Usb => list(USB_VERSIONS.map(|known| known.0).to_vec(), config.usb, usb_text),
             Control::Guest => list(GUESTS.to_vec(), self.guest(), Guest::text),
             Control::Graphics => {
                 list(GRAPHICS.map(|known| known.0).to_vec(), config.graphics, graphics_text)
@@ -637,6 +660,7 @@ impl Page {
             Control::Cores => self.config.cores = self.core_counts()[line],
             Control::Start => self.set_start(STARTS[line].0),
             Control::BootOrder => self.config.boot_order = self.boot_orders().swap_remove(line),
+            Control::Usb => self.config.usb = USB_VERSIONS[line].0,
             Control::Guest => self.set_guest(GUESTS[line]),
             Control::Graphics => self.config.graphics = GRAPHICS[line].0,
             Control::DiskType => self.config.disk_type = self.disk_types()[line],
@@ -1402,6 +1426,7 @@ mod tests {
         pick(&mut page, Control::Cores, "1 core");
         pick(&mut page, Control::Start, "Fast start");
         pick(&mut page, Control::BootOrder, "Network, Disc, Disk");
+        pick(&mut page, Control::Usb, "USB 1.1 (older)");
         pick(&mut page, Control::Disk, "40 GB");
         pick(&mut page, Control::DiskType, "SATA");
         pick(&mut page, Control::NetworkCard, "Intel 82574L");
@@ -1444,6 +1469,7 @@ mod tests {
                 Adapter::NONE,
             ],
             sound: SoundCard::Off,
+            usb: Some(UsbVersion::Usb1),
             gpu: true,
             opengl: true,
             newer_vmware: SvgaLevel::default(),
@@ -1491,6 +1517,9 @@ mod tests {
         assert_eq!(page.config.graphics, Graphics::Basic);
         assert_eq!(page.lines(Control::DiskType).0, ["SATA", "IDE (older)"]);
         assert_eq!(page.config.adapters[0].card, NetworkCard::Pcnet);
+        pick(&mut page, Control::Usb, "USB 3.0");
+        assert_eq!(page.guest(), Guest::Custom); // XP has no driver for it.
+        pick(&mut page, Control::Usb, "USB 1.1 (older)");
         pick(&mut page, Control::Sound, "Sound Blaster 16 (oldest)");
         assert_eq!(page.guest(), Guest::WindowsXp);
         // The firmware knows no IDE disks and no Sound Blaster.
@@ -1644,7 +1673,7 @@ mod tests {
             page.press_key(key, false);
         }
         assert_eq!(page.config.memory_mb, 3072);
-        for _ in 0..4 {
+        for _ in 0..5 {
             page.press_key(VK_TAB, false);
         }
         assert_eq!(page.press_key(VK_RETURN, false), Outcome::Save);
