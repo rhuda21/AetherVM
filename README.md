@@ -122,6 +122,7 @@ needs them put in by hand.
   the folder. Other builds may need changes in AetherVM.
 - **ARM translator:** [Teto's builds](https://denialwm.github.io/droidloom/teto/). Its `system` folder
   must lie directly in `translator`. Without it, AetherVM refuses apps that are only made for ARM.
+  The [translator](translator/README.md) folder has changes that make it faster, to build yourself.
 - **Firmware:** the files come from Ubuntu's packages `ovmf` and `ipxe-qemu`.
 
 ### 3. Start
@@ -359,7 +360,7 @@ OpenGL 4.1 with an older one (Bodhi 7), and browsers have WebGL 2. OpenGL 4.3 ne
 
 ## Other people's work
 
-AetherVM uses these projects, but this repository contains none of their files:
+AetherVM uses these projects. This repository contains none of their files, only the changes to Teto:
 
 - [Android Cuttlefish](https://github.com/google/android-cuttlefish), the Android image
 - [gfxstream](https://github.com/google/gfxstream), the renderer, loaded from the installed Android SDK

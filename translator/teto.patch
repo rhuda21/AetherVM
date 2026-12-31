@@ -1,0 +1,1340 @@
+diff --git a/assembler/include/berberis/assembler/common.h b/assembler/include/berberis/assembler/common.h
+index 364aa91..97b7b43 100644
+--- a/assembler/include/berberis/assembler/common.h
++++ b/assembler/include/berberis/assembler/common.h
+@@ -102,6 +102,11 @@ class AssemblerBase {
+ 
+   void Bind(Label* label) { label->Bind(pc()); }
+ 
++  // region aethervm
++  [[nodiscard]] bool links_enabled() const { return code_->links_enabled(); }
++  void AddLink(uint32_t disp_offset, uintptr_t target) { code_->AddLink(disp_offset, target); }
++  // endregion
++
+   Label* MakeLabel() { return NewInArena<Label>(code_->arena()); }
+ 
+   void SetRecoveryPoint(Label* recovery_label) {
+diff --git a/assembler/include/berberis/assembler/machine_code.h b/assembler/include/berberis/assembler/machine_code.h
+index 48a2f40..1c90f23 100644
+--- a/assembler/include/berberis/assembler/machine_code.h
++++ b/assembler/include/berberis/assembler/machine_code.h
+@@ -59,7 +59,7 @@ using RecoveryMap = ForeverMap<uintptr_t, uintptr_t>;
+ // NOTE: this class is not intended for concurrent usage by multiple threads.
+ class MachineCode {
+  public:
+-  MachineCode() : code_(&arena_), relocations_(&arena_) {
++  MachineCode() : code_(&arena_), relocations_(&arena_), links_(&arena_) {
+     // The amount is chosen according to the performance of spec2000 benchmarks.
+     code_.reserve(1024);
+   }
+@@ -99,6 +99,18 @@ class MachineCode {
+     relocations_.push_back(Relocation{dst, type, pc, data});
+   }
+ 
++  // region aethervm
++  // A jump to a guest address, which can be made to go straight to the code for it.
++  struct Link {
++    uint32_t disp_offset;
++    uintptr_t target;
++  };
++  void EnableLinks() { links_enabled_ = true; }
++  [[nodiscard]] bool links_enabled() const { return links_enabled_; }
++  void AddLink(uint32_t disp_offset, uintptr_t target) { links_.push_back({disp_offset, target}); }
++  [[nodiscard]] const ArenaVector<Link>& links() const { return links_; }
++  // endregion
++
+   // Install to executable memory.
+   template <typename ExecRegionType>
+   void Install(ExecRegionType* exec, const uint8_t* code, RecoveryMap* recovery_map) {
+@@ -137,6 +149,10 @@ class MachineCode {
+   Arena arena_;
+   ArenaVector<uint8_t> code_;
+   RelocationList relocations_;
++  // region aethervm
++  ArenaVector<Link> links_;
++  bool links_enabled_ = false;
++  // endregion
+ 
+   DISALLOW_COPY_AND_ASSIGN(MachineCode);
+ };
+diff --git a/base/include/berberis/base/exec_region.h b/base/include/berberis/base/exec_region.h
+index 3d0209b..38fe874 100644
+--- a/base/include/berberis/base/exec_region.h
++++ b/base/include/berberis/base/exec_region.h
+@@ -71,6 +71,9 @@ class ExecRegion {
+ 
+   void Write(const uint8_t* dst, const void* src, size_t size);
+ 
++  // aethervm: where the code at `dst` can be written.
++  [[nodiscard]] uint8_t* GetWritable(const uint8_t* dst) const { return write_ + (dst - exec_); }
++
+   void Detach();
+   void Free();
+ 
+diff --git a/code_gen_lib/all_to_x86_64/code_gen_lib.cc b/code_gen_lib/all_to_x86_64/code_gen_lib.cc
+index 26f499c..1fc5e6b 100644
+--- a/code_gen_lib/all_to_x86_64/code_gen_lib.cc
++++ b/code_gen_lib/all_to_x86_64/code_gen_lib.cc
+@@ -136,6 +136,21 @@ void EmitDirectDispatch(x86_64::Assembler* as, GuestAddr pc, bool check_pending_
+   }
+ 
+   CHECK_EQ(pc & 0xffff'0000'0000'0000, 0);
++
++  // region aethervm
++  if (as->links_enabled()) {
++    // The displacement must be aligned to be changed at once. Code is installed at a multiple of 64.
++    switch (as->pc() % 4) {
++      case 0: as->Emit8(0x0f); as->Emit8(0x1f); as->Emit8(0x00); break;
++      case 1: as->Emit8(0x66); as->Emit8(0x90); break;
++      case 2: as->Emit8(0x90); break;
++    }
++    as->Emit8(0xe9);
++    as->AddLink(as->pc(), pc);
++    as->Emit32(0);
++  }
++  // endregion
++
+   as->Movq(as->rcx,
+            reinterpret_cast<uint64_t>(TranslationCache::GetInstance()->GetHostCodePtr(pc)));
+   as->Movl(as->rcx, {.base = as->rcx});
+@@ -177,15 +192,18 @@ void EmitIndirectDispatch(x86_64::Assembler* as, x86_64::Assembler::Register tar
+     scratch2 = as->rdx;
+   }
+   // scratch1 always holds insn_addr at this point.
+-  as->Shrq(scratch1, int8_t{24});
+-  as->Andl(scratch1, 0xff'ffff);
++  // aethervm: see TableOfTables for kGuestPcIgnoredBits.
++  as->Shrq(scratch1, int8_t{24 + kGuestPcIgnoredBits});
++  as->Andl(scratch1, 0xff'ffff >> kGuestPcIgnoredBits);
+   as->Movq(scratch2, reinterpret_cast<uint64_t>(main_table_ptr));
+   as->Movq(scratch2,
+            {.base = scratch2, .index = scratch1, .scale = x86_64::Assembler::kTimesEight});
+ 
+   as->Movq(scratch1, as->rax);
+-  as->Andl(scratch1, 0xff'ffff);
+-  as->Movl(scratch2, {.base = scratch2, .index = scratch1, .scale = x86_64::Assembler::kTimesFour});
++  // The index is the address without its lowest bits, times the size of an entry.
++  static_assert(sizeof(HostCodeAddr) == 1 << kGuestPcIgnoredBits);
++  as->Andl(scratch1, 0xff'ffff << kGuestPcIgnoredBits);
++  as->Movl(scratch2, {.base = scratch2, .index = scratch1, .scale = x86_64::Assembler::kTimesOne});
+ 
+   as->Jmp(scratch2);
+ }
+diff --git a/guest_os_primitives/guest_thread_clone.cc b/guest_os_primitives/guest_thread_clone.cc
+index 05dd141..be4e6fe 100644
+--- a/guest_os_primitives/guest_thread_clone.cc
++++ b/guest_os_primitives/guest_thread_clone.cc
+@@ -29,6 +29,7 @@
+ #include "berberis/guest_state/guest_addr.h"
+ #include "berberis/guest_state/guest_state_opaque.h"
+ #include "berberis/runtime/execute_guest.h"
++#include "berberis/runtime_primitives/translation_cache.h"
+ #include "berberis/runtime_primitives/runtime_library.h"
+ 
+ #include "guest_signal_action.h"
+@@ -130,7 +131,11 @@ pid_t CloneGuestThread(GuestThread* thread,
+     // The child gets a copy of guest thread object.
+     // ATTENTION: Do not set new tls for the host - tls might be incompatible.
+     // TODO(b/280551726): Consider forcing new host tls to 0.
++    // region aethervm
++    TranslationCache::GetInstance()->PrepareFork();
+     long pid = CloneSyscall(flags & ~CLONE_SETTLS, 0, parent_tid, 0, child_tid);
++    TranslationCache::GetInstance()->FinishFork(/*is_child=*/pid == 0);
++    // endregion
+     if (pid == 0) {
+       // Child, reset thread table.
+       ResetCurrentGuestThreadAfterFork(thread);
+diff --git a/heavy_optimizer/arm64/Android.bp b/heavy_optimizer/arm64/Android.bp
+index 4c2bdde..def7277 100644
+--- a/heavy_optimizer/arm64/Android.bp
++++ b/heavy_optimizer/arm64/Android.bp
+@@ -81,11 +81,15 @@ cc_test_library {
+         "libberberis_intrinsics_riscv64_headers",
+         "libberberis_lite_translator_headers",
+         "libberberis_runtime_primitives_headers",
++        "libberberis_guest_os_primitives_headers",
++        "libberberis_runtime_headers",
+     ],
+     srcs: [
+         "frontend_tests.cc",
+         "heavy_differential_fuzz_tests.cc",
+         "heavy_memory_differential_fuzz_tests.cc",
+         "tier_coverage_test.cc",
++        "region_link_test.cc",
++        "../../runtime_primitives/translation_cache_test.cc",
+     ],
+ }
+diff --git a/heavy_optimizer/arm64/frontend.cc b/heavy_optimizer/arm64/frontend.cc
+index eb1700b..dfec138 100644
+--- a/heavy_optimizer/arm64/frontend.cc
++++ b/heavy_optimizer/arm64/frontend.cc
+@@ -18,6 +18,7 @@
+ 
+ #include "frontend.h"
+ 
++#include <algorithm>
+ #include <atomic>
+ #include <cinttypes>
+ #include <cstddef>
+@@ -129,6 +130,33 @@ const uint32_t* HeavyUnsignedEstimateTable(bool is_rsqrt) {
+   return is_rsqrt ? kRsqrte : kRecpe;
+ }
+ 
++// region aethervm
++// For comparing: `berberis.reuse_compares` set to 0 turns it off.
++bool IsCompareReuseOn() {
++  static const bool value = []() {
++    static ConfigStr config("BERBERIS_REUSE_COMPARES", "berberis.reuse_compares");
++    const char* str = config.get();
++    return str == nullptr || str[0] != '0';
++  }();
++  return value;
++}
++
++// ARM's packed flags for the x86 flags that UCOMIS leaves, where bit 0 is CF, 2 is PF and 6 is ZF.
++const uint16_t* FpFlagsTable() {
++  static const uint16_t* const table = []() {
++    auto* t = new uint16_t[0x46];
++    for (int i = 0; i < 0x46; i++) {
++      t[i] = (i & 0x04)   ? kFlagsFpUnordered
++             : (i & 0x40) ? kFlagsFpEqual
++             : (i & 0x01) ? kFlagsFpLess
++                          : kFlagsFpGreater;
++    }
++    return t;
++  }();
++  return table;
++}
++// endregion
++
+ }  // namespace
+ 
+ using Register = HeavyOptimizerFrontend::Register;
+@@ -313,6 +341,12 @@ Register HeavyOptimizerFrontend::EmitArmCondPredicate(Decoder::Condition cond) {
+ void HeavyOptimizerFrontend::EmitCondBranch(Decoder::Condition cond,
+                                             MachineBasicBlock* then_bb,
+                                             MachineBasicBlock* else_bb) {
++  // region aethervm
++  if (auto repeated = RepeatCompare(cond)) {
++    builder_.Gen<PseudoCondBranch>(repeated->first, then_bb, else_bb, repeated->second);
++    return;
++  }
++  // endregion
+   Register pred = EmitArmCondPredicate(cond);
+   builder_.Gen<PseudoCondBranch>(x86_64::Assembler::Condition::kNotZero,
+                                  then_bb,
+@@ -320,6 +354,101 @@ void HeavyOptimizerFrontend::EmitCondBranch(Decoder::Condition cond,
+                                  std::get<0>(Gen<x86_64::TestlRegReg>(pred, pred)));
+ }
+ 
++// region aethervm
++std::optional<std::pair<x86_64::Assembler::Condition, Register>>
++HeavyOptimizerFrontend::RepeatCompare(Decoder::Condition cond) {
++  using Cond = Decoder::Condition;
++  using HostCond = x86_64::Assembler::Condition;
++  const Compare& last = last_compare_;
++  // Values that are kept for long only take registers away, and keep jumps out of loops.
++  constexpr GuestAddr kMaxDistance = 64;
++  if (last.kind == CompareKind::kNone || GetInsnAddr() - last.pc > kMaxDistance ||
++      !IsCompareReuseOn()) {
++    return std::nullopt;
++  }
++
++  HostCond host = HostCond::kInvalidCondition;
++  bool swap = false;
++  if (last.kind == CompareKind::kFp) {
++    // UCOMIS: less = CF, equal = ZF, unordered = ZF, PF and CF.
++    // ARM: less = N, equal = Z and C, greater = C, unordered = C and V.
++    switch (cond) {
++      case Cond::kGt: host = HostCond::kAbove; break;
++      case Cond::kGe: host = HostCond::kAboveEqual; break;
++      case Cond::kLt: host = HostCond::kBelow; break;
++      case Cond::kLe: host = HostCond::kBelowEqual; break;
++      case Cond::kVs: host = HostCond::kParityEven; break;
++      case Cond::kVc: host = HostCond::kParityOdd; break;
++      case Cond::kMi:
++      case Cond::kCc: host = HostCond::kAbove; swap = true; break;
++      case Cond::kPl:
++      case Cond::kCs: host = HostCond::kBelowEqual; swap = true; break;
++      case Cond::kHi: host = HostCond::kBelow; swap = true; break;
++      case Cond::kLs: host = HostCond::kAboveEqual; swap = true; break;
++      default: return std::nullopt;  // Equal and not equal need two x86 flags.
++    }
++  } else {
++    const bool is_sub = last.kind == CompareKind::kSub || last.kind == CompareKind::kSubImm;
++    const bool is_add = last.kind == CompareKind::kAdd;
++    switch (cond) {
++      case Cond::kEq: host = HostCond::kEqual; break;
++      case Cond::kNe: host = HostCond::kNotEqual; break;
++      case Cond::kMi: host = HostCond::kNegative; break;
++      case Cond::kPl: host = HostCond::kPositiveOrZero; break;
++      default: break;
++    }
++    if (host == HostCond::kInvalidCondition) {
++      if (is_add) {
++        return std::nullopt;
++      }
++      switch (cond) {
++        // ARM's carry is the opposite of x86's borrow, but AND clears both.
++        case Cond::kCs: host = is_sub ? HostCond::kAboveEqual : HostCond::kBelow; break;
++        case Cond::kCc: host = is_sub ? HostCond::kBelow : HostCond::kAboveEqual; break;
++        case Cond::kVs: host = HostCond::kOverflow; break;
++        case Cond::kVc: host = HostCond::kNoOverflow; break;
++        case Cond::kGe: host = HostCond::kGreaterEqual; break;
++        case Cond::kLt: host = HostCond::kLess; break;
++        case Cond::kGt: host = HostCond::kGreater; break;
++        case Cond::kLe: host = HostCond::kLessEqual; break;
++        case Cond::kHi:
++        case Cond::kLs:
++          if (!is_sub) {
++            return std::nullopt;
++          }
++          host = cond == Cond::kHi ? HostCond::kAbove : HostCond::kBelowEqual;
++          break;
++        default: return std::nullopt;
++      }
++    }
++  }
++
++  compare_uses_.push_back({last.pc, GetInsnAddr()});
++  Register a = swap ? last.b : last.a;
++  Register b = swap ? last.a : last.b;
++  Register flags;
++  switch (last.kind) {
++    case CompareKind::kSub:
++      flags = last.is_64bit ? std::get<0>(Gen<x86_64::CmpqRegReg>(a, b))
++                            : std::get<0>(Gen<x86_64::CmplRegReg>(a, b));
++      break;
++    case CompareKind::kSubImm:
++      flags = last.is_64bit ? std::get<0>(Gen<x86_64::CmpqRegImm>(a, last.imm))
++                            : std::get<0>(Gen<x86_64::CmplRegImm>(a, last.imm));
++      break;
++    case CompareKind::kFp:
++      flags = last.is_64bit ? std::get<0>(Gen<x86_64::UcomisdXRegXReg>(a, b))
++                            : std::get<0>(Gen<x86_64::UcomissXRegXReg>(a, b));
++      break;
++    default:
++      flags = last.is_64bit ? std::get<0>(Gen<x86_64::TestqRegReg>(a, a))
++                            : std::get<0>(Gen<x86_64::TestlRegReg>(a, a));
++      break;
++  }
++  return std::make_pair(host, flags);
++}
++// endregion
++
+ // B.cond (conditional). AL/NV are unconditional. Otherwise split into a taken
+ // then_bb (GenJump to the target) and a fall-through else_bb in which
+ // translation continues.
+@@ -736,6 +865,20 @@ void HeavyOptimizerFrontend::EmitStoreArmFpNZCV(Register flags_vreg) {
+   Register raw = AllocTempReg();
+   builder_.Gen<PseudoReadFlags>(PseudoReadFlags::kWithOverflow, raw, flags_vreg);
+ 
++  // region aethervm
++  last_compare_.kind = CompareKind::kNone;
++  if (IsCompareReuseOn()) {
++    raw = std::get<0>(Gen<x86_64::ShrlRegImm, kNoSSA>(raw, int8_t{8}));
++    raw = std::get<0>(Gen<x86_64::AndlRegImm, kNoSSA>(raw, int32_t{0x45}));
++    Register table = std::get<0>(
++        Gen<x86_64::MovqRegImm>(static_cast<int64_t>(reinterpret_cast<intptr_t>(FpFlagsTable()))));
++    Register nzcv = std::get<0>(Gen<x86_64::MovzxwlRegOp>(x86_64::MemoryOperand{
++        .base = table, .index = raw, .scale = x86_64::Assembler::kTimesTwo}));
++    builder_.Gen<x86_64::MovwOpReg>({.base = x86_64::kMachineRegRBP, .disp = flags_disp}, nzcv);
++    return;
++  }
++  // endregion
++
+   auto* ir = builder_.ir();
+   MachineBasicBlock* uo_bb = ir->NewBasicBlock();       // unordered (PF)
+   MachineBasicBlock* chk_eq_bb = ir->NewBasicBlock();   // test ZF
+@@ -822,6 +965,7 @@ void HeavyOptimizerFrontend::FpCompare(const Decoder::FpCompareArgs& args) {
+                        : std::get<0>(Gen<x86_64::UcomissXRegXReg>(xmm_n.machine_reg(),
+                                                                   xmm_m.machine_reg()));
+   EmitStoreArmFpNZCV(flags);
++  RememberCompare(CompareKind::kFp, is_double, xmm_n.machine_reg(), xmm_m.machine_reg());
+ }
+ 
+ // FCCMP/FCCMPE: if `cond` holds do the FCMP compare + NZCV mapping, else write
+@@ -2243,6 +2387,16 @@ void HeavyOptimizerFrontend::ResolveJumps() {
+     // All PseudoJump insns must add their targets to branch_targets.
+     CHECK(map_it != branch_targets_.end());
+ 
++    // region aethervm
++    // The values that a later instruction takes from an earlier one are missing if a jump lands in
++    // between. Such a jump leaves the region, and the code there starts one of its own.
++    if (std::any_of(compare_uses_.begin(), compare_uses_.end(), [target](const auto& use) {
++          return target > use.first && target <= use.second;
++        })) {
++      continue;
++    }
++    // endregion
++
+     MachineInsnPosition pos = map_it->second;
+     MachineBasicBlock* target_containing_bb = pos.first;
+     if (!target_containing_bb) {
+@@ -2341,6 +2495,12 @@ void HeavyOptimizerFrontend::StartInsn() {
+     builder_.StartBasicBlock(ir->NewBasicBlock());
+   }
+ 
++  // region aethervm
++  // Other code may get here, too.
++  if (is_uncond_branch_ || branch_targets_.find(GetInsnAddr()) != branch_targets_.end()) {
++    last_compare_.kind = CompareKind::kNone;
++  }
++  // endregion
+   is_uncond_branch_ = false;
+   // The iterators in branch_targets are the last iterators before generating an
+   // insn. We advance iterators by one step in Finalize(), as we'll use it to
+@@ -2414,12 +2574,14 @@ Register HeavyOptimizerFrontend::AddSubImm(bool is_sub, bool set_flags, bool is_
+         res = r;
+         if (set_flags) {
+           EmitMaterializeNZCV(flags, /*is_sub=*/true);
++          RememberCompare(CompareKind::kSubImm, true, src, src, static_cast<int32_t>(imm));
+         }
+       } else {
+         auto [r, flags] = Gen<x86_64::AddqRegImm, kNoSSA>(res, static_cast<int32_t>(imm));
+         res = r;
+         if (set_flags) {
+           EmitMaterializeNZCV(flags, /*is_sub=*/false);
++          RememberCompare(CompareKind::kAdd, true, res, res);
+         }
+       }
+     }
+@@ -2434,12 +2596,14 @@ Register HeavyOptimizerFrontend::AddSubImm(bool is_sub, bool set_flags, bool is_
+       res = r;
+       if (set_flags) {
+         EmitMaterializeNZCV(flags, /*is_sub=*/true);
++        RememberCompare(CompareKind::kSubImm, false, src, src, static_cast<int32_t>(imm));
+       }
+     } else {
+       auto [r, flags] = Gen<x86_64::AddlRegImm, kNoSSA>(res, static_cast<int32_t>(imm));
+       res = r;
+       if (set_flags) {
+         EmitMaterializeNZCV(flags, /*is_sub=*/false);
++        RememberCompare(CompareKind::kAdd, false, res, res);
+       }
+     }
+   }
+@@ -2472,6 +2636,7 @@ Register HeavyOptimizerFrontend::LogicalImm(Decoder::LogicalImmOpcode opcode, bo
+         // ANDS/TST: x86 AND clears CF and OF, so ARM64 C=0 and V=0 naturally.
+         auto [r, flags] = Gen<x86_64::AndqRegReg, kNoSSA>(res, imm_reg);
+         EmitMaterializeNZCV(flags, /*is_sub=*/false);
++        RememberCompare(CompareKind::kAnd, true, r, r);
+         return r;
+       }
+       case Decoder::LogicalImmOpcode::kOrr:
+@@ -2491,6 +2656,7 @@ Register HeavyOptimizerFrontend::LogicalImm(Decoder::LogicalImmOpcode opcode, bo
+     case Decoder::LogicalImmOpcode::kAnds: {
+       auto [r, flags] = Gen<x86_64::AndlRegReg, kNoSSA>(res, imm_reg);
+       EmitMaterializeNZCV(flags, /*is_sub=*/false);
++      RememberCompare(CompareKind::kAnd, false, r, r);
+       return r;
+     }
+     case Decoder::LogicalImmOpcode::kOrr:
+@@ -3078,6 +3244,7 @@ Register HeavyOptimizerFrontend::LogicalShiftedReg(Decoder::LogicalShiftedRegOpc
+         // ANDS/BICS/TST: x86 AND clears CF and OF, so ARM64 C=0 and V=0.
+         auto [r, flags] = Gen<x86_64::AndqRegReg, kNoSSA>(res, op2);
+         EmitMaterializeNZCV(flags, /*is_sub=*/false);
++        RememberCompare(CompareKind::kAnd, true, r, r);
+         return r;
+       }
+       case Decoder::LogicalShiftedRegOpcode::kOrr:
+@@ -3096,6 +3263,7 @@ Register HeavyOptimizerFrontend::LogicalShiftedReg(Decoder::LogicalShiftedRegOpc
+     case Decoder::LogicalShiftedRegOpcode::kAnds: {
+       auto [r, flags] = Gen<x86_64::AndlRegReg, kNoSSA>(res, op2);
+       EmitMaterializeNZCV(flags, /*is_sub=*/false);
++      RememberCompare(CompareKind::kAnd, false, r, r);
+       return r;
+     }
+     case Decoder::LogicalShiftedRegOpcode::kOrr:
+@@ -3133,12 +3301,14 @@ Register HeavyOptimizerFrontend::AddSubShiftedReg(bool is_sub,
+       auto [r, flags] = Gen<x86_64::SubqRegReg, kNoSSA>(res, op2);
+       if (set_flags) {
+         EmitMaterializeNZCV(flags, /*is_sub=*/true);
++        RememberCompare(CompareKind::kSub, true, src1, op2);
+       }
+       return r;
+     }
+     auto [r, flags] = Gen<x86_64::AddqRegReg, kNoSSA>(res, op2);
+     if (set_flags) {
+       EmitMaterializeNZCV(flags, /*is_sub=*/false);
++      RememberCompare(CompareKind::kAdd, true, r, r);
+     }
+     return r;
+   }
+@@ -3147,12 +3317,14 @@ Register HeavyOptimizerFrontend::AddSubShiftedReg(bool is_sub,
+     auto [r, flags] = Gen<x86_64::SublRegReg, kNoSSA>(res, op2);
+     if (set_flags) {
+       EmitMaterializeNZCV(flags, /*is_sub=*/true);
++      RememberCompare(CompareKind::kSub, false, src1, op2);
+     }
+     return r;
+   }
+   auto [r, flags] = Gen<x86_64::AddlRegReg, kNoSSA>(res, op2);
+   if (set_flags) {
+     EmitMaterializeNZCV(flags, /*is_sub=*/false);
++    RememberCompare(CompareKind::kAdd, false, r, r);
+   }
+   return r;
+ }
+@@ -3234,12 +3406,14 @@ Register HeavyOptimizerFrontend::AddSubExtendedReg(bool is_sub,
+       auto [r, flags] = Gen<x86_64::SubqRegReg, kNoSSA>(res, ext);
+       if (set_flags) {
+         EmitMaterializeNZCV(flags, /*is_sub=*/true);
++        RememberCompare(CompareKind::kSub, true, src1, ext);
+       }
+       return r;
+     }
+     auto [r, flags] = Gen<x86_64::AddqRegReg, kNoSSA>(res, ext);
+     if (set_flags) {
+       EmitMaterializeNZCV(flags, /*is_sub=*/false);
++      RememberCompare(CompareKind::kAdd, true, r, r);
+     }
+     return r;
+   }
+@@ -3248,12 +3422,14 @@ Register HeavyOptimizerFrontend::AddSubExtendedReg(bool is_sub,
+     auto [r, flags] = Gen<x86_64::SublRegReg, kNoSSA>(res, ext);
+     if (set_flags) {
+       EmitMaterializeNZCV(flags, /*is_sub=*/true);
++      RememberCompare(CompareKind::kSub, false, src1, ext);
+     }
+     return r;
+   }
+   auto [r, flags] = Gen<x86_64::AddlRegReg, kNoSSA>(res, ext);
+   if (set_flags) {
+     EmitMaterializeNZCV(flags, /*is_sub=*/false);
++    RememberCompare(CompareKind::kAdd, false, r, r);
+   }
+   return r;
+ }
+diff --git a/heavy_optimizer/arm64/frontend.h b/heavy_optimizer/arm64/frontend.h
+index 45f63a3..96c02c8 100644
+--- a/heavy_optimizer/arm64/frontend.h
++++ b/heavy_optimizer/arm64/frontend.h
+@@ -19,12 +19,15 @@
+ #ifndef BERBERIS_HEAVY_OPTIMIZER_ARM64_FRONTEND_H_
+ #define BERBERIS_HEAVY_OPTIMIZER_ARM64_FRONTEND_H_
+ 
++#include <optional>
++#include <utility>
+ #include <cstddef>
+ #include <cstdint>
+ 
+ #include "berberis/backend/x86_64/machine_ir.h"
+ #include "berberis/backend/x86_64/machine_ir_builder.h"
+ #include "berberis/base/arena_map.h"
++#include "berberis/base/arena_vector.h"
+ #include "berberis/base/checks.h"
+ #include "berberis/decoder/arm64/decoder.h"
+ #include "berberis/decoder/arm64/semantics_player.h"
+@@ -104,6 +107,7 @@ class HeavyOptimizerFrontend {
+         builder_(machine_ir),
+         flag_register_(machine_ir->AllocVReg()),
+         is_uncond_branch_(false),
++        compare_uses_(machine_ir->arena()),
+         branch_targets_(machine_ir->arena()) {
+     StartRegion();
+   }
+@@ -698,6 +702,7 @@ class HeavyOptimizerFrontend {
+   // before cpu.cached_fpcr, but the 16-bit store mirrors lite exactly and never
+   // touches a neighbouring field.
+   void EmitMaterializeNZCV(Register flags_vreg, bool is_sub) {
++    last_compare_.kind = CompareKind::kNone;
+     Register raw = AllocTempReg();
+     builder_.Gen<PseudoReadFlags>(PseudoReadFlags::kWithOverflow, raw, flags_vreg);
+     raw = std::get<0>(Gen<x86_64::AndlRegImm, kNoSSA>(raw, static_cast<int32_t>(kFlagsNZCVMask)));
+@@ -914,6 +919,37 @@ class HeavyOptimizerFrontend {
+   // not be kAl/kNv (those are unconditional and handled by the caller).
+   [[nodiscard]] Register EmitArmCondPredicate(Decoder::Condition cond);
+ 
++  // region aethervm
++  // What the guest flags were last computed from. A branch or select that follows
++  // compares the same values again, which takes one x86 instruction, instead of
++  // unpacking the bits in ThreadState.cpu.flags. The flags are still stored there
++  // for everything else that may read them.
++  enum class CompareKind {
++    kNone,
++    kSub,     // a - b
++    kSubImm,  // a - imm
++    kAnd,     // a is the result
++    kAdd,     // a is the result, which gives N and Z only
++    kFp,      // UCOMIS a, b
++  };
++  struct Compare {
++    CompareKind kind = CompareKind::kNone;
++    bool is_64bit = false;
++    Register a{};
++    Register b{};
++    int32_t imm = 0;
++    GuestAddr pc = 0;
++  };
++  // To be called right after the flags of the same instruction were stored.
++  void RememberCompare(CompareKind kind, bool is_64bit, Register a, Register b, int32_t imm = 0) {
++    last_compare_ = {kind, is_64bit, a, b, imm, GetInsnAddr()};
++  }
++  // Repeats the last compare. Returns the x86 condition and the flags to test, or nothing if there is
++  // no compare to repeat, or no single x86 condition for `cond`.
++  std::optional<std::pair<x86_64::Assembler::Condition, Register>> RepeatCompare(
++      Decoder::Condition cond);
++  // endregion
++
+   // Emit a conditional branch to then_bb when `cond` is met, else_bb otherwise,
+   // by testing the EmitArmCondPredicate result.
+   void EmitCondBranch(Decoder::Condition cond,
+@@ -970,6 +1006,12 @@ class HeavyOptimizerFrontend {
+   x86_64::MachineIRBuilder builder_;
+   MachineReg flag_register_;
+   bool is_uncond_branch_;
++  // region aethervm
++  Compare last_compare_;
++  // Guest addresses (after the first, up to the last) that may only be reached from the first, because
++  // the last uses values of the first.
++  ArenaVector<std::pair<GuestAddr, GuestAddr>> compare_uses_;
++  // endregion
+   // Set when ResolveJumps links a backward branch into an in-region loop
+   // (a real hot loop captured in this region). Used by the runtime to decide
+   // whether a small region — or a region that later bailed — is still worth
+diff --git a/heavy_optimizer/arm64/heavy_differential_fuzz_tests.cc b/heavy_optimizer/arm64/heavy_differential_fuzz_tests.cc
+index 9f12a4d..30cbc70 100644
+--- a/heavy_optimizer/arm64/heavy_differential_fuzz_tests.cc
++++ b/heavy_optimizer/arm64/heavy_differential_fuzz_tests.cc
+@@ -205,6 +205,13 @@ class Arm64HeavyDifferentialFuzz : public ::testing::Test {
+ 
+     ScopedExecRegion exec(&mc);
+     TestingRunGeneratedCode(&state_, exec.get(), stop);
++    // region aethervm
++    // A loop may leave the region at its start. The rest of it must work from the state left there.
++    for (int guard = 0; state_.cpu.insn_addr >= start && state_.cpu.insn_addr < stop && guard < 256;
++         guard++) {
++      InterpretInsn(&state_);
++    }
++    // endregion
+     FullState heavy = Capture();
+ 
+     // Interpreter to the same stop PC.
+@@ -1801,6 +1808,118 @@ TEST_F(Arm64HeavyDifferentialFuzz, BlowfishRoundChain) {
+ // flags with a CMP at the loop top and consumes them with a conditional branch
+ // ~280 instructions later, so the flag state has to stay live across the whole
+ // body.
++// region aethervm
++// Compares, and the branches and selects that use them, in any mix. Branches go forward to any place in
++// the region, also between a compare and what uses it.
++class Arm64HeavyCompareFuzz : public Arm64HeavyDifferentialFuzz {
++ protected:
++  static constexpr uint32_t kRegs = 6;
++  uint32_t R() { return Rnd() % kRegs; }
++  uint32_t GenCompare() {
++    uint32_t sf = (Rnd() & 1) << 31, rd = (Rnd() & 1) ? 31 : R(), rn = R(), rm = R();
++    switch (Rnd() % 10) {
++      case 0: return sf | 0x71000000U | ((Rnd() % 4) << 10) | (rn << 5) | rd;       // subs imm, small
++      case 1: return sf | 0x71000000U | ((Rnd() & 0x1fff) << 10) | (rn << 5) | rd;  // subs imm
++      case 2: return sf | 0x31000000U | ((Rnd() & 0x1fff) << 10) | (rn << 5) | rd;  // adds imm
++      case 3: return sf | 0x6B000000U | (rm << 16) | (rn << 5) | rd;                // subs reg
++      case 4: return sf | 0x6B000000U | ((Rnd() % 3) << 22) | (rm << 16) | ((Rnd() % 32) << 10) |
++                     (rn << 5) | rd;                                                // subs shifted
++      case 5: return sf | 0x2B000000U | (rm << 16) | (rn << 5) | rd;                // adds reg
++      case 6: return sf | 0x6A000000U | (rm << 16) | (rn << 5) | rd;                // ands reg
++      case 7: return sf | 0x6A200000U | (rm << 16) | (rn << 5) | rd;                // bics reg
++      case 8: return sf | 0x6B200000U | (rm << 16) | ((Rnd() % 8) << 13) | ((Rnd() % 5) << 10) |
++                     (rn << 5) | rd;                                                // subs extended
++      default: return sf | 0x72000000U | ((Rnd() % 32) << 16) | ((Rnd() % 31) << 10) | (rn << 5) |
++                      rd;                                                           // ands imm
++    }
++  }
++  uint32_t GenFpCompare() {
++    uint32_t type = (Rnd() & 1) << 22;
++    if (Rnd() % 5 == 0) return 0x1E202008U | type | (R() << 5);  // with zero
++    return 0x1E202000U | type | (R() << 16) | (R() << 5);
++  }
++  uint32_t GenUse(int left) {
++    uint32_t sf = (Rnd() & 1) << 31, cond = Rnd() % 14;
++    switch (Rnd() % 6) {
++      case 0:
++      case 1:
++      case 2: return 0x54000000U | (static_cast<uint32_t>(1 + Rnd() % left) << 5) | cond;  // b.cond
++      case 3: return sf | 0x7A400000U | (R() << 16) |
++                     (cond << 12) | (R() << 5) | (Rnd() % 16);                             // ccmp
++      default: return sf | 0x1A800000U | ((Rnd() & 1) << 30) | (R() << 16) | (cond << 12) |
++                      ((Rnd() & 1) << 10) | (R() << 5) | R();                              // csel...
++    }
++  }
++  void SetValues(InitState* in) {
++    static const uint64_t kFp64[] = {0, 0x8000000000000000ULL, 0x3FF0000000000000ULL, 0x4000000000000000ULL,
++        0xBFF0000000000000ULL, 0x7FF0000000000000ULL, 0xFFF0000000000000ULL, 0x7FF8000000000000ULL,
++        0x7FC000003F800000ULL, 0x3F800000ULL, 0x40000000ULL, 0x7FC00000ULL, 0xBF800000ULL, 0x7F800000ULL};
++    for (uint32_t i = 0; i < kRegs; i++) {
++      in->v[i] = kFp64[Rnd() % 14];
++      if (Rnd() % 3 == 0) in->x[i] = Rnd() % 4;
++    }
++  }
++};
++
++TEST_F(Arm64HeavyCompareFuzz, ForwardBranches) {
++  Seed(0xAE7E4C0DEULL);
++  int compared = 0, declined = 0, failed = 0;
++  for (int iter = 0; iter < 60000 * FuzzScale() && failed < 5; iter++) {
++    uint32_t code[16];
++    int n = 3 + Rnd() % 12;
++    for (int i = 0; i < n; i++) {
++      uint32_t k = Rnd() % 10;
++      code[i] = k < 3 ? GenCompare() : k == 3 ? GenFpCompare() : k < 8 ? GenUse(n - i) : GenIntDataProc(kRegs);
++    }
++    for (int values = 0; values < 3; values++) {
++      InitState in = RandomInit();
++      SetValues(&in);
++      std::string desc;
++      Result r = RunDifferential(code, n, in, false, &desc);
++      if (r == kDeclined) { declined++; break; }
++      compared++;
++      if (r == kDiverge) { failed++; ADD_FAILURE() << "iter " << iter << " " << desc; break; }
++    }
++  }
++  printf("compared %d, declined %d\n", compared, declined);
++  EXPECT_GT(compared, 20000);
++}
++
++// A loop whose start lies between a compare and what uses it.
++TEST_F(Arm64HeavyCompareFuzz, LoopIntoTheMiddle) {
++  Seed(0x100B5ULL);
++  int compared = 0, failed = 0;
++  for (int iter = 0; iter < 20000 * FuzzScale() && failed < 5; iter++) {
++    std::vector<uint32_t> code;
++    code.push_back(0x52800009U | ((1 + Rnd() % 4) << 5));  // mov w9, #1..4
++    auto any = [&]() { return Rnd() % 4 == 0 ? GenFpCompare() : GenCompare(); };
++    auto use = [&]() {
++      return 0x9A800400U | (R() << 16) | ((Rnd() % 14) << 12) | (R() << 5) | R();  // csinc
++    };
++    code.push_back(any());
++    if (Rnd() & 1) code.push_back(GenIntDataProc(kRegs));
++    int start = static_cast<int>(code.size());
++    code.push_back(use());
++    if (Rnd() & 1) code.push_back(use());
++    code.push_back(GenIntDataProc(kRegs));
++    code.push_back(any());
++    if (Rnd() & 1) code.push_back(use());
++    code.push_back(0x51000529U);  // sub w9, w9, #1
++    int back = start - static_cast<int>(code.size());
++    code.push_back(0x35000009U | ((static_cast<uint32_t>(back) & 0x7ffff) << 5));  // cbnz w9, start
++    InitState in = RandomInit();
++    SetValues(&in);
++    std::string desc;
++    Result r = RunDifferential(code.data(), static_cast<int>(code.size()), in, false, &desc);
++    if (r == kDeclined) continue;
++    compared++;
++    if (r == kDiverge) { failed++; ADD_FAILURE() << "iter " << iter << " " << desc; }
++  }
++  printf("compared %d\n", compared);
++  EXPECT_GT(compared, 5000);
++}
++// endregion
++
+ TEST_F(Arm64HeavyDifferentialFuzz, NzcvSurvivesLongFlagClobberRun) {
+   Seed(0x2C0FFEE5A17ULL);
+   static uint64_t table[0x1000 / 8];
+diff --git a/heavy_optimizer/arm64/region_link_test.cc b/heavy_optimizer/arm64/region_link_test.cc
+new file mode 100644
+index 0000000..4614d0d
+--- /dev/null
++++ b/heavy_optimizer/arm64/region_link_test.cc
+@@ -0,0 +1,220 @@
++/*
++ * Copyright (C) 2026 The AetherVM authors
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// Pieces of code that jump straight to each other, while the code changes.
++
++#include "gtest/gtest.h"
++
++#include <sys/mman.h>
++#include <sys/wait.h>
++#include <unistd.h>
++
++#include <atomic>
++#include <cstdint>
++#include <cstdio>
++#include <thread>
++
++#include "berberis/guest_os_primitives/guest_map_shadow.h"
++#include "berberis/guest_os_primitives/guest_thread_manager.h"
++#include "berberis/guest_state/guest_addr.h"
++#include "berberis/guest_state/guest_state.h"
++#include "berberis/interpreter/arm64/interpreter.h"
++#include "berberis/runtime/berberis.h"
++#include "berberis/runtime/execute_guest.h"
++#include "berberis/runtime/translator.h"
++#include "berberis/runtime_primitives/translation_cache.h"
++
++namespace berberis {
++
++namespace {
++
++constexpr int kBlocks = 40;
++constexpr int kBlockInsns = 8;
++constexpr int kInsns = kBlocks * kBlockInsns + 1;
++
++class RegionLink : public ::testing::Test {
++ protected:
++  void SetUp() override {
++    InitBerberis();
++    code_ = static_cast<uint32_t*>(
++        mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
++    ASSERT_NE(code_, MAP_FAILED);
++    start_ = ToGuestAddr(code_);
++    GuestMapShadow::GetInstance()->SetExecutable(start_, 4096);
++    stop_ = start_ + (kInsns - 1) * 4;
++    TranslationCache::GetInstance()->SetStop(stop_);
++  }
++
++  void TearDown() override {
++    TranslationCache::GetInstance()->TestingClearStop(stop_);
++    InvalidateGuestRange(start_, start_ + 4096);
++    GuestMapShadow::GetInstance()->ClearExecutable(start_, 4096);
++    munmap(code_, 4096);
++  }
++
++  uint32_t Rnd() {
++    seed_ = seed_ * 6364136223846793005ULL + 1442695040888963407ULL;
++    return static_cast<uint32_t>(seed_ >> 33);
++  }
++
++  static uint32_t Offset(int from, int to, int bits) {
++    return static_cast<uint32_t>(to - from) & ((1U << bits) - 1);
++  }
++
++  void WriteBlock(int block) {
++    int i = block * kBlockInsns;
++    int end = kInsns - 1;
++    auto target = [this]() { return static_cast<int>(Rnd() % kBlocks) * kBlockInsns; };
++    auto alu = [this]() {
++      uint32_t rd = Rnd() % 6, rn = Rnd() % 6, rm = Rnd() % 6;
++      static constexpr uint32_t kOps[] = {0x8B000000, 0xCB000000, 0xCA000000, 0xAA000000, 0xEB000000};
++      return kOps[Rnd() % 5] | (rm << 16) | (rn << 5) | rd;
++    };
++    code_[i++] = 0xD1000529;                                // sub x9, x9, #1
++    code_[i] = 0xB4000009 | (Offset(i, end, 19) << 5); i++;  // cbz x9, stop
++    code_[i++] = 0x91000400 | ((Rnd() & 0xff) << 10);        // add x0, x0, #random
++    code_[i++] = alu();
++    switch (Rnd() % 4) {
++      case 0: code_[i++] = 0xEB01001F; code_[i] = 0x54000000 | (Offset(i, target(), 19) << 5) | (Rnd() % 14); i++; break;
++      case 1: code_[i] = 0xB7000000 | ((Rnd() % 16) << 19) | (Offset(i, target(), 14) << 5) | (Rnd() % 6); i++; code_[i++] = alu(); break;
++      case 2: code_[i] = 0x94000000 | Offset(i, target(), 26); i++; code_[i] = 0x14000000 | Offset(i, target(), 26); i++; break;  // bl
++      default: code_[i++] = alu(); code_[i++] = alu(); break;
++    }
++    if (Rnd() % 5 == 0) {
++      code_[i++] = 0xD65F03C0;  // ret
++    } else {
++      code_[i] = 0x14000000 | Offset(i, target(), 26); i++;
++    }
++    code_[i] = 0x14000000 | Offset(i, target(), 26);
++  }
++
++  // Runs the code both ways. The interpreter reads the current instructions every time.
++  bool RunAndCompare(uint64_t steps) {
++    ThreadState* state = GetCurrentGuestThread()->state();
++    CPUState init{};
++    for (int i = 0; i < 6; i++) init.x[i] = Rnd() * 0x100000001ULL;
++    init.x[9] = steps;
++    init.x[30] = start_ + (Rnd() % kBlocks) * kBlockInsns * 4;
++    init.insn_addr = start_;
++    CPUState saved = state->cpu;
++    auto apply = [&]() {
++      for (int i = 0; i < 31; i++) state->cpu.x[i] = init.x[i];
++      state->cpu.flags = 0;
++      state->cpu.insn_addr = start_;
++    };
++    apply();
++    ExecuteGuest(state);
++    uint64_t x[31];
++    for (int i = 0; i < 31; i++) x[i] = state->cpu.x[i];
++    auto flags = state->cpu.flags;
++    apply();
++    while (state->cpu.insn_addr != stop_) InterpretInsn(state);
++    bool same = flags == state->cpu.flags;
++    for (int i = 0; i < 31; i++) same = same && x[i] == state->cpu.x[i];
++    state->cpu = saved;
++    return same;
++  }
++
++  uint32_t* code_ = nullptr;
++  GuestAddr start_ = 0;
++  GuestAddr stop_ = 0;
++  uint64_t seed_ = 0x11A6;
++};
++
++TEST_F(RegionLink, ChangingCode) {
++  size_t most = 0;
++  for (int program = 0; program < 25; program++) {
++    for (int i = 0; i < kBlocks; i++) WriteBlock(i);
++    code_[kInsns - 1] = 0xD503201F;
++    InvalidateGuestRange(start_, start_ + 4096);
++    TranslationCache::GetInstance()->SetStop(stop_);
++    for (int round = 0; round < 20; round++) {
++      ASSERT_TRUE(RunAndCompare(60000)) << "program " << program << " round " << round;
++      most = std::max(most, TranslationCache::GetInstance()->CountLinksForTesting());
++      for (int n = Rnd() % 4; n > 0; n--) {
++        int block = Rnd() % kBlocks;
++        WriteBlock(block);
++        GuestAddr from = start_ + block * kBlockInsns * 4;
++        InvalidateGuestRange(from, from + kBlockInsns * 4);
++      }
++    }
++  }
++  printf("most direct links at once: %zu\n", most);
++  EXPECT_GT(most, 10u);
++}
++
++TEST_F(RegionLink, Fork) {
++  for (int program = 0; program < 12; program++) {
++    for (int i = 0; i < kBlocks; i++) WriteBlock(i);
++    InvalidateGuestRange(start_, start_ + 4096);
++    TranslationCache::GetInstance()->SetStop(stop_);
++    for (int i = 0; i < 4; i++) ASSERT_TRUE(RunAndCompare(60000));
++    pid_t pid = fork();
++    ASSERT_NE(pid, -1);
++    seed_ += pid == 0 ? 1 : 2;  // Each gets code of its own.
++    bool good = true;
++    for (int round = 0; round < 12 && good; round++) {
++      good = RunAndCompare(60000);
++      int block = Rnd() % kBlocks;
++      WriteBlock(block);
++      GuestAddr from = start_ + block * kBlockInsns * 4;
++      InvalidateGuestRange(from, from + kBlockInsns * 4);
++    }
++    if (pid == 0) _exit(good ? 42 : 1);
++    EXPECT_TRUE(good) << "parent, program " << program;
++    int status = 0;
++    ASSERT_EQ(waitpid(pid, &status, 0), pid);
++    ASSERT_TRUE(WIFEXITED(status)) << "child died, signal " << WTERMSIG(status);
++    ASSERT_EQ(WEXITSTATUS(status), 42) << "child, program " << program;
++  }
++}
++
++// Another thread goes round between two pieces. It must see each change of the second one.
++TEST_F(RegionLink, OtherThread) {
++  static std::atomic<uint64_t> seen;
++  static std::atomic<uint64_t> quit;
++  seen = 0;
++  quit = 0;
++  code_[0] = 0xF9400001;                                      // ldr x1, [x0]
++  code_[1] = 0xB5000001 | (Offset(1, kInsns - 1, 19) << 5);   // cbnz x1, stop
++  code_[2] = 0x14000000 | Offset(2, 16, 26);                  // b second
++  code_[16] = 0xD2800002;                                     // mov x2, #0
++  code_[17] = 0xF9000062;                                     // str x2, [x3]
++  code_[18] = 0x14000000 | Offset(18, 0, 26);                 // b first
++  std::thread thread([this]() {
++    ThreadState* state = GetCurrentGuestThread()->state();
++    state->cpu.x[0] = ToGuestAddr(&quit);
++    state->cpu.x[3] = ToGuestAddr(&seen);
++    state->cpu.insn_addr = start_;
++    ExecuteGuest(state);
++  });
++  int missed = 0;
++  for (uint32_t value = 1; value <= 3000 && missed == 0; value++) {
++    __atomic_store_n(&code_[16], 0xD2800002 | (value << 5), __ATOMIC_SEQ_CST);
++    InvalidateGuestRange(start_ + 64, start_ + 68);
++    for (int wait = 0; seen != value; wait++) {
++      if (wait > 20000) { missed++; ADD_FAILURE() << "missed change " << value; break; }
++      usleep(50);
++    }
++    if (value % 16 == 0) usleep(300);  // Long enough to become hot.
++  }
++  quit = 1;
++  thread.join();
++}
++
++}  // namespace
++
++}  // namespace berberis
+diff --git a/runtime/arm64/translator.cc b/runtime/arm64/translator.cc
+index 43d0590..eabf6f6 100644
+--- a/runtime/arm64/translator.cc
++++ b/runtime/arm64/translator.cc
+@@ -50,7 +50,13 @@ HostCodePiece InstallTranslated(MachineCode* machine_code,
+                                 GuestAddr pc,
+                                 size_t size,
+                                 const char* prefix) {
+-  HostCodeAddr host_code = GetDefaultCodePoolInstance()->Add(machine_code);
++  // region aethervm
++  uint8_t* writable = nullptr;
++  HostCodeAddr host_code = GetDefaultCodePoolInstance()->Add(machine_code, &writable);
++  if (host_code != kNullHostCodeAddr) {
++    TranslationCache::GetInstance()->AddLinks(*machine_code, host_code, writable);
++  }
++  // endregion
+   ProfilerLogGeneratedCode(AsHostCode(host_code), machine_code->install_size(), pc, size, prefix);
+   return {host_code, machine_code->install_size()};
+ }
+diff --git a/runtime/arm64/translator_x86_64.cc b/runtime/arm64/translator_x86_64.cc
+index 0bc3e62..0272b63 100644
+--- a/runtime/arm64/translator_x86_64.cc
++++ b/runtime/arm64/translator_x86_64.cc
+@@ -115,6 +115,21 @@ void InitTranslatorArch() {
+   UpdateTranslationMode();
+ }
+ 
++// region aethervm
++// Only for code that stays. First-gear code is replaced as soon as it is hot, so linking it would not
++// pay for the bookkeeping. `berberis.link_regions` set to 0 turns it off, for comparing.
++void MaybeEnableLinks(MachineCode* machine_code) {
++  static const bool value = []() {
++    static ConfigStr config("BERBERIS_LINK_REGIONS", "berberis.link_regions");
++    const char* str = config.get();
++    return str == nullptr || str[0] != '0';
++  }();
++  if (value) {
++    machine_code->EnableLinks();
++  }
++}
++// endregion
++
+ // Exported for testing only.
+ std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> TryLiteTranslateAndInstallRegion(
+     GuestAddr pc,
+@@ -135,6 +150,9 @@ std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> TryLiteTranslateAn
+   if (IsConfigFlagSet(kDisableRegMap)) {
+     params.enable_reg_mapping = false;
+   }
++  if (!params.enable_self_profiling) {
++    MaybeEnableLinks(&machine_code);
++  }
+   auto [success, stop_pc] = TryLiteTranslateRegion(pc, &machine_code, params);
+ 
+   size_t size = stop_pc - pc;
+@@ -161,6 +179,9 @@ std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> TryLiteTranslateAn
+   // Partial success: re-translate up to the point of failure with end_pc clamped.
+   MachineCode another_machine_code;
+   params.end_pc = stop_pc;
++  if (!params.enable_self_profiling) {
++    MaybeEnableLinks(&another_machine_code);
++  }
+   std::tie(success, stop_pc) = TryLiteTranslateRegion(pc, &another_machine_code, params);
+   CHECK(success);
+   CHECK_EQ(stop_pc, params.end_pc);
+@@ -215,6 +236,7 @@ size_t GetGearUpMinInsns() {
+ std::tuple<bool, HostCodePiece, size_t, GuestCodeEntry::Kind> HeavyOptimizeAndInstallRegion(
+     GuestAddr pc) {
+   MachineCode machine_code;
++  MaybeEnableLinks(&machine_code);
+   bool has_in_region_backedge = false;
+   auto [stop_pc, success, number_of_instructions] = HeavyOptimizeRegion(
+       pc, &machine_code, {.end_pc = pc + GetExecutableRegionSize(pc)}, &has_in_region_backedge);
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/code_pool.h b/runtime_primitives/include/berberis/runtime_primitives/code_pool.h
+index 1a18321..7c2a34c 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/code_pool.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/code_pool.h
+@@ -59,7 +59,7 @@ class CodePool {
+   CodePool(CodePool&&) = delete;
+   CodePool& operator=(CodePool&&) = delete;
+ 
+-  [[nodiscard]] HostCodeAddr Add(MachineCode* code) {
++  [[nodiscard]] HostCodeAddr Add(MachineCode* code, uint8_t** writable = nullptr) {
+     std::lock_guard<std::mutex> lock(mutex_);
+ 
+     // region digitalis
+@@ -113,6 +113,12 @@ class CodePool {
+ 
+     code->Install(&exec_, result, &recovery_map_);
+ 
++    // region aethervm
++    if (writable != nullptr) {
++      *writable = exec_.GetWritable(result);
++    }
++    // endregion
++
+     if (IsConfigFlagSet(kPrintCodePoolSize)) {
+       TRACE("Code pool %p: new size %zu", this, GetTotalSize());
+     }
+@@ -159,7 +165,8 @@ class CodePool {
+       return false;
+     }
+     detached_size_ += exec_.size();
+-    exec_.Detach();
++    // aethervm: the full region stays writable, because its jumps still change.
++    // exec_.Detach();
+     exec_ = std::move(fresh);
+     current_address_ = exec_.begin();
+     return true;
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/table_of_tables.h b/runtime_primitives/include/berberis/runtime_primitives/table_of_tables.h
+index c60bc01..9005e0f 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/table_of_tables.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/table_of_tables.h
+@@ -33,7 +33,9 @@
+ 
+ namespace berberis {
+ 
+-template <typename Key, typename T>
++// aethervm: kIgnoredBits low bits of the key are the same for all keys, so leave them out. The entries
++// of neighbouring keys then share cache lines and pages.
++template <typename Key, typename T, int kIgnoredBits = 0>
+ class TableOfTables {
+  public:
+   explicit TableOfTables(T default_value) : default_value_(default_value) {
+@@ -117,8 +119,8 @@ class TableOfTables {
+     // 32-bit Key types and on RISC-V (which doesn't use pointer tagging)
+     // the mask is a no-op.
+     explicit SplitKey(Key key)
+-        : low(key & (kTableSize - 1)),
+-          high((key >> kTableBits) & (kTableSize - 1)) {
++        : low((key >> kIgnoredBits) & (kTableSize - 1)),
++          high(((key >> kTableBits) & (kTableSize - 1)) >> kIgnoredBits) {
+       // (No CHECK needed — the mask on 'high' makes the range invariant
+       // hold trivially. Without the mask, ARM64 PAC-signed PCs would
+       // fail the previous CHECK_EQ(high & ~(kTableSize-1), 0).)
+diff --git a/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h b/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
+index 8d12408..b82ce22 100644
+--- a/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
++++ b/runtime_primitives/include/berberis/runtime_primitives/translation_cache.h
+@@ -21,6 +21,7 @@
+ #include <cstdint>
+ #include <mutex>
+ 
++#include "berberis/assembler/machine_code.h"
+ #include "berberis/base/forever_map.h"
+ #include "berberis/base/forever_set.h"
+ #include "berberis/guest_state/guest_addr.h"
+@@ -30,6 +31,11 @@
+ 
+ namespace berberis {
+ 
++// region aethervm
++// ARM64 instructions are always at a multiple of 4.
++constexpr int kGuestPcIgnoredBits = 2;
++// endregion
++
+ // Translated code entry.
+ // ATTENTION: associated guest pc and host code pointer never change!
+ // TODO(b/232598137): consider making TranslationCache-internal!
+@@ -190,6 +196,18 @@ class TranslationCache {
+     return LookupGuestCodeEntryUnsafe(pc);
+   }
+ 
++  // region aethervm
++  // Registers the jumps of a new piece of code, and makes those go straight to their target that is
++  // already translated. The others follow when their target is.
++  void AddLinks(const MachineCode& machine_code, HostCodeAddr host_code, uint8_t* writable);
++
++  // A forked process shares the memory of the code, but not that of pieces made later. So code from
++  // before a fork must not have, nor get, direct jumps.
++  void PrepareFork();
++  [[nodiscard]] size_t CountLinksForTesting();
++  void FinishFork(bool is_child);
++  // endregion
++
+  private:
+   [[nodiscard]] GuestCodeEntry* LookupGuestCodeEntryUnsafe(GuestAddr pc);
+   [[nodiscard]] const GuestCodeEntry* LookupGuestCodeEntryUnsafe(GuestAddr pc) const;
+@@ -219,7 +237,16 @@ class TranslationCache {
+   ForeverMap<GuestAddr, GuestCodeEntry> guest_entries_;
+ 
+   // Maps guest code addresses to the host address of the translated code.
+-  TableOfTables<GuestAddr, HostCodeAddr> address_map_{kEntryNotTranslated};
++  TableOfTables<GuestAddr, HostCodeAddr, kGuestPcIgnoredBits> address_map_{kEntryNotTranslated};
++
++  // region aethervm
++  void SetLinksUnsafe(GuestAddr target, HostCodeAddr host_code);
++
++  // The jumps to each guest address (first), by the host address right after the jump (second). The
++  // value is the jump's displacement, where it can be written.
++  ForeverMap<std::pair<GuestAddr, HostCodeAddr>, std::atomic<int32_t>*> links_;
++  int forks_in_progress_{0};
++  // endregion
+ 
+   // The size of the largest entry.
+   // Wrapped entries do not update it, so if we only have wrapped the size
+diff --git a/runtime_primitives/translation_cache.cc b/runtime_primitives/translation_cache.cc
+index 790cb97..f31512c 100644
+--- a/runtime_primitives/translation_cache.cc
++++ b/runtime_primitives/translation_cache.cc
+@@ -16,6 +16,8 @@
+ 
+ #include "berberis/runtime_primitives/translation_cache.h"
+ 
++#include <pthread.h>
++
+ #include <atomic>
+ #include <map>
+ #include <mutex>  // std::lock_guard, std::mutex
+@@ -31,10 +33,95 @@
+ namespace berberis {
+ 
+ TranslationCache* TranslationCache::GetInstance() {
+-  static auto* g_translation_cache = NewForever<TranslationCache>();
++  // region aethervm
++  static auto* g_translation_cache = []() {
++    pthread_atfork([]() { GetInstance()->PrepareFork(); },
++                   []() { GetInstance()->FinishFork(/*is_child=*/false); },
++                   []() { GetInstance()->FinishFork(/*is_child=*/true); });
++    return NewForever<TranslationCache>();
++  }();
++  // endregion
+   return g_translation_cache;
+ }
+ 
++// region aethervm
++namespace {
++
++bool IsLinkable(const GuestCodeEntry& entry) {
++  return entry.kind == GuestCodeEntry::Kind::kLiteTranslated ||
++         entry.kind == GuestCodeEntry::Kind::kHeavyOptimized ||
++         entry.kind == GuestCodeEntry::Kind::kGuestWrapped ||
++         entry.kind == GuestCodeEntry::Kind::kHostWrapped;
++}
++
++// The displacement is aligned, so other threads run either the old or the new jump. With displacement
++// 0 it goes on to the code behind it, which looks the target up.
++void SetLink(HostCodeAddr next_insn, std::atomic<int32_t>* disp, HostCodeAddr host_code) {
++  int64_t distance = 0;
++  if (host_code != kNullHostCodeAddr) {
++    distance = static_cast<int64_t>(host_code) - static_cast<int64_t>(next_insn);
++    if (!IsInRange<int32_t>(distance)) {
++      distance = 0;
++    }
++  }
++  disp->store(static_cast<int32_t>(distance), std::memory_order_release);
++}
++
++}  // namespace
++
++void TranslationCache::SetLinksUnsafe(GuestAddr target, HostCodeAddr host_code) {
++  for (auto it = links_.lower_bound({target, 0}); it != links_.end() && it->first.first == target;
++       ++it) {
++    SetLink(it->first.second, it->second, host_code);
++  }
++}
++
++void TranslationCache::AddLinks(const MachineCode& machine_code,
++                                HostCodeAddr host_code,
++                                uint8_t* writable) {
++  if (machine_code.links().empty()) {
++    return;
++  }
++  std::lock_guard<std::mutex> lock(mutex_);
++  if (forks_in_progress_ != 0) {
++    return;
++  }
++  for (const auto& link : machine_code.links()) {
++    auto* disp = reinterpret_cast<std::atomic<int32_t>*>(writable + link.disp_offset);
++    HostCodeAddr next_insn = host_code + link.disp_offset + sizeof(int32_t);
++    links_[{link.target, next_insn}] = disp;
++    auto* entry = LookupGuestCodeEntryUnsafe(link.target);
++    if (entry != nullptr && IsLinkable(*entry)) {
++      SetLink(next_insn, disp, entry->host_code->load());
++    }
++  }
++}
++
++size_t TranslationCache::CountLinksForTesting() {
++  std::lock_guard<std::mutex> lock(mutex_);
++  size_t count = 0;
++  for (auto& link : links_) {
++    count += link.second->load() != 0;
++  }
++  return count;
++}
++
++void TranslationCache::PrepareFork() {
++  std::lock_guard<std::mutex> lock(mutex_);
++  ++forks_in_progress_;
++  for (auto& [key, disp] : links_) {
++    SetLink(key.second, disp, kNullHostCodeAddr);
++  }
++  links_.clear();
++}
++
++void TranslationCache::FinishFork(bool is_child) {
++  std::lock_guard<std::mutex> lock(mutex_);
++  // The other threads that were forking are not in the child.
++  forks_in_progress_ = is_child ? 0 : forks_in_progress_ - 1;
++}
++// endregion
++
+ GuestCodeEntry* TranslationCache::AddAndLockForTranslation(GuestAddr pc,
+                                                            uint32_t counter_threshold) {
+   // Make sure host code is updated under the mutex, so that it's in sync with
+@@ -82,6 +169,7 @@ GuestCodeEntry* TranslationCache::LockForGearUpTranslation(GuestAddr pc) {
+   }
+ 
+   LockForTranslationUnsafe(entry);
++  SetLinksUnsafe(pc, kNullHostCodeAddr);  // aethervm
+   return entry;
+ }
+ 
+@@ -127,6 +215,12 @@ void TranslationCache::SetTranslatedAndUnlock(GuestAddr pc,
+   entry->guest_size = guest_size;
+   entry->kind = kind;
+ 
++  // region aethervm
++  if (IsLinkable(*entry)) {
++    SetLinksUnsafe(pc, code.code);
++  }
++  // endregion
++
+   size_t num_erased = translating_.erase(entry);
+   CHECK_EQ(num_erased, 1);
+ 
+@@ -176,6 +270,7 @@ void TranslationCache::SetWrappedAndUnlock(GuestAddr pc,
+   entry->host_size = code.size;
+   entry->kind =
+       is_host_func ? GuestCodeEntry::Kind::kHostWrapped : GuestCodeEntry::Kind::kGuestWrapped;
++  SetLinksUnsafe(pc, code.code);  // aethervm
+   // entry->guest_size remains from 'wrapping'.
+   CHECK_EQ(entry->guest_size, 1);
+ }
+@@ -306,6 +401,7 @@ bool TranslationCache::InvalidateGuestRange(GuestAddr start, GuestAddr end) {
+       // Wrapping but invalidated entry is handled in SetWrappedAndUnlock.
+     } else {
+       entry->host_code->store(kEntryNotTranslated);
++      SetLinksUnsafe(guest_pc, kNullHostCodeAddr);  // aethervm
+       guest_entries_.erase(curr);
+       invalidated_executable = true;
+     }
+diff --git a/runtime_primitives/translation_cache_test.cc b/runtime_primitives/translation_cache_test.cc
+index 0fd594f..0e44b3a 100644
+--- a/runtime_primitives/translation_cache_test.cc
++++ b/runtime_primitives/translation_cache_test.cc
+@@ -184,7 +184,7 @@ void TranslationCacheTestRunThreads() {
+ 
+   // First test situation, when every thread has its own pc.
+   for (uint32_t i = 0; i < kNumThreads; i++) {
+-    threads[i] = std::thread(WorkerFunc, &tc, i);
++    threads[i] = std::thread(WorkerFunc, &tc, i * 4);
+   }
+ 
+   for (auto& thread : threads) {
+@@ -312,18 +312,18 @@ TEST(TranslationCacheTest, InvalidateRange) {
+   TranslationCache tc;
+ 
+   ASSERT_TRUE(Translate(&tc, kGuestPC + 0, 1, kHostCodeStub));
+-  ASSERT_TRUE(Translate(&tc, kGuestPC + 1, 1, kHostCodeStub));
+-  ASSERT_TRUE(Translate(&tc, kGuestPC + 2, 1, kHostCodeStub));
++  ASSERT_TRUE(Translate(&tc, kGuestPC + 4, 1, kHostCodeStub));
++  ASSERT_TRUE(Translate(&tc, kGuestPC + 8, 1, kHostCodeStub));
+ 
+   ASSERT_EQ(kHostCodeStub, tc.GetHostCodePtr(kGuestPC + 0)->load());
+-  ASSERT_EQ(kHostCodeStub, tc.GetHostCodePtr(kGuestPC + 1)->load());
+-  ASSERT_EQ(kHostCodeStub, tc.GetHostCodePtr(kGuestPC + 2)->load());
++  ASSERT_EQ(kHostCodeStub, tc.GetHostCodePtr(kGuestPC + 4)->load());
++  ASSERT_EQ(kHostCodeStub, tc.GetHostCodePtr(kGuestPC + 8)->load());
+ 
+-  tc.InvalidateGuestRange(kGuestPC + 1, kGuestPC + 2);
++  tc.InvalidateGuestRange(kGuestPC + 4, kGuestPC + 8);
+ 
+   ASSERT_EQ(kHostCodeStub, tc.GetHostCodePtr(kGuestPC + 0)->load());
+-  ASSERT_EQ(kEntryNotTranslated, tc.GetHostCodePtr(kGuestPC + 1)->load());
+-  ASSERT_EQ(kHostCodeStub, tc.GetHostCodePtr(kGuestPC + 2)->load());
++  ASSERT_EQ(kEntryNotTranslated, tc.GetHostCodePtr(kGuestPC + 4)->load());
++  ASSERT_EQ(kHostCodeStub, tc.GetHostCodePtr(kGuestPC + 8)->load());
+ }
+ 
+ bool Wrap(TranslationCache* tc, GuestAddr pc, HostCodeAddr host_code) {

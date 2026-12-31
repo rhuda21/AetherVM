@@ -1,0 +1,2 @@
+# Git must apply it exactly as it is, also on Windows.
+*.patch -text
