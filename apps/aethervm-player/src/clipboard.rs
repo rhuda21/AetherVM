@@ -308,7 +308,7 @@ impl Drop for OpenedClipboard {
 }
 
 /// The text on Windows' clipboard, if there is any and it is not private.
-fn read_windows(window: isize) -> windows::core::Result<Option<String>> {
+pub fn read_windows(window: isize) -> windows::core::Result<Option<String>> {
     let _clipboard = OpenedClipboard::open(window)?;
     unsafe {
         let format = CF_UNICODETEXT.0 as u32;
@@ -330,7 +330,7 @@ fn read_windows(window: isize) -> windows::core::Result<Option<String>> {
     }
 }
 
-fn write_windows(window: isize, text: &str, private: bool) -> windows::core::Result<()> {
+pub fn write_windows(window: isize, text: &str, private: bool) -> windows::core::Result<()> {
     let text = text.replace("\r\n", "\n").replace('\n', "\r\n");
     let units: Vec<u16> = text.encode_utf16().chain([0]).collect();
     let _clipboard = OpenedClipboard::open(window)?;

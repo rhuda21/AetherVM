@@ -269,6 +269,12 @@ pub struct Config {
     pub custom: bool,
     /// Whether a picture smaller than the window is enlarged to fill it
     pub stretch: bool,
+    /// Whether its window takes shortcuts such as Alt+Tab from Windows
+    pub grab_keys: bool,
+    /// Whether AetherVM Tools may share copied text
+    pub share_clipboard: bool,
+    /// Whether there can be virtual machines inside
+    pub nested: bool,
     /// The image of the CD or DVD in the drive
     pub disc: Option<PathBuf>,
     pub adapters: [Adapter; MOST_ADAPTERS],
@@ -302,6 +308,9 @@ impl Default for Config {
             follow_window: true,
             custom: false,
             stretch: true,
+            grab_keys: true,
+            share_clipboard: true,
+            nested: false,
             at_start: AtStart::Window,
             disc: None,
             adapters: [
@@ -396,6 +405,9 @@ impl Config {
                 "custom" => config.custom = value == "on",
                 "at_start" => config.at_start = named(&AT_START, value).unwrap_or(config.at_start),
                 "stretch" => config.stretch = value != "off",
+                "grab_keys" => config.grab_keys = value != "off",
+                "nested" => config.nested = value == "on",
+                "share_clipboard" => config.share_clipboard = value != "off",
                 "disc" => config.disc = (!value.is_empty()).then(|| value.into()),
                 "sound" => sound = named(&SOUND_CARDS, value),
                 "usb" => config.usb = named(&USB_VERSIONS, value).unwrap_or(config.usb),
@@ -452,9 +464,19 @@ impl Config {
         let sound = name_of(&SOUND_CARDS, self.sound);
         let usb = name_of(&USB_VERSIONS, self.usb);
         let at_start = name_of(&AT_START, self.at_start);
-        let switches =
-            [self.has_disk, self.follow_window, self.stretch, self.gpu, self.opengl, self.custom];
-        let [has_disk, follow, stretch, gpu, opengl, custom] = switches.map(|on| if on { "on" } else { "off" });
+        let switches = [
+            self.has_disk,
+            self.follow_window,
+            self.stretch,
+            self.grab_keys,
+            self.share_clipboard,
+            self.nested,
+            self.gpu,
+            self.opengl,
+            self.custom,
+        ];
+        let [has_disk, follow, stretch, grab_keys, share_clipboard, nested, gpu, opengl, custom] =
+            switches.map(|on| if on { "on" } else { "off" });
         let newer = match self.newer_vmware {
             SvgaLevel::DirectX9 => "",
             SvgaLevel::SharedMemory => "newer_vmware = on\n",
@@ -464,7 +486,7 @@ impl Config {
         format!(
             "start = {start}\nboot_order = {order}\ncores = {cores}\nmemory_mb = {memory_mb}\n\
              disk = {has_disk}\ndisk_gb = {disk_gb}\ndisk_type = {disk_type}\ngraphics = {graphics}\n\
-             screen = {width}x{height}\nfollow_window = {follow}\ncustom = {custom}\nstretch = {stretch}\nat_start = {at_start}\ndisc = {disc}\n\
+             screen = {width}x{height}\nfollow_window = {follow}\ncustom = {custom}\nstretch = {stretch}\ngrab_keys = {grab_keys}\nshare_clipboard = {share_clipboard}\nnested = {nested}\nat_start = {at_start}\ndisc = {disc}\n\
              {adapters}sound = {sound}\nusb = {usb}\ngpu = {gpu}\nopengl = {opengl}\n{usb_device}{newer}"
         )
     }
@@ -572,7 +594,17 @@ pub fn run(folder: &Path) -> Result<(), Box<dyn Error>> {
         disk_image::create_blank(&disk, config.disk_gb as u64 * GB)?;
     }
 
-    let mut vm = VirtualMachine::new(config.memory_mb as usize * MB, config.cores)?;
+    let memory = config.memory_mb as usize * MB;
+    let mut vm = if config.nested {
+        VirtualMachine::with_nesting(memory, config.cores).map_err(|e| {
+            format!(
+                "The virtual machine cannot have others inside. Your processor or your Windows may \
+                 not allow it. Turn off nested virtualisation in the settings, under System. ({e})"
+            )
+        })?
+    } else {
+        VirtualMachine::new(memory, config.cores)?
+    };
     let has_firmware = linux.is_none();
     let has_bios = config.start == Start::Bios;
     if has_bios {
@@ -646,6 +678,13 @@ pub fn run(folder: &Path) -> Result<(), Box<dyn Error>> {
     }
     input.connect(vm.attach_keyboard(), vm.attach_mouse());
     input.connect_pauser(vm.pauser());
+    if has_firmware {
+        // Only Windows has a program for it, which never starts without firmware.
+        match vm.attach_tools() {
+            Ok(tools) => input.connect_tools(window, tools),
+            Err(e) => eprintln!("[AetherVM] AetherVM Tools cannot work: {e}"),
+        }
+    }
     match vm.usb_port() {
         Some(port) => input.connect_usb(window, port, config.usb_device),
         None if config.usb_device.is_some() => {
@@ -875,6 +914,9 @@ mod tests {
             follow_window: false,
             custom: true,
             stretch: false,
+            grab_keys: false,
+            share_clipboard: false,
+            nested: true,
             at_start: AtStart::Hidden,
             disc: Some("C:\\My discs\\a=b.iso".into()),
             adapters: [

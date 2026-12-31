@@ -114,7 +114,8 @@ fn format_abilities(d3d: &IDirect3D9Ex, format: D3DFORMAT) -> u32 {
     add(can(d3d, 0, D3DRTYPE_CUBETEXTURE, format), 1 << 2);
     add(is_target, 1 << 3 | 1 << 4 | 1 << 8);
     add(is(D3DUSAGE_DEPTHSTENCIL), 1 << 6 | 1 << 7);
-    let is_for_screens = [D3DFMT_X8R8G8B8, D3DFMT_A8R8G8B8, D3DFMT_R5G6B5].contains(&format);
+    // Windows Vista uses no 3D at all if a format with transparency claims to be for screens.
+    let is_for_screens = [D3DFMT_X8R8G8B8, D3DFMT_R5G6B5].contains(&format);
     add(is_for_screens, 1 << 10 | 1 << 11);
     add(is_texture && is(D3DUSAGE_QUERY_SRGBREAD), 1 << 15);
     add(is_texture && !is(D3DUSAGE_QUERY_FILTER), 1 << 18);
@@ -358,6 +359,21 @@ pub fn rect(left: usize, top: usize, right: usize, bottom: usize) -> RECT {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Direct3D 9 of Windows turns off a card that breaks these rules.
+    #[test]
+    fn windows_accepts_the_formats() {
+        const DISPLAY_MODE: u32 = 1 << 10;
+        const ACCELERATION: u32 = 1 << 11;
+        let Ok(d3d) = (unsafe { Direct3DCreate9Ex(D3D_SDK_VERSION) }) else { return };
+        for (_, format, ..) in FORMATS {
+            let abilities = format_abilities(&d3d, format);
+            let has = |bit| abilities & bit != 0;
+            assert_eq!(has(ACCELERATION), has(DISPLAY_MODE));
+            let is_opaque = [D3DFMT_X8R8G8B8, D3DFMT_R5G6B5].contains(&format);
+            assert!(is_opaque || !has(ACCELERATION), "{format:?}");
+        }
+    }
 
     #[test]
     fn formats_have_sensible_sizes() {

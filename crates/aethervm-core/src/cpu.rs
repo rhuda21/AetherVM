@@ -1,8 +1,10 @@
 use crate::acpi;
+use crate::devices::tools::{self, ProgramMemory};
 use crate::devices::vmware;
 use crate::devices::vmware_messages::{Messages, Registers};
 use crate::emulator::Emulator;
 use crate::machine::{Exit, Machine};
+use crate::memory::GuestMemory;
 use crate::mmio::{self, Instruction, Operation, Register};
 use crate::watch::Doing;
 use std::cell::OnceCell;
@@ -52,6 +54,62 @@ impl CodeMode {
 
 /// The fault for what a program may not do
 pub const PROTECTION_FAULT: u8 = 13;
+
+/// The memory that the running program sees
+struct Program<'a> {
+    vcpu: &'a Vcpu,
+    memory: &'a GuestMemory,
+}
+
+impl Program<'_> {
+    /// Calls `visit` with the place of each part of this memory in the machine's, as it may be
+    /// scattered. Returns false if the program may not use all of it.
+    fn visit(
+        &self,
+        address: u32,
+        size: usize,
+        access: WHV_TRANSLATE_GVA_FLAGS,
+        mut visit: impl FnMut(usize, std::ops::Range<usize>),
+    ) -> bool {
+        const PAGE: usize = 0x1000;
+        let mut done = 0;
+        while done < size {
+            let Some(at) = (address as u64).checked_add(done as u64).filter(|&at| at >> 32 == 0)
+            else {
+                return false;
+            };
+            let offset = at as usize % PAGE;
+            let count = (PAGE - offset).min(size - done);
+            let place = match self.vcpu.translate(at, access) {
+                Ok((result, place)) if result == WHvTranslateGvaResultSuccess => {
+                    place / PAGE as u64 * PAGE as u64
+                }
+                _ => return false,
+            };
+            let place = place + offset as u64;
+            if !self.memory.contains(place, count as u64) {
+                return false;
+            }
+            visit(place as usize, done..done + count);
+            done += count;
+        }
+        true
+    }
+}
+
+impl ProgramMemory for Program<'_> {
+    fn read(&self, address: u32, data: &mut [u8]) -> bool {
+        self.visit(address, data.len(), WHvTranslateGvaFlagValidateRead, |place, part| {
+            self.memory.read_bytes(place, &mut data[part])
+        })
+    }
+
+    fn write(&self, address: u32, data: &[u8]) -> bool {
+        self.visit(address, data.len(), WHvTranslateGvaFlagValidateWrite, |place, part| {
+            self.memory.write_bytes(place, &data[part])
+        })
+    }
+}
 
 pub struct Vcpu {
     partition: WHV_PARTITION_HANDLE,
@@ -594,9 +652,16 @@ impl Vcpu {
         self.set_registers(&names, &[event, reg64(0)])
     }
 
-    /// Answers a question to VMware's query port. Returns false if it is none.
+    /// Answers a question to VMware's query port, or one of AetherVM's own program there. Returns
+    /// false if it is none.
     fn ask_vmware(&self, machine: &Machine, eax: u32, next_rip: u64) -> windows::core::Result<bool> {
         let ecx = self.get_register(WHvX64RegisterRcx)? as u32;
+        if let Some(tools) = machine.clocks.tools.as_ref().filter(|_| eax == tools::MAGIC) {
+            let answer = tools.answer(ecx, &Program { vcpu: self, memory: machine.memory });
+            let names = [WHvX64RegisterRax, WHvX64RegisterRip];
+            self.set_registers(&names, &[reg64(answer as u64), reg64(next_rip)])?;
+            return Ok(true);
+        }
         if let Some(messages) = machine.clocks.messages(eax, ecx) {
             self.pass_message(messages, ecx, next_rip)?;
             return Ok(true);
@@ -609,8 +674,8 @@ impl Vcpu {
     }
 
     /// Answers a question to VMware's query port that a program asks. Programs may not use ports,
-    /// but VMware lets them use this one, and those of its graphics driver count on that. Returns
-    /// false if the fault is another one.
+    /// but VMware lets them use this one, and those of its graphics driver count on that. AetherVM's
+    /// own program asks there too. Returns false if the fault is another one.
     fn ask_as_program(
         &self,
         machine: &Machine,
@@ -628,9 +693,12 @@ impl Vcpu {
         let mut instruction = [0];
         if fault.InstructionByteCount > 0 {
             instruction[0] = fault.InstructionBytes[0];
-        } else {
+        } else if CodeMode::of(context) == CodeMode::Bits64 {
             let cr3 = self.get_register(WHvX64RegisterCr3)?;
             machine.memory.read_virtual(cr3, context.Rip, &mut instruction);
+        } else {
+            let program = Program { vcpu: self, memory: machine.memory };
+            program.read(context.Rip as u32, &mut instruction);
         }
         if instruction[0] != READ_PORT {
             return Ok(false);

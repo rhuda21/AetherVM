@@ -3,6 +3,7 @@
 
 use super::svga::Abilities;
 use super::svga_trace;
+use super::tools::Tools;
 use super::vmware_messages::Messages;
 use windows::Win32::System::Hypervisor::*;
 
@@ -21,6 +22,8 @@ pub struct HostClocks {
     pub apic_hz: u64,
     pub graphics: Option<Abilities>,
     pub messages: Option<Messages>,
+    /// Where AetherVM's own program in the machine asks
+    pub tools: Option<Tools>,
 }
 
 impl HostClocks {
@@ -30,6 +33,7 @@ impl HostClocks {
             apic_hz: frequency(WHvCapabilityCodeInterruptClockFrequency)?,
             graphics: None,
             messages: None,
+            tools: None,
         })
     }
 
@@ -84,7 +88,7 @@ mod tests {
     #[test]
     fn tells_what_the_graphics_card_can_do() {
         let ask = |graphics, kind: u32| {
-            let clocks = HostClocks { tsc_hz: 1, apic_hz: 1, graphics, messages: None };
+            let clocks = HostClocks { tsc_hz: 1, apic_hz: 1, graphics, messages: None, tools: None };
             let ecx = kind << 16 | CMD_GET_GRAPHICS_ABILITIES as u32;
             let (eax, ebx, _) = clocks.backdoor(MAGIC, ecx).unwrap();
             (ebx == MAGIC).then_some(eax)

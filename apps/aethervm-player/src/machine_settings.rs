@@ -31,7 +31,7 @@ const CLASS: PCWSTR = w!("AetherVM machine settings");
 
 // In units of 1/96 inch
 const WIDTH: f32 = 740.0;
-const HEIGHT: f32 = 468.0;
+const HEIGHT: f32 = 536.0;
 const SECTIONS_WIDTH: f32 = 188.0;
 const LEFT: f32 = SECTIONS_WIDTH + 24.0;
 const RIGHT: f32 = WIDTH - 24.0;
@@ -72,6 +72,7 @@ enum Control {
     Guest,
     Memory,
     Cores,
+    Nested,
     Start,
     BootOrder,
     Usb,
@@ -99,7 +100,7 @@ enum Control {
 }
 
 /// The cards with their section, icon, title and explanation.
-const CARDS: [(Section, Control, char, &str, &str); 21] = [
+const CARDS: [(Section, Control, char, &str, &str); 22] = [
     (Section::General, Control::Name, '\u{E8AC}', "Name", "Shown in the list and on its window"),
     (
         Section::General,
@@ -117,6 +118,13 @@ const CARDS: [(Section, Control, char, &str, &str); 21] = [
     ),
     (Section::System, Control::Memory, '\u{E964}', "Memory", "Taken from Windows while it runs"),
     (Section::System, Control::Cores, '\u{E950}', "Processor cores", "Shared with Windows"),
+    (
+        Section::System,
+        Control::Nested,
+        '\u{E81E}',
+        "Nested virtualisation",
+        "For virtual machines inside this one. It may get slower",
+    ),
     (
         Section::System,
         Control::Start,
@@ -714,6 +722,7 @@ impl Page {
     fn is_on(&self, control: Control) -> Option<bool> {
         match control {
             Control::Follow => Some(self.has_virtio_graphics() && self.config.follow_window),
+            Control::Nested => Some(self.config.nested),
             Control::Gpu => Some(self.knows_3d() && self.config.gpu),
             Control::OpenGl => Some(self.can_use_opengl() && self.config.opengl),
             _ => None,
@@ -868,6 +877,7 @@ impl Page {
                 // Must be chosen anew, as it may leave the screen black.
                 self.config.opengl = false;
             }
+            Control::Nested => self.config.nested ^= true,
             Control::OpenGl => self.config.opengl ^= true,
             Control::Eject => self.config.disc = None,
             Control::Follow => self.config.follow_window ^= true,
@@ -1463,7 +1473,7 @@ mod tests {
         pick(&mut page, Control::Adapter, "Adapter 3 (off)");
         pick(&mut page, Control::Network, "Not connected");
         pick(&mut page, Control::Sound, "Off");
-        for control in [Control::Follow, Control::Gpu, Control::OpenGl] {
+        for control in [Control::Nested, Control::Follow, Control::Gpu, Control::OpenGl] {
             visit(&mut page, control);
         }
         pick(&mut page, Control::Graphics, "Basic");
@@ -1484,6 +1494,9 @@ mod tests {
             custom: false,
             follow_window: false,
             stretch: true,
+            grab_keys: true,
+            share_clipboard: true,
+            nested: true,
             at_start: AtStart::Window,
             disc: Some("C:\\a\\linux.iso".into()),
             adapters: [
@@ -1702,7 +1715,7 @@ mod tests {
             page.press_key(key, false);
         }
         assert_eq!(page.config.memory_mb, 3072);
-        for _ in 0..5 {
+        for _ in 0..6 {
             page.press_key(VK_TAB, false);
         }
         assert_eq!(page.press_key(VK_RETURN, false), Outcome::Save);

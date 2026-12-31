@@ -1,6 +1,7 @@
 //! The window with a virtual machine's screen. Its keyboard and mouse belong to the machine while
 //! the window is in front.
 
+use crate::clipboard;
 use crate::crash;
 use crate::dialog;
 use crate::androids;
@@ -12,26 +13,31 @@ use crate::gpu_view::{Area, CardView, GpuView};
 use crate::key_map::pc_key;
 use crate::machine_bar::{self, Action};
 use crate::machine_settings::{self, Section, Subject};
+use crate::key_grabber;
 use crate::machines::{self, AtStart, Config, Graphics};
 use crate::manager::{self, FOLDER_PROPERTY};
 use crate::rotation::Rotation;
 use crate::screenshot;
 use crate::settings::Settings;
+use crate::tools_disc;
 use crate::usb_menu;
 use crate::window::{fit, is_release, set_title};
 use aethervm_core::devices::cd_drive::DiscTray;
+use aethervm_core::devices::tools::Tools;
 use aethervm_core::devices::virtio_gpu::{CardScreen, Display, GpuScreen};
 use aethervm_core::{Pauser, Plug, UsbEvent, UsbId, UsbPort};
 use aethervm_core::devices::virtio_input::{Keyboard, Mouse, MouseButton};
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PW_CLIENTONLY, PrintWindow};
+use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem,
@@ -39,7 +45,7 @@ use windows::Win32::UI::HiDpi::{
     SetThreadDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_MENU, VK_RETURN,
+    GetFocus, GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_MENU, VK_RETURN,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, Result, w};
@@ -68,6 +74,8 @@ const WM_CARD_SCREEN: u32 = WM_APP + 8;
 const WM_SHOW_CARD: u32 = WM_APP + 9;
 /// Something happened to the USB device. It is in `usb_events`.
 const WM_USB: u32 = WM_APP + 10;
+/// Text was copied in the machine. It is in `copied`.
+const WM_COPIED: u32 = WM_APP + 11;
 const KEY_POWER: u16 = 116;
 
 /// The smallest and largest screen a machine is asked for, in pixels. Its monitor's description has
@@ -118,6 +126,11 @@ struct Shared {
     input: OnceLock<(Keyboard, Mouse)>,
     pauser: OnceLock<Pauser>,
     /// The cables of the network adapters, with the numbers of these from 0
+    tools: OnceLock<Tools>,
+    /// What was copied in the machine, until the window's thread takes it
+    copied: Mutex<Option<String>>,
+    /// Windows' number for the copied text that both sides have
+    clipboard_number: AtomicU32,
     plugs: OnceLock<Vec<(usize, Plug)>>,
     /// Takes a USB device of this computer
     usb_port: OnceLock<UsbPort>,
@@ -168,6 +181,17 @@ impl Input {
         let _ = self.0.pauser.set(pauser);
     }
 
+    /// Shares copied text with AetherVM Tools in the machine. `window` is the screen's.
+    pub fn connect_tools(&self, window: isize, tools: Tools) {
+        let shared = Arc::clone(&self.0);
+        tools.on_text(Box::new(move |text| {
+            *shared.copied.lock().unwrap() = Some(text);
+            let window = HWND(window as *mut _);
+            let _ = unsafe { PostMessageW(window, WM_COPIED, WPARAM(0), LPARAM(0)) };
+        }));
+        let _ = self.0.tools.set(tools);
+    }
+
     /// Lets the settings move the cables of the network adapters, which come with their numbers.
     pub fn connect_network(&self, plugs: Vec<(usize, Plug)>) {
         let _ = self.0.plugs.set(plugs);
@@ -215,6 +239,10 @@ thread_local! {
     static BAR_SHOWN: Cell<bool> = const { Cell::new(false) };
     /// Whether a picture smaller than the window is enlarged
     static STRETCH: Cell<bool> = const { Cell::new(true) };
+    /// Whether the machine gets shortcuts such as Alt+Tab instead of Windows
+    static GRAB_KEYS: Cell<bool> = const { Cell::new(true) };
+    /// When the user left the window last
+    static LEFT: Cell<Option<Instant>> = const { Cell::new(None) };
     static CLOSING: Cell<bool> = const { Cell::new(false) };
     static KEYS_DOWN: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
     static BUTTONS_DOWN: RefCell<Vec<MouseButton>> = const { RefCell::new(Vec::new()) };
@@ -246,6 +274,9 @@ impl Screen {
             crop: Mutex::new((NO_PICTURE, NO_PICTURE)),
             input: OnceLock::new(),
             pauser: OnceLock::new(),
+            tools: OnceLock::new(),
+            copied: Mutex::default(),
+            clipboard_number: AtomicU32::new(0),
             plugs: OnceLock::new(),
             usb_port: OnceLock::new(),
             usb_events: Mutex::default(),
@@ -384,7 +415,9 @@ impl Display for Screen {
 }
 
 fn create(shared: Arc<Shared>, visible: bool) -> Result<HWND> {
-    STRETCH.set(Config::load(&shared.folder).stretch);
+    let config = Config::load(&shared.folder);
+    STRETCH.set(config.stretch);
+    GRAB_KEYS.set(config.grab_keys);
     unsafe {
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let instance = GetModuleHandleW(None)?;
@@ -632,6 +665,9 @@ fn bar_state() -> machine_bar::State {
         full_screen: FULL_SCREEN.get().is_some(),
         can_follow: config.graphics == Graphics::Virtio,
         stretches: STRETCH.get(),
+        grabs_keys: GRAB_KEYS.get(),
+        tools: shared.tools.get().filter(|_| shared.tray.is_some()).map(Tools::is_running),
+        shares_clipboard: config.share_clipboard,
         is_unplugged: !shared.is_plugged.load(Ordering::Relaxed),
         follows_window: shared.follow_window.load(Ordering::Relaxed),
         disc: disc.map(|disc| machine_settings::disc_text(Some(&disc))),
@@ -707,6 +743,12 @@ fn act(action: Action) {
             let _ = unsafe { InvalidateRect(window, None, false) };
             change_config(&shared, |config| config.stretch = stretch)
         }
+        Action::GrabKeys => {
+            let grab = !GRAB_KEYS.get();
+            GRAB_KEYS.set(grab);
+            update_grabber(window, &shared);
+            change_config(&shared, |config| config.grab_keys = grab)
+        }
         Action::Unplug => {
             plug_screen(window, &shared, !shared.is_plugged.load(Ordering::Relaxed));
             Ok(())
@@ -734,6 +776,15 @@ fn act(action: Action) {
         Action::EjectDisc => {
             shared.tray.iter().for_each(DiscTray::eject);
             change_config(&shared, |config| config.disc = None)
+        }
+        Action::InsertTools if !may_take_disc(window, &shared, &name) => Ok(()),
+        Action::InsertTools => insert_tools(window, &shared),
+        Action::ShareClipboard => {
+            let result = change_config(&shared, |config| {
+                config.share_clipboard = !config.share_clipboard;
+            });
+            offer_copied_text(window, &shared);
+            result
         }
         Action::Usb(id) => switch_usb(window, &shared, &name, id),
         Action::UsbHelp => {
@@ -798,6 +849,7 @@ fn show_usb_events(window: HWND, shared: &Shared) {
 fn pause(window: HWND, shared: &Shared, paused: bool) {
     if let Some(pauser) = shared.pauser.get() {
         pauser.set(paused);
+        update_grabber(window, shared);
         show_state(window, shared);
     }
 }
@@ -815,8 +867,66 @@ fn insert_disc(shared: &Shared, disc: PathBuf) -> std::result::Result<(), String
         let inserted = tray.insert(&disc);
         inserted.map_err(|e| format!("{} cannot be used: {e}", disc.display()))?;
     }
-    machines::remember_disc(&shared.folder, &disc);
+    if !tools_disc::is_it(&disc) {
+        machines::remember_disc(&shared.folder, &disc);
+    }
     change_config(shared, |config| config.disc = Some(disc))
+}
+
+/// Puts the disc with AetherVM Tools into the drive.
+fn insert_tools(window: HWND, shared: &Shared) -> std::result::Result<(), String> {
+    let folder = machines::home();
+    let disc = folder.parent().unwrap_or(&folder);
+    let disc = tools_disc::prepare(disc)
+        .map_err(|e| format!("The disc cannot be made in {}: {e}", disc.display()))?;
+    insert_disc(shared, disc)?;
+    tell(window, shared, "Open the disc in the machine to install AetherVM Tools");
+    Ok(())
+}
+
+/// Gives the machine what was copied on this computer. That only happens when the user comes to its
+/// window, so it does not see everything.
+fn offer_copied_text(window: HWND, shared: &Arc<Shared>) {
+    let number = unsafe { GetClipboardSequenceNumber() };
+    let is_running = shared.tools.get().is_some_and(Tools::is_running);
+    if !is_running
+        || number == shared.clipboard_number.load(Ordering::Relaxed)
+        || !Config::load(&shared.folder).share_clipboard
+    {
+        return;
+    }
+    let (window, shared) = (window.0 as isize, Arc::clone(shared));
+    // The program that has the text may take its time.
+    thread::spawn(move || {
+        let Ok(text) = clipboard::read_windows(window) else { return };
+        shared.clipboard_number.store(number, Ordering::Relaxed);
+        if let (Some(tools), Some(text)) = (shared.tools.get(), text.filter(|text| !text.is_empty()))
+            && !tools.offer_text(&text.replace('\n', "\r\n"))
+        {
+            eprintln!("[AetherVM] The copied text is too long for the machine.");
+        }
+    });
+}
+
+/// Puts what was copied in the machine on this computer's clipboard, if it is the user who did it.
+fn take_copied_text(window: HWND, shared: &Shared) {
+    /// The text arrives a little later.
+    const DELAY: Duration = Duration::from_secs(2);
+    let Some(text) = shared.copied.lock().unwrap().take().filter(|text| !text.is_empty()) else {
+        return;
+    };
+    let is_here = unsafe { GetFocus() } == window
+        || LEFT.get().is_some_and(|left| left.elapsed() < DELAY);
+    if !is_here || !Config::load(&shared.folder).share_clipboard {
+        return;
+    }
+    match clipboard::write_windows(window.0 as isize, &text, false) {
+        Ok(()) => {
+            let number = unsafe { GetClipboardSequenceNumber() };
+            shared.clipboard_number.store(number, Ordering::Relaxed);
+        }
+        Err(e) => eprintln!("[AetherVM] The machine's text cannot be copied: {e}"),
+    }
 }
 
 /// Puts the disc of the settings into the drive, or takes the old one out. If that does not work or
@@ -1127,6 +1237,7 @@ extern "system" fn screen_proc(window: HWND, message: u32, w: WPARAM, l: LPARAM)
                 let _ = change_config(&shared, |config| config.disc = None);
                 tell(window, &shared, "The disc was ejected");
             }
+            WM_COPIED => take_copied_text(window, &shared),
             WM_NEW_SIZE => follow_machine(window, &shared),
             WM_ENTERSIZEMOVE => IN_USERS_HAND.set(true),
             WM_EXITSIZEMOVE => {
@@ -1155,6 +1266,17 @@ extern "system" fn screen_proc(window: HWND, message: u32, w: WPARAM, l: LPARAM)
                 crash::leave()
             }
             _ => {
+                match message {
+                    WM_SETFOCUS => {
+                        update_grabber(window, &shared);
+                        offer_copied_text(window, &shared);
+                    }
+                    WM_KILLFOCUS => {
+                        key_grabber::stop();
+                        LEFT.set(Some(Instant::now()));
+                    }
+                    _ => {}
+                }
                 if message == WM_MOUSEMOVE {
                     show_bar_at_edge(window, &shared, l);
                 }
@@ -1172,6 +1294,16 @@ extern "system" fn screen_proc(window: HWND, message: u32, w: WPARAM, l: LPARAM)
         }
     }
     LRESULT(0)
+}
+
+/// Takes shortcuts from Windows only while they are meant for the machine.
+fn update_grabber(window: HWND, shared: &Shared) {
+    let has_focus = unsafe { GetFocus() } == window;
+    if has_focus && GRAB_KEYS.get() && !shared.is_paused() {
+        key_grabber::start(window);
+    } else {
+        key_grabber::stop();
+    }
 }
 
 /// Whether a pressed key is Ctrl+Alt+Enter, which the machine does not get.

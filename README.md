@@ -230,6 +230,17 @@ Every choice can also be made by hand.
   it only gets a simple picture there.
 - **Screen:** Linux can follow the size of the window. The View menu decides whether a small picture is
   stretched. Ctrl+Alt+Enter switches to full screen.
+- **Shortcuts:** Alt+Tab, the Windows key and the like go to the machine while its window is in front.
+  "Windows shortcuts go to the machine" in the Input menu turns that off. Click outside the window to
+  leave it. Windows always keeps Ctrl+Alt+Delete, which the Input menu can send.
+- **AetherVM Tools for Windows (new):** share copied text with the machine in both directions. Choose
+  "Insert AetherVM Tools" in the Devices menu, then open the disc in the machine and confirm. Text goes
+  to the machine when you click into its window, and comes back when you copy something there. "Share
+  copied text" in the Devices menu turns it off. It needs a start with the firmware or BIOS. It is made
+  for Windows 95 and newer, but has only been tested in Windows Vista so far.
+- **Nested virtualisation (new):** a switch under System lets the machine run virtual machines itself. It
+  is off by default. It needs a processor and a Windows that allow it, and has only been tested with a
+  tiny machine inside Linux on an AMD processor.
 - **Pause:** the Machine menu stops the machine and lets it go on. Its clock is behind afterwards, until
   the system sets it from the network.
 - **Without a window or screen (new):** "Run without a window" in the Machine menu hides the window, and
@@ -384,7 +395,8 @@ OpenGL 4.1 with an older one (Bodhi 7), and browsers have WebGL 2. OpenGL 4.3 ne
 - No TPM or Secure Boot, which an unmodified Windows 11 Setup asks for.
 - 3D in Windows stops at DirectX 9. It is new and has seen little testing.
 - The BIOS and IDE disks are new. Windows XP can be installed, but nothing older has been tried.
-- Snapshots only while shut down, as for Android. No shared folders or shared clipboard.
+- Snapshots only while shut down, as for Android. No shared folders. Copied text can only be
+  shared with Windows, through AetherVM Tools.
 - At most 8 GB of memory and 16 cores for each machine.
 - The shared network only has IPv4. Bridging over Wi-Fi does too.
 

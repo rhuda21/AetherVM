@@ -39,9 +39,15 @@ pub enum Action {
     Unplug,
     /// Lets the machine run without a window
     Hide,
+    /// Takes shortcuts from Windows, or leaves them to it
+    GrabKeys,
     Keys(&'static [u16]),
     InsertDisc,
     EjectDisc,
+    /// Puts the disc with AetherVM Tools in
+    InsertTools,
+    /// Shares copied text with the machine, or stops that
+    ShareClipboard,
     /// Connects or disconnects a device of this computer
     Usb(UsbId),
     /// Tells how to get USB devices
@@ -77,8 +83,12 @@ pub struct State {
     /// Whether a small picture is enlarged to fill the window
     pub stretches: bool,
     pub is_unplugged: bool,
+    pub grabs_keys: bool,
     /// The name of the disc in the drive
     pub disc: Option<String>,
+    /// Whether AetherVM Tools runs in the machine, or nothing if it cannot
+    pub tools: Option<bool>,
+    pub shares_clipboard: bool,
     /// Whether another disc is noticed at once, and not only at the next start
     pub changes_disc_now: bool,
     /// The USB devices of this computer
@@ -102,8 +112,9 @@ fn icon(action: Action) -> Option<char> {
         Action::Keys(_) => '\u{E765}',
         Action::InsertDisc => '\u{E958}',
         Action::EjectDisc => '\u{F847}',
+        Action::InsertTools => '\u{E90F}',
         Action::Usb(_) | Action::UsbHelp => '\u{E88E}',
-        Action::Follow | Action::Stretch | Action::None => return None,
+        Action::Follow | Action::Stretch | Action::GrabKeys | Action::ShareClipboard | Action::None => return None,
     })
 }
 
@@ -159,7 +170,14 @@ fn items(menu: Menu, state: &State) -> Vec<Item> {
             items
         }
         Menu::Input => vec![
-            item("Send Ctrl+Alt+Delete", Action::Keys(&[CTRL, ALT, 111])),
+            Item {
+                is_on: state.grabs_keys,
+                ..item("Windows shortcuts go to the machine", Action::GrabKeys)
+            },
+            Item {
+                starts_group: true,
+                ..item("Send Ctrl+Alt+Delete", Action::Keys(&[CTRL, ALT, 111]))
+            },
             item("Send Alt+Tab", Action::Keys(&[ALT, 15])),
             item("Send Alt+F4", Action::Keys(&[ALT, 62])),
             item("Send Windows key", Action::Keys(&[125])),
@@ -182,6 +200,14 @@ fn items(menu: Menu, state: &State) -> Vec<Item> {
             if !state.changes_disc_now {
                 let note = item("Changes are for the next start", Action::None);
                 items.push(Item { starts_group: true, ..note });
+            }
+            if let Some(is_running) = state.tools {
+                let insert = item("Insert AetherVM Tools (Windows)", Action::InsertTools);
+                items.push(Item { starts_group: true, ..insert });
+                let share = item("Share copied text", Action::ShareClipboard);
+                let missing = item("Sharing copied text needs AetherVM Tools", Action::None);
+                let is_on = state.shares_clipboard;
+                items.push(if is_running { Item { is_on, ..share } } else { missing });
             }
             let usb = state.usb.iter().flat_map(usb_items).enumerate();
             items.extend(usb.map(|(i, item)| Item { starts_group: i == 0, ..item }));

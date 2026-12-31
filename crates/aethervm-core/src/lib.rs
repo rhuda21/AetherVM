@@ -25,6 +25,7 @@ use devices::ioapic::OldController;
 use devices::pci::{I440FX_IDE, I440FX_USB, PciBus};
 use devices::pcnet::Pcnet;
 use devices::ac97::Ac97;
+use devices::tools::Tools;
 use devices::ahci::{Ahci, Unit};
 use devices::ide::{self, Ide};
 use devices::basic_display::BasicDisplay;
@@ -226,6 +227,16 @@ impl VirtualMachine {
     pub const MAX_RAM: usize = 8 << 30;
 
     pub fn new(ram_size: usize, cpu_count: u32) -> Result<Self> {
+        Self::create(ram_size, cpu_count, false)
+    }
+
+    /// Like `new`, but the machine's processors can run virtual machines themselves. Not every
+    /// computer can do that.
+    pub fn with_nesting(ram_size: usize, cpu_count: u32) -> Result<Self> {
+        Self::create(ram_size, cpu_count, true)
+    }
+
+    fn create(ram_size: usize, cpu_count: u32, nested: bool) -> Result<Self> {
         assert!((1..=Self::MAX_CPUS).contains(&cpu_count));
         assert!(ram_size <= Self::MAX_RAM, "Guest RAM would overlap the shared memory window");
         unsafe {
@@ -250,6 +261,16 @@ impl VirtualMachine {
                 &apic_prop as *const _ as *const _,
                 std::mem::size_of::<WHV_PARTITION_PROPERTY>() as u32,
             )?;
+
+            if nested {
+                let prop = WHV_PARTITION_PROPERTY { NestedVirtualization: true.into() };
+                WHvSetPartitionProperty(
+                    partition,
+                    WHvPartitionPropertyCodeNestedVirtualization,
+                    &prop as *const _ as *const _,
+                    std::mem::size_of::<windows::Win32::Foundation::BOOL>() as u32,
+                )?;
+            }
 
             // CPUID exits only happen if they are enabled here as well as listed below. The others
             // are for MSRs that the hypervisor does not know, which would crash a Windows guest.
@@ -586,6 +607,12 @@ impl VirtualMachine {
         self.pci.attach(card, None);
         self.device_queues.push(queue);
         Ok(())
+    }
+
+    /// Lets AetherVM's own program in a Windows machine talk with this computer.
+    pub fn attach_tools(&mut self) -> Result<Tools> {
+        self.catch_questions()?;
+        Ok(self.clocks.tools.get_or_insert_default().clone())
     }
 
     /// Has the CPUs stop when a program does what it may not, as it could be a question to VMware's
