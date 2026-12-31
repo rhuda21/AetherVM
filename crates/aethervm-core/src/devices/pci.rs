@@ -108,7 +108,7 @@ impl ConfigSpace {
         self.data[offset]
     }
 
-    fn write_byte(&mut self, offset: usize, val: u8) {
+    pub(super) fn write_byte(&mut self, offset: usize, val: u8) {
         let mask = self.writable[offset];
         self.data[offset] = (self.data[offset] & !mask) | (val & mask);
     }

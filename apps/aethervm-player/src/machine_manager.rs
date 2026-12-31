@@ -2,6 +2,7 @@
 //! it. Its settings have a window of their own. Every machine that runs is a program of its own.
 //! Androids are not in the list; they have their own window and settings.
 
+use crate::dialog;
 use crate::androids;
 use crate::fluent::{self, Align, Canvas, Font, Look, RADIUS, Rect, Theme};
 use crate::machine_screen::{WM_SHUT_DOWN, WM_SWITCH_OFF};
@@ -23,7 +24,7 @@ use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{HSTRING, PCWSTR, Result, w};
+use windows::core::{PCWSTR, Result, w};
 
 const CLASS: PCWSTR = w!("AetherVM machines");
 const TIMER: usize = 1;
@@ -696,16 +697,17 @@ fn refresh() {
 }
 
 /// Must not be called while the manager is borrowed, as messages keep coming.
-fn ask(text: &str, buttons: MESSAGEBOX_STYLE) -> bool {
-    let window = MANAGER.with_borrow(|manager| manager.as_ref().map(|manager| manager.window));
-    let answer = unsafe {
-        MessageBoxW(window.unwrap_or_default(), &HSTRING::from(text), w!("AetherVM"), buttons)
-    };
-    answer == IDYES
+fn ask(title: &str, text: &str, yes: &'static str) -> bool {
+    dialog::ask(own_window(), title, text, yes)
 }
 
 fn show_error(text: &str) {
-    ask(text, MB_OK | MB_ICONWARNING);
+    dialog::show_error(own_window(), text);
+}
+
+fn own_window() -> HWND {
+    let window = MANAGER.with_borrow(|manager| manager.as_ref().map(|manager| manager.window));
+    window.unwrap_or_default()
 }
 
 fn carry_out(outcome: Outcome) {
@@ -766,11 +768,12 @@ fn act(home: PathBuf, machine: Machine, action: Action) -> std::result::Result<(
         Action::Start => {
             let needed = config.memory_mb as f64 / 1024.0;
             let free = settings::free_memory();
-            let question = format!(
-                "{name} needs {needed} GB of memory, but Windows has only {free:.1} GB free. \
-                 Everything may become slow.\n\nStart it anyway?"
+            let title = format!("Start {name} with little free memory?");
+            let text = format!(
+                "It needs {needed} GB, but Windows has only {free:.1} GB free. Everything may become \
+                 slow."
             );
-            if free < needed && !ask(&question, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) {
+            if free < needed && !ask(&title, &text, "Start") {
                 return Ok(());
             }
             machines::start(&folder)
@@ -784,11 +787,8 @@ fn act(home: PathBuf, machine: Machine, action: Action) -> std::result::Result<(
         Action::Show => window_of(&folder).into_iter().for_each(bring_to_front),
         Action::ShutDown => tell(WM_SHUT_DOWN),
         Action::SwitchOff => {
-            let question = format!(
-                "Switch {name} off at once?\n\nThis is like pulling the plug: whatever is not \
-                 saved in it is lost."
-            );
-            if ask(&question, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) {
+            let text = "This is like pulling the plug: whatever is not saved in it is lost.";
+            if ask(&format!("Switch {name} off at once?"), text, "Switch off") {
                 tell(WM_SWITCH_OFF);
             }
         }
@@ -804,11 +804,9 @@ fn act(home: PathBuf, machine: Machine, action: Action) -> std::result::Result<(
             });
         }
         Action::Delete => {
-            let question = format!(
-                "Delete {name}?\n\nIts disk with everything on it is deleted for good. This \
-                 cannot be undone. Disc images stay."
-            );
-            if ask(&question, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) {
+            let text = "Its disk with everything on it is deleted for good. This cannot be undone. \
+                        Disc images stay.";
+            if ask(&format!("Delete {name}?"), text, "Delete") {
                 let target = folder.clone();
                 start_job(folder, None, move |_| machines::delete(&home, &target));
             }
@@ -849,8 +847,8 @@ fn may_close() -> bool {
             jobs.any(|job| job.result.lock().unwrap().is_none())
         })
     };
-    let question = "A virtual machine is still being copied or deleted.\n\nStop copying and close?";
-    if busy() && !ask(question, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) {
+    let text = "A virtual machine is still being copied or deleted.";
+    if busy() && !ask("Stop copying and close?", text, "Stop and close") {
         return false;
     }
     STOP.store(true, Ordering::Relaxed);

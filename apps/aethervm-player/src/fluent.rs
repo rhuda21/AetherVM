@@ -194,6 +194,8 @@ pub enum Font {
     SmallIcon,
     Icon,
     LargeIcon,
+    /// The title of a dialog
+    Subtitle,
 }
 
 #[derive(Clone, Copy)]
@@ -205,8 +207,9 @@ pub enum Align {
 
 struct Tools {
     factory: ID2D1Factory,
+    writer: IDWriteFactory,
     /// In the order of `Font`
-    fonts: [IDWriteTextFormat; 6],
+    fonts: [IDWriteTextFormat; 7],
 }
 
 thread_local! {
@@ -263,10 +266,46 @@ impl Tools {
                 font(icons, normal, 12.0)?,
                 font(icons, normal, 16.0)?,
                 font(icons, normal, 20.0)?,
+                font(display, strong, 20.0)?,
             ];
-            Ok(Self { factory, fonts })
+            Ok(Self { factory, writer, fonts })
         }
     }
+}
+
+impl Tools {
+    /// Lets `work` use the tools of this thread.
+    fn with<T>(work: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
+        TOOLS.with(|tools| {
+            if tools.get().is_none() {
+                let _ = tools.set(Self::new()?);
+            }
+            work(tools.get().unwrap())
+        })
+    }
+
+    /// Arranges a text in as many lines as it needs.
+    fn lines(&self, text: &str, font: Font, width: f32) -> Result<IDWriteTextLayout> {
+        const NO_LIMIT: f32 = 1e5;
+        let text: Vec<u16> = text.encode_utf16().collect();
+        unsafe {
+            let font = &self.fonts[font as usize];
+            let layout = self.writer.CreateTextLayout(&text, font, width, NO_LIMIT)?;
+            layout.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
+            // With dots at the end, long paths would not be split.
+            layout.SetTrimming(&DWRITE_TRIMMING::default(), None)?;
+            layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
+            layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
+            Ok(layout)
+        }
+    }
+}
+
+/// How high a text of several lines is.
+pub fn measure(text: &str, font: Font, width: f32) -> Result<f32> {
+    let mut size = DWRITE_TEXT_METRICS::default();
+    Tools::with(|tools| unsafe { tools.lines(text, font, width)?.GetMetrics(&mut size) })?;
+    Ok(size.height.ceil())
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -324,11 +363,8 @@ impl Canvas {
             ..Default::default()
         };
         let place = D2D1_HWND_RENDER_TARGET_PROPERTIES { hwnd: window, ..Default::default() };
-        TOOLS.with(|tools| unsafe {
-            if tools.get().is_none() {
-                let _ = tools.set(Tools::new()?);
-            }
-            let target = tools.get().unwrap().factory.CreateHwndRenderTarget(&properties, &place)?;
+        Tools::with(|tools| unsafe {
+            let target = tools.factory.CreateHwndRenderTarget(&properties, &place)?;
             // The usual smoothing with coloured edges needs to know the background.
             target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             let brush = target.CreateSolidColorBrush(&to_d2d(0), None)?;
@@ -377,6 +413,17 @@ impl Canvas {
                 D2D1_DRAW_TEXT_OPTIONS_CLIP,
                 DWRITE_MEASURING_MODE_NATURAL,
             );
+        });
+    }
+
+    /// Writes a text of several lines from the top of the area. See `measure`.
+    pub fn paragraphs(&self, text: &str, area: Rect, font: Font, colour: Colour) {
+        let _ = Tools::with(|tools| unsafe {
+            let lines = tools.lines(text, font, area.width)?;
+            let corner = D2D_POINT_2F { x: area.x, y: area.y };
+            let options = D2D1_DRAW_TEXT_OPTIONS_NONE;
+            self.target.DrawTextLayout(corner, &lines, self.brush(colour), options);
+            Ok(())
         });
     }
 

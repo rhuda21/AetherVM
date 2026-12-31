@@ -225,7 +225,8 @@ impl E1000e {
                 config.set(0x2E, &0x001Eu16.to_le_bytes()); // PRO/1000 MT Desktop Adapter
                 config.set_writable(0x04, &0x0407u16.to_le_bytes()); // Ports too
                 config.set(PORTS_BAR, &[1]);
-                config.set_writable(PORTS_BAR, &[0xC0, 0xFF]);
+                // A BIOS needs to see the size in all bits.
+                config.set_writable(PORTS_BAR, &[0xC0, 0xFF, 0xFF, 0xFF]);
             }
         }
 
@@ -819,6 +820,13 @@ mod tests {
         assert!(card.pulls_line());
         assert_eq!(card.read_register(CAUSE), CAUSE_LINK);
         assert!(!card.pulls_line());
+    }
+
+    #[test]
+    fn a_bios_sees_how_many_ports_the_old_card_has() {
+        let (mut card, ..) = card_of(Model::I82540);
+        (0..4).for_each(|i| card.config().write_byte(PORTS_BAR + i, 0xFF));
+        assert_eq!(card.config().read_u32(PORTS_BAR), !0x3F | 1);
     }
 
     #[test]

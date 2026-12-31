@@ -7,7 +7,9 @@ mod apk;
 mod avb;
 mod clipboard;
 mod controls;
+mod crash;
 mod cuttlefish;
+mod dialog;
 mod disk_image;
 mod erofs;
 mod ext4;
@@ -45,7 +47,7 @@ mod volume;
 mod window;
 mod zip;
 
-use aethervm_core::VirtualMachine;
+use aethervm_core::{Exit, VirtualMachine};
 use aethervm_core::boot::{load_linux_bzimage, with_shell_init};
 use cuttlefish::Options;
 use settings::Settings;
@@ -53,8 +55,7 @@ use std::env;
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
-use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
-use windows::core::{HSTRING, w};
+use windows::Win32::Foundation::HWND;
 
 const MB: usize = 1024 * 1024;
 
@@ -110,6 +111,10 @@ fn main() -> Result<(), Box<dyn Error>> {
                 show_error(&format!("The virtual machine cannot run.\n\n{e}"));
             });
         }
+        ["--helper", process, guest, folder] => {
+            crash::help(process, guest, Path::new(folder));
+            return Ok(());
+        }
         // The manager starts Androids like this.
         ["--open", data_dir] => Some(find_image().and_then(|image_dir| {
             boot_android(&image_dir, Some(data_dir.into()), Options::default())
@@ -163,7 +168,7 @@ fn find_image() -> Result<PathBuf, Box<dyn Error>> {
 
 /// There may be no console to print errors to.
 fn show_error(message: &str) {
-    unsafe { MessageBoxW(None, &HSTRING::from(message), w!("AetherVM"), MB_OK | MB_ICONERROR) };
+    dialog::show_error(HWND::default(), message);
 }
 
 fn boot_android(
@@ -191,7 +196,7 @@ fn boot_linux(kernel: &str, rest: &[&str], cpu_count: u32) -> Result<(), Box<dyn
         attach_disk(&mut vm, Path::new(disk), false)?;
     }
     vm.attach_network_card(true)?;
-    run(vm, &kernel, initrd.as_deref(), "")
+    run(&mut vm, &kernel, initrd.as_deref(), "").map(drop)
 }
 
 fn attach_disk(vm: &mut VirtualMachine, path: &Path, read_only: bool) -> Result<(), String> {
@@ -200,13 +205,12 @@ fn attach_disk(vm: &mut VirtualMachine, path: &Path, read_only: bool) -> Result<
 }
 
 fn run(
-    mut vm: VirtualMachine,
+    vm: &mut VirtualMachine,
     kernel: &[u8],
     initrd: Option<&[u8]>,
     cmdline: &str,
-) -> Result<(), Box<dyn Error>> {
+) -> Result<Exit, Box<dyn Error>> {
     let boot_cfg = load_linux_bzimage(&vm.memory, kernel, initrd, cmdline)?;
     vm.init_long_mode(boot_cfg.entry_rip, 0x80000, boot_cfg.boot_params_rsi)?;
-    vm.boot()?;
-    Ok(())
+    Ok(vm.boot()?)
 }

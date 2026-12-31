@@ -5,6 +5,8 @@
 //! screen has buttons for everything else.
 
 use crate::androids;
+use crate::crash;
+use crate::dialog;
 use crate::manager;
 use crate::controls::Action;
 use crate::file_dialog;
@@ -165,7 +167,7 @@ impl Window {
             Ok(hwnd) => {
                 let _ = sender.send(Ok(hwnd.0 as isize));
                 run_message_loop();
-                std::process::exit(0);
+                crash::leave()
             }
             Err(e) => {
                 let _ = sender.send(Err(e));
@@ -278,11 +280,7 @@ impl Notices {
 
     /// Shows a message and waits until the user closes it.
     pub fn show_error(&self, message: &str) {
-        let hwnd = HWND(self.hwnd as *mut _);
-        unsafe {
-            SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-            MessageBoxW(hwnd, &HSTRING::from(message), w!("AetherVM"), MB_OK | MB_ICONWARNING);
-        }
+        dialog::show_error(HWND(self.hwnd as *mut _), message);
     }
 }
 
@@ -530,8 +528,8 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam:
             }
             WM_ERASEBKGND => LRESULT(1), // WM_PAINT covers everything
             WM_DESTROY => {
-                PostQuitMessage(0);
-                LRESULT(0)
+                // At once: the graphics renderer cannot draw without the window.
+                crash::leave()
             }
             _ => DefWindowProcW(hwnd, message, wparam, lparam),
         }
@@ -807,8 +805,7 @@ fn use_gamepad(hwnd: HWND, shared: &Shared, message: u32, what: u8, lparam: LPAR
 /// Lets the user change the keys for the app in front.
 fn edit_keys(hwnd: HWND, shared: &Shared) {
     let (Some(file), Some(area)) = (keys_file(shared), picture_on_desktop(hwnd, shared)) else {
-        let text = w!("Open an app in Android first. Every app has its own keys.");
-        unsafe { MessageBoxW(hwnd, text, w!("AetherVM"), MB_OK | MB_ICONINFORMATION) };
+        dialog::show_info(hwnd, "Open an app in Android first", "Every app has its own keys.");
         return;
     };
     let app = shared.app.lock().unwrap().clone();

@@ -1,5 +1,6 @@
 //! Lies over Android's picture and lets the user place keys on it.
 
+use crate::dialog;
 use crate::fluent::{self, Align, Canvas, Font, RADIUS, Rect, Theme};
 use crate::key_map::{self, Aim, Button, DIRECTIONS, KeyMap, PAD_BUTTONS, SPEEDS, Stick, Tap};
 use std::cell::RefCell;
@@ -10,7 +11,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{HSTRING, Result, w};
+use windows::core::{Result, w};
 
 /// Sent to the owner when a map was saved.
 pub const WM_KEYS_SAVED: u32 = WM_APP + 6;
@@ -642,8 +643,7 @@ fn carry_out(window: HWND, outcome: Option<Outcome>) {
                     let _ = unsafe { PostMessageW(owner, WM_KEYS_SAVED, WPARAM(0), LPARAM(0)) };
                 }
                 Some((Err(e), _)) => {
-                    let text = HSTRING::from(format!("The keys cannot be saved: {e}"));
-                    unsafe { MessageBoxW(window, &text, w!("AetherVM"), MB_OK | MB_ICONWARNING) };
+                    dialog::show_error(window, &format!("The keys cannot be saved.\n\n{e}"));
                     return;
                 }
                 None => return,

@@ -1,4 +1,5 @@
 use crate::wake::Waker;
+use crate::watch::Lines;
 use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex};
@@ -52,6 +53,9 @@ pub struct SerialConsole {
     dlm: u8,
     thre_ip: bool,
     rx_queue: Arc<Mutex<VecDeque<u8>>>,
+    lines: Lines,
+    /// The last whole line that the guest wrote, until somebody takes it
+    pub last_line: Option<String>,
     _console_guard: Option<ConsoleModeGuard>,
 }
 
@@ -128,6 +132,8 @@ impl SerialConsole {
             dll: 0x0C,
             dlm: 0x00,
             thre_ip: false,
+            lines: Lines::default(),
+            last_line: None,
             rx_queue,
             _console_guard: console_guard,
         }
@@ -151,6 +157,7 @@ impl SerialConsole {
                         let mut stdout = io::stdout().lock();
                         let _ = stdout.write_all(&[val]);
                         let _ = stdout.flush();
+                        self.last_line = self.lines.push(val).or(self.last_line.take());
                         self.thre_ip = true;
                     }
                 }

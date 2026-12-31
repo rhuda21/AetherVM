@@ -1,6 +1,7 @@
 //! The window that lists the user's Androids, to start, change, copy and delete them. Every
 //! Android that runs is a program of its own.
 
+use crate::dialog;
 use crate::androids::{self, Android};
 use crate::fluent::{self, Align, Canvas, Font, Look, RADIUS, Rect, Theme};
 use crate::name_box;
@@ -28,7 +29,7 @@ use windows::core::{HSTRING, PCWSTR, Result, w};
 const CLASS: PCWSTR = w!("AetherVM manager");
 /// Marks an Android's window with `androids::mark` of its folder.
 pub const FOLDER_PROPERTY: PCWSTR = w!("AetherVM folder");
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const TIMER: usize = 1;
 const REFRESH_TIME: u32 = 500;
 /// How long an Android may take from the click until it is in use.
@@ -617,16 +618,17 @@ fn refresh() {
 }
 
 /// Must not be called while the manager is borrowed, as messages keep coming.
-fn ask(text: &str, buttons: MESSAGEBOX_STYLE) -> bool {
-    let window = MANAGER.with_borrow(|manager| manager.as_ref().map(|manager| manager.window));
-    let answer = unsafe {
-        MessageBoxW(window.unwrap_or_default(), &HSTRING::from(text), w!("AetherVM"), buttons)
-    };
-    answer == IDYES
+fn ask(title: &str, text: &str, yes: &'static str) -> bool {
+    dialog::ask(own_window(), title, text, yes)
 }
 
 fn show_error(text: &str) {
-    ask(text, MB_OK | MB_ICONWARNING);
+    dialog::show_error(own_window(), text);
+}
+
+fn own_window() -> HWND {
+    let window = MANAGER.with_borrow(|manager| manager.as_ref().map(|manager| manager.window));
+    window.unwrap_or_default()
 }
 
 fn carry_out(outcome: Outcome) {
@@ -673,11 +675,12 @@ fn act(
         Action::Start => {
             let needed = Settings::load(&folder.join(settings::FILE_NAME)).memory_gb;
             let free = settings::free_memory();
-            let question = format!(
-                "{name} needs {needed} GB of memory, but Windows has only {free:.1} GB free. \
-                 Everything may become slow.\n\nStart it anyway?"
+            let title = format!("Start {name} with little free memory?");
+            let text = format!(
+                "It needs {needed} GB, but Windows has only {free:.1} GB free. Everything may become \
+                 slow."
             );
-            if free < needed as f64 && !ask(&question, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) {
+            if free < needed as f64 && !ask(&title, &text, "Start") {
                 return Ok(());
             }
             start_program(&["--open".as_ref(), folder.as_os_str()])
@@ -721,11 +724,9 @@ fn act(
             });
         }
         Action::Delete => {
-            let question = format!(
-                "Delete {name}?\n\nIts apps, games, accounts and files are deleted for good. This \
-                 cannot be undone."
-            );
-            if ask(&question, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) {
+            let text = "Its apps, games, accounts and files are deleted for good. This cannot be \
+                        undone.";
+            if ask(&format!("Delete {name}?"), text, "Delete") {
                 let target = folder.clone();
                 start_job(folder, None, move |_| androids::delete(&image_dir, &target));
             }
@@ -802,8 +803,8 @@ fn may_close() -> bool {
             jobs.filter(|job| job.result.lock().unwrap().is_none()).count() > 0
         })
     };
-    let question = "An Android is still being copied or deleted.\n\nStop copying and close?";
-    if busy() && !ask(question, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) {
+    let text = "An Android is still being copied or deleted.";
+    if busy() && !ask("Stop copying and close?", text, "Stop and close") {
         return false;
     }
     STOP.store(true, Ordering::Relaxed);

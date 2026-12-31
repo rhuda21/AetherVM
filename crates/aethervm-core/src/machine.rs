@@ -14,6 +14,7 @@ use crate::devices::serial::SerialConsole;
 use crate::devices::vmware::HostClocks;
 use crate::memory::GuestMemory;
 use crate::wake::{Alarm, WakeQueue, Waker};
+use crate::watch::{self, BiosWords, Doing, Trouble, Watch};
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -47,6 +48,9 @@ pub enum Exit {
     Failed,
 }
 
+/// Hears of trouble while the machine runs. It must return soon.
+pub type TroubleSink = Box<dyn Fn(Trouble) + Send + Sync>;
+
 pub struct Machine<'a> {
     pub memory: &'a GuestMemory,
     pub clocks: &'a HostClocks,
@@ -61,6 +65,11 @@ pub struct Machine<'a> {
     pm1_enable: AtomicU16,
     stopping: AtomicBool,
     exit: OnceLock<Exit>,
+    /// What went wrong, in words for the user
+    failure: OnceLock<String>,
+    watch: Watch,
+    bios_words: Mutex<BiosWords>,
+    on_trouble: Option<&'a TroubleSink>,
     /// Whether the old interrupt controller wants to interrupt the first CPU, if there is one
     old_request: Option<Arc<AtomicBool>>,
 }
@@ -135,6 +144,7 @@ impl Drop for StopOnExit<'_> {
         self.machine.stopping.store(true, Ordering::Release);
         self.machine.wake_queue.stop();
         self.machine.ticker.stop();
+        self.machine.watch.stop();
         self.machine.device_queues.iter().for_each(|queue| queue.stop());
         for vcpu in self.vcpus {
             vcpu.cancel();
@@ -171,6 +181,8 @@ impl<'a> Machine<'a> {
         wake_queue: &'a Arc<WakeQueue>,
         device_queues: &'a [Arc<WakeQueue>],
         firmware: Option<FirmwareDevices<'a>>,
+        cpu_count: usize,
+        on_trouble: Option<&'a TroubleSink>,
     ) -> Self {
         let old_request = pci.io_apic().lock().unwrap().old.as_ref().map(|old| old.request());
         let timer = old_request.as_ref().map(|_| OldTimer {
@@ -197,6 +209,10 @@ impl<'a> Machine<'a> {
             pm1_enable: AtomicU16::new(0),
             stopping: AtomicBool::new(false),
             exit: OnceLock::new(),
+            failure: OnceLock::new(),
+            watch: Watch::new(cpu_count),
+            bios_words: Mutex::default(),
+            on_trouble,
             old_request,
         }
     }
@@ -231,6 +247,16 @@ impl<'a> Machine<'a> {
                     legacy.update_clock_irq();
                 })
             });
+            if let Some(tell) = self.on_trouble {
+                scope.spawn(move || {
+                    let ask = || vcpus.iter().for_each(Vcpu::cancel);
+                    let last_words = || self.bios_words.lock().unwrap().last();
+                    self.watch.run(ask, last_words, |trouble| {
+                        println!("\n[AetherVM] The machine cannot go on: {trouble:?}");
+                        tell(trouble)
+                    })
+                });
+            }
             for queue in self.device_queues {
                 scope.spawn(|| self.serve(queue));
             }
@@ -254,6 +280,33 @@ impl<'a> Machine<'a> {
 
     pub fn exit(&self) -> Exit {
         self.exit.get().copied().unwrap_or(Exit::Failed)
+    }
+
+    /// Notes what the machine did that is not supported.
+    pub fn fail(&self, reason: String) {
+        println!("\n[AetherVM] {reason}");
+        let _ = self.failure.set(reason);
+    }
+
+    pub fn failure(&self) -> Option<String> {
+        self.failure.get().cloned()
+    }
+
+    /// Whether the CPUs should tell what they do when they are interrupted.
+    pub fn is_watched(&self) -> bool {
+        self.on_trouble.is_some()
+    }
+
+    pub fn note_cpu(&self, cpu: u32, doing: Doing) {
+        self.watch.answer(cpu as usize, doing);
+    }
+
+    /// Looks for the end of Linux in what it writes.
+    fn read_line(&self, line: &str) {
+        let Some((reason, tell)) = watch::kernel_panic(line).zip(self.on_trouble) else { return };
+        if self.watch.is_first() {
+            tell(Trouble::KernelPanic(reason.into()));
+        }
     }
 
     pub fn stopping(&self) -> bool {
@@ -370,6 +423,9 @@ impl<'a> Machine<'a> {
             let mut legacy = self.legacy.lock().unwrap();
             legacy.serial.handle_io(port, true, val as u8);
             legacy.update_serial_irq();
+            let line = legacy.serial.last_line.take();
+            drop(legacy);
+            line.iter().for_each(|line| self.read_line(line));
         } else if PciBus::claims_port(port) {
             self.pci.io_write(port, size, val);
         } else if Rtc::claims_port(port) {
@@ -384,6 +440,7 @@ impl<'a> Machine<'a> {
                 legacy.update_keyboard_irq();
             } else if port == DEBUG_PORT {
                 print!("{}", val as u8 as char);
+                self.bios_words.lock().unwrap().push(val as u8);
             } else if self.old_request.is_some() {
                 // Two 8-bit ports side by side can be written at once.
                 for (port, val) in (port..).zip(val.to_le_bytes()).take(size as usize) {

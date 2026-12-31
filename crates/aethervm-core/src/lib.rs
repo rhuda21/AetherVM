@@ -10,6 +10,7 @@ mod network;
 mod smbios;
 mod speaker;
 mod wake;
+mod watch;
 
 pub type Result<T> = windows::core::Result<T>;
 
@@ -48,7 +49,7 @@ use devices::virtio_snd::{Playback, VirtioSnd};
 use devices::vmware::HostClocks;
 use devices::vmware_messages::Messages;
 use machine::{FirmwareDevices, Machine};
-pub use machine::Exit;
+pub use machine::{Exit, TroubleSink};
 use memory::{GuestMemory, HostMemory};
 pub use network::bridge::{adapters as network_adapters, is_available as can_bridge};
 pub use network::GuestNetwork;
@@ -56,6 +57,7 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use wake::{WakeQueue, Waker};
+pub use watch::Trouble;
 use windows::Win32::System::Hypervisor::*;
 
 const PML4_ADDR: usize = 0x9000;
@@ -175,6 +177,8 @@ pub struct VirtualMachine {
     wake_queue: Arc<WakeQueue>,
     /// Queues of the devices that have their own thread.
     device_queues: Vec<Arc<WakeQueue>>,
+    on_trouble: Option<TroubleSink>,
+    failure: Option<String>,
 }
 
 /// The one among the exits of a virtual machine that are off at first
@@ -310,6 +314,8 @@ impl VirtualMachine {
                 clocks,
                 wake_queue: Arc::default(),
                 device_queues: Vec::new(),
+                on_trouble: None,
+                failure: None,
             })
         }
     }
@@ -814,9 +820,25 @@ impl VirtualMachine {
             &self.wake_queue,
             &self.device_queues,
             firmware,
+            self.vcpus.len(),
+            self.on_trouble.as_ref(),
         );
         machine.run(&self.vcpus)?;
-        Ok(machine.exit())
+        let failure = machine.failure();
+        let exit = machine.exit();
+        self.failure = failure;
+        Ok(exit)
+    }
+
+    /// Calls `tell` once if the machine gets to a point where it cannot go on by itself. It keeps
+    /// running.
+    pub fn on_trouble(&mut self, tell: TroubleSink) {
+        self.on_trouble = Some(tell);
+    }
+
+    /// What went wrong if it ended with `Exit::Failed`
+    pub fn failure(&self) -> Option<&str> {
+        self.failure.as_deref()
     }
 }
 

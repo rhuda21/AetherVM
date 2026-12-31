@@ -1,6 +1,8 @@
 //! The window with a virtual machine's screen. Its keyboard and mouse belong to the machine while
 //! the window is in front.
 
+use crate::crash;
+use crate::dialog;
 use crate::androids;
 use crate::controls;
 use crate::file_dialog;
@@ -38,7 +40,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_MENU, VK_RETURN,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{HSTRING, PCWSTR, Result, w};
+use windows::core::{PCWSTR, Result, w};
 
 const CLASS: PCWSTR = w!("AetherVM machine");
 /// Asks the machine to switch itself off, like its power button. The second time switches it off at
@@ -215,7 +217,7 @@ impl Screen {
                         DispatchMessageW(&message);
                     }
                 }
-                std::process::exit(0);
+                crash::leave()
             }
             Err(e) => drop(sender.send(Err(e))),
         });
@@ -227,6 +229,11 @@ impl Screen {
             }));
         }
         Ok(Self { shared, window })
+    }
+
+    /// The window's handle, as a number that can go to other threads
+    pub fn handle(&self) -> isize {
+        self.window
     }
 
     pub fn input(&self) -> Input {
@@ -562,11 +569,9 @@ fn act(action: Action) {
             saved.map(|name| tell(window, &shared, &format!("Saved {name} in {}", folder.display())))
         }
         Action::Restart => {
-            let question = format!(
-                "Restart {name} at once?\n\nThis is like its reset button: whatever is not saved \
-                 in it is lost."
-            );
-            if ask(window, &question) {
+            let title = format!("Restart {name} at once?");
+            let text = "This is like its reset button: whatever is not saved in it is lost.";
+            if dialog::ask(window, &title, text, "Restart") {
                 controls::start_again();
                 let _ = unsafe { DestroyWindow(window) };
             }
@@ -580,11 +585,9 @@ fn act(action: Action) {
             Ok(())
         }
         Action::SwitchOff => {
-            let question = format!(
-                "Switch {name} off at once?\n\nThis is like pulling the plug: whatever is not \
-                 saved in it is lost."
-            );
-            if ask(window, &question) {
+            let title = format!("Switch {name} off at once?");
+            let text = "This is like pulling the plug: whatever is not saved in it is lost.";
+            if dialog::ask(window, &title, text, "Switch off") {
                 let _ = unsafe { DestroyWindow(window) };
             }
             Ok(())
@@ -627,18 +630,16 @@ fn act(action: Action) {
         }
     };
     if let Err(text) = result {
-        let text = HSTRING::from(text);
-        unsafe { MessageBoxW(window, &text, w!("AetherVM"), MB_OK | MB_ICONWARNING) };
+        dialog::show_error(window, &text);
     }
 }
 
 /// Asks before a disc is taken out that the system needs, like one it was started from.
 fn may_take_disc(window: HWND, shared: &Shared, name: &str) -> bool {
-    let question = format!(
-        "{name} is using the disc in its drive.\n\nIf its system runs from that disc, it will stop \
-         working. Take the disc out anyway?"
-    );
-    !shared.tray.as_ref().is_some_and(DiscTray::is_in_use) || ask(window, &question)
+    let title = format!("Take the disc out while {name} is using it?");
+    let text = "If its system runs from that disc, it will stop working.";
+    !shared.tray.as_ref().is_some_and(DiscTray::is_in_use)
+        || dialog::ask(window, &title, text, "Take out")
 }
 
 fn insert_disc(shared: &Shared, disc: PathBuf) -> std::result::Result<(), String> {
@@ -680,8 +681,7 @@ fn use_new_disc(window: HWND, shared: &Shared) {
         }
     };
     if let Err(text) = result {
-        let text = HSTRING::from(text);
-        unsafe { MessageBoxW(window, &text, w!("AetherVM"), MB_OK | MB_ICONWARNING) };
+        dialog::show_error(window, &text);
     }
 }
 
@@ -700,13 +700,12 @@ fn use_new_network(window: HWND, shared: &Shared) {
             continue;
         };
         let restored = change_config(shared, |config| config.adapters[*i].use_link(old));
-        let mut text = format!("Network adapter {} keeps its connection: {e}.", i + 1);
+        let mut text = format!("Network adapter {} keeps its connection.\n\n{e}.", i + 1);
         if let Err(e) = restored {
             text += &format!("\n\n{e}");
         }
         manager::bring_to_front(window);
-        let text = HSTRING::from(text);
-        unsafe { MessageBoxW(window, &text, w!("AetherVM"), MB_OK | MB_ICONWARNING) };
+        dialog::show_error(window, &text);
     }
     if has_moved {
         tell(window, shared, "The network has changed");
@@ -721,11 +720,6 @@ fn change_config(
     let mut config = Config::load(&shared.folder);
     change(&mut config);
     config.save(&shared.folder).map_err(|e| format!("The settings cannot be saved: {e}"))
-}
-
-fn ask(window: HWND, question: &str) -> bool {
-    let buttons = MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2;
-    unsafe { MessageBoxW(window, &HSTRING::from(question), w!("AetherVM"), buttons) == IDYES }
 }
 
 /// Tells something in the title for a while.
@@ -976,7 +970,9 @@ extern "system" fn screen_proc(window: HWND, message: u32, w: WPARAM, l: LPARAM)
             }
             WM_CLOSE | WM_SHUT_DOWN => close(window, &shared),
             WM_SWITCH_OFF => drop(DestroyWindow(window)),
-            WM_DESTROY => PostQuitMessage(0),
+            WM_DESTROY => {
+                crash::leave()
+            }
             _ => {
                 if message == WM_MOUSEMOVE {
                     show_bar_at_edge(window, &shared, l);

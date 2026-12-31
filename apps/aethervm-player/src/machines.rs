@@ -6,6 +6,7 @@
 
 use crate::androids;
 use crate::controls;
+use crate::crash::{self, Guest};
 use crate::disk_image;
 use crate::gpu;
 use crate::linux_boot::{self, Linux};
@@ -500,6 +501,7 @@ pub fn run(folder: &Path) -> Result<(), Box<dyn Error>> {
     // Windows' file dialog changes the current folder while it is open.
     let folder = &std::path::absolute(folder)?;
     let _lock = androids::lock_soon(folder).map_err(|_| "It is already running.")?;
+    crash::start_helper(Guest::Machine, folder);
     let mut config = Config::load(folder);
     let disk = folder.join(androids::DISK);
     let was_installed = config.has_disk && linux_boot::has_system(&disk);
@@ -570,6 +572,8 @@ pub fn run(folder: &Path) -> Result<(), Box<dyn Error>> {
     let follows = config.follow_window && config.graphics == Graphics::Virtio;
     let screen = Screen::open(config.screen, follows, folder.into(), tray)?;
     let input = screen.input();
+    let window = screen.handle();
+    vm.on_trouble(crash::teller(Guest::Machine, folder, window));
     let has_gpu = match config.graphics {
         Graphics::Virtio => attach_screen(&mut vm, screen, config.gpu, folder)?,
         Graphics::VmWare => {
@@ -619,7 +623,9 @@ pub fn run(folder: &Path) -> Result<(), Box<dyn Error>> {
     if let Some(linux) = linux {
         load_linux(&vm, linux, config.opengl, has_gpu)?;
     }
-    match vm.boot()? {
+    let exit = vm.boot()?;
+    crash::wait_for_answer();
+    match exit {
         Exit::PowerOff => {}
         Exit::Reboot => {
             // The user may have changed it meanwhile.
@@ -633,12 +639,11 @@ pub fn run(folder: &Path) -> Result<(), Box<dyn Error>> {
             controls::start_again();
         }
         Exit::Failed => {
-            let log = folder.join(LOG_FILE);
-            return Err(format!("It stopped unexpectedly. See {}.", log.display()).into());
+            crash::end(Guest::Machine, folder, window, vm.failure().map(String::from));
         }
     }
     // The window's thread would keep the program running.
-    std::process::exit(0)
+    crash::leave()
 }
 
 /// The image that comes first in the boot order, for the start without firmware. The disk only

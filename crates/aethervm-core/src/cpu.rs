@@ -4,6 +4,7 @@ use crate::devices::vmware_messages::{Messages, Registers};
 use crate::emulator::Emulator;
 use crate::machine::{Exit, Machine};
 use crate::mmio::{self, Instruction, Operation, Register};
+use crate::watch::Doing;
 use std::cell::OnceCell;
 use std::time::Duration;
 use windows::Win32::System::Hypervisor::*;
@@ -248,6 +249,7 @@ impl Vcpu {
         };
         // Whether the CPU can be interrupted now, and whether it was asked to tell when it can
         let (mut is_open, mut has_asked) = (false, false);
+        let mut exits = 0;
         while !machine.stopping() {
             if self.index == 0 && machine.has_old_interrupt() {
                 // The CPU may have stopped before it took the last one.
@@ -274,8 +276,16 @@ impl Vcpu {
             is_open = can_interrupt(&exit);
             let next_rip = rip + (exit.VpContext._bitfield & 0xF) as u64;
 
+            if exit.ExitReason != WHvRunVpExitReasonCanceled {
+                exits += 1;
+            }
             let keep_running = match exit.ExitReason {
-                r if r == WHvRunVpExitReasonCanceled => true,
+                r if r == WHvRunVpExitReasonCanceled => {
+                    if machine.is_watched() {
+                        machine.note_cpu(self.index, self.look(&exit.VpContext, exits)?);
+                    }
+                    true
+                }
                 r if r == WHvRunVpExitReasonX64InterruptWindow => {
                     has_asked = false;
                     true
@@ -283,7 +293,7 @@ impl Vcpu {
                 r if r == WHvRunVpExitReasonX64Halt => {
                     let interrupts_enabled = (exit.VpContext.Rflags & (1 << 9)) != 0;
                     if self.index == 0 && !interrupts_enabled {
-                        println!("\n[AetherVM] 64-bit guest halted cleanly.");
+                        machine.fail("Its system has stopped for good.".into());
                         false
                     } else {
                         // Other CPUs also halt for good when the guest takes them offline.
@@ -296,10 +306,11 @@ impl Vcpu {
                     let mode = CodeMode::of(&exit.VpContext);
                     let done = self.handle_mmio(machine, access, rip, mode)? || emulate(&exit)?;
                     if !done {
-                        println!(
-                            "\n[AetherVM] Unknown instruction at RIP=0x{rip:X} for address 0x{:X}",
+                        machine.fail(format!(
+                            "It used an instruction that AetherVM does not know, at 0x{rip:X} for \
+                             address 0x{:X}.",
                             access.Gpa
-                        );
+                        ));
                     }
                     done
                 }
@@ -334,11 +345,21 @@ impl Vcpu {
                     self.handle_msr(unsafe { &exit.Anonymous.MsrAccess }, next_rip)?;
                     true
                 }
+                // A real PC would start again, but often only to get here again.
+                r if r == WHvRunVpExitReasonUnrecoverableException => {
+                    machine.fail(format!(
+                        "Its system made an error that it could not handle itself (triple fault, \
+                         CPU {} at 0x{rip:X}).",
+                        self.index
+                    ));
+                    false
+                }
                 other => {
-                    println!(
-                        "\n[AetherVM] Unhandled VM exit on CPU {}: {:?} at RIP=0x{:X}",
-                        self.index, other, rip
-                    );
+                    machine.fail(format!(
+                        "CPU {} did something that AetherVM does not support ({other:?} at \
+                         0x{rip:X}).",
+                        self.index
+                    ));
                     false
                 }
             };
@@ -347,6 +368,27 @@ impl Vcpu {
             }
         }
         Ok(())
+    }
+
+    /// Finds out whether the CPU can go on.
+    fn look(&self, context: &WHV_VP_EXIT_CONTEXT, exits: u64) -> windows::core::Result<Doing> {
+        const NOT_STARTED: u64 = 1 << 0;
+        const HALTED: u64 = 1 << 1;
+        const TAKES_INTERRUPTS: u64 = 1 << 9;
+        const HIGHEST_PRIORITY: u64 = 15;
+        let activity = self.get_register(WHvRegisterInternalActivityState)?;
+        if activity & NOT_STARTED != 0 {
+            return Ok(Doing::NotStarted);
+        }
+        let is_open = context.Rflags & TAKES_INTERRUPTS != 0;
+        Ok(if activity & HALTED != 0 {
+            if is_open { Doing::Fine } else { Doing::Asleep }
+        } else if is_open && self.get_register(WHvX64RegisterCr8)? < HIGHEST_PRIORITY {
+            Doing::Fine
+        } else {
+            let base = context.Cs.Base;
+            Doing::Uninterruptible { page: base.wrapping_add(context.Rip) >> 12, exits }
+        })
     }
 
     /// Returns false if this is not one of the usual instructions.

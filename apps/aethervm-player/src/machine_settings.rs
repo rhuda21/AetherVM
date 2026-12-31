@@ -1,6 +1,7 @@
 //! The window with a virtual machine's settings, in sections. It also makes new machines. Nothing
 //! is changed before the user confirms.
 
+use crate::dialog;
 use crate::androids;
 use crate::disk_image;
 use crate::file_dialog;
@@ -1173,10 +1174,7 @@ fn carry_out(outcome: Outcome) {
                 close(window);
                 done.into_iter().for_each(|done| done(&folder));
             }
-            Err(text) => unsafe {
-                let text = HSTRING::from(text);
-                MessageBoxW(window, &text, w!("AetherVM"), MB_OK | MB_ICONWARNING);
-            },
+            Err(text) => dialog::show_error(window, &text),
         },
     }
 }

@@ -1,5 +1,6 @@
 //! The window in which the user changes the settings.
 
+use crate::dialog;
 use crate::androids;
 use crate::file_dialog;
 use crate::fluent::{self, Align, Canvas, Font, Look, RADIUS, Rect, Theme};
@@ -753,8 +754,7 @@ fn carry_out(window: HWND, outcome: Outcome) {
             });
             let Some((result, action, owner)) = result else { return };
             if let Err(e) = result {
-                let text = HSTRING::from(format!("The settings cannot be saved: {e}"));
-                unsafe { MessageBoxW(window, &text, w!("AetherVM"), MB_OK | MB_ICONWARNING) };
+                dialog::show_error(window, &format!("The settings cannot be saved.\n\n{e}"));
                 return;
             }
             action.filter(|_| restart).map(|action| (action, owner))

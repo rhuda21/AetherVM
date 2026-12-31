@@ -51,7 +51,7 @@ pub fn boot(image_dir: &Path, data_dir: &Path, cpu_count: u32) -> Result<(), Box
     println!("[AetherVM] Android log (userdebug images only): {}", logcat.display());
 
     // devkmsg=on lifts the rate limit that would otherwise drop most of init's log.
-    crate::run(vm, &kernel, Some(&initrd), "printk.devkmsg=on")
+    crate::run(&mut vm, &kernel, Some(&initrd), "printk.devkmsg=on").map(drop)
 }
 
 /// `androidboot.*` properties, plus the verified-boot digest that ships with the image.

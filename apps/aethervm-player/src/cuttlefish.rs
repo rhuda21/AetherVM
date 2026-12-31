@@ -9,6 +9,7 @@ use crate::androids;
 use crate::avb::{self, VbmetaDigest};
 use crate::clipboard;
 use crate::controls;
+use crate::crash::{self, Guest};
 use crate::disk_image::{self, Partition};
 use crate::gamepad;
 use crate::gpu;
@@ -19,7 +20,7 @@ use crate::settings::{self, Settings};
 use crate::system_files;
 use crate::translator;
 use crate::window::Window;
-use aethervm_core::VirtualMachine;
+use aethervm_core::{Exit, VirtualMachine};
 use aethervm_core::boot::with_bootconfig;
 use aethervm_core::devices::virtio_gpu::Display;
 use std::error::Error;
@@ -73,6 +74,7 @@ pub fn boot(image_dir: &Path, data_dir: &Path, options: Options) -> Result<(), B
 
     fs::create_dir_all(data_dir)?;
     let _lock = lock(data_dir)?;
+    crash::start_helper(Guest::Android, data_dir);
     let settings_file = data_dir.join(settings::FILE_NAME);
     let mut settings = Settings::load(&settings_file);
     settings.cores = options.cores.unwrap_or(settings.cores);
@@ -188,7 +190,12 @@ pub fn boot(image_dir: &Path, data_dir: &Path, options: Options) -> Result<(), B
     let vbmeta = avb::vbmeta_digest(image_dir)?;
     let config = bootconfig(vendor.bootconfig, &vbmeta, &settings, accelerated);
     let initrd = with_bootconfig(&ramdisks.concat(), &config);
-    crate::run(vm, kernel, Some(&initrd), vendor.cmdline)?;
+    vm.on_trouble(crash::teller(Guest::Android, data_dir, handle));
+    let exit = crate::run(&mut vm, kernel, Some(&initrd), vendor.cmdline)?;
+    crash::wait_for_answer();
+    if exit == Exit::Failed {
+        crash::end(Guest::Android, data_dir, handle, vm.failure().map(String::from));
+    }
     controls::leave()
 }
 

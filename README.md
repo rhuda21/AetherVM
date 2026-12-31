@@ -50,6 +50,7 @@ through the Windows Hypervisor Platform and emulates the devices itself.
 - Offers 3D acceleration
 - Has up to four network adapters, shared with Windows or bridged to your network
 - Changes discs and network connections while the machine runs
+- Tells you when a system crashes, gets stuck or cannot start, with its last message and its log
 
 ## Requirements
 
@@ -206,6 +207,8 @@ Every choice can also be made by hand.
 - **Screen:** Linux can follow the size of the window. The View menu decides whether a small picture is
   stretched. Ctrl+Alt+Enter switches to full screen.
 - **Taking out a disk** never deletes it. Its file stays in the machine's folder.
+- **Crashes:** a message appears when the system can no longer go on, or when AetherVM itself crashes.
+  You can start again from there. The same goes for Android.
 
 ### Network
 

@@ -1,6 +1,7 @@
 //! Carries out what the toolbar and the window ask of Android, over the debugging connection.
 
 use crate::adb::{self, Adb};
+use crate::crash;
 use crate::screenshot;
 use crate::settings::Settings;
 use crate::sharing;
@@ -124,7 +125,7 @@ pub fn leave() -> ! {
     if RESTART.load(Ordering::Relaxed) {
         start_again();
     }
-    std::process::exit(0)
+    crash::leave()
 }
 
 /// Starts another program like this one.
