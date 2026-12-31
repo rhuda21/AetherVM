@@ -185,7 +185,8 @@ and Android ID. Memory is what limits how many can run at once.
 
 ## Virtual machines for Linux and Windows
 
-Start `AetherVMManager.exe` and choose **New**. **Made for** under General picks fitting devices:
+Start `AetherVMManager.exe` and choose **New**. **Made for** under General picks fitting devices, and
+**Custom** leaves them all to you:
 
 | | Linux | Windows | Windows XP |
 |---|---|---|---|

@@ -104,7 +104,7 @@ const CARDS: [(Section, Control, char, &str, &str); 19] = [
         Control::Guest,
         '\u{E770}',
         "Made for",
-        "Sets the devices and the start to fit",
+        "Sets devices, unless it is Custom",
     ),
     (Section::System, Control::Memory, '\u{E964}', "Memory", "Taken from Windows while it runs"),
     (Section::System, Control::Cores, '\u{E950}', "Processor cores", "Shared with Windows"),
@@ -260,9 +260,11 @@ enum Guest {
     Linux,
     Windows,
     WindowsXp,
-    /// The user has chosen the devices one by one.
-    Other,
+    /// The user chooses the devices one by one.
+    Custom,
 }
+
+const GUESTS: [Guest; 4] = [Guest::Linux, Guest::Windows, Guest::WindowsXp, Guest::Custom];
 
 impl Guest {
     fn text(self) -> String {
@@ -270,7 +272,7 @@ impl Guest {
             Self::Linux => "Linux",
             Self::Windows => "Windows",
             Self::WindowsXp => "Windows XP",
-            Self::Other => "Own choice",
+            Self::Custom => "Custom",
         }
         .into()
     }
@@ -397,8 +399,11 @@ impl Page {
         with_current(&sizes, self.config.memory_mb)
     }
 
-    /// What the devices fit.
+    /// What the devices fit, unless the user wants to choose them.
     fn guest(&self) -> Guest {
+        if self.config.custom {
+            return Guest::Custom;
+        }
         let Config { start, disk_type, graphics, sound, .. } = self.config;
         // The first adapter counts even if it is off.
         let adapters = self.config.adapters.iter().enumerate();
@@ -411,7 +416,7 @@ impl Page {
                 && graphics != Graphics::Virtio
                 && !has_virtio
                 && sound != SoundCard::Virtio;
-            return if fits { Guest::WindowsXp } else { Guest::Other };
+            return if fits { Guest::WindowsXp } else { Guest::Custom };
         }
         match (disk_type, graphics) {
             (DiskType::Virtio, Graphics::Virtio) if !has_intel => Guest::Linux,
@@ -422,19 +427,17 @@ impl Page {
             {
                 Guest::Windows
             }
-            _ => Guest::Other,
+            _ => Guest::Custom,
         }
     }
 
-    fn guests(&self) -> Vec<Guest> {
-        with_current(&[Guest::Linux, Guest::Windows, Guest::WindowsXp], self.guest())
-    }
 
     /// Chooses the devices that a system has drivers for, and enough room for Windows.
     fn set_guest(&mut self, guest: Guest) {
         if guest == self.guest() {
             return;
         }
+        self.config.custom = guest == Guest::Custom;
         let most_memory = self.memory_sizes().into_iter().max().unwrap_or(0);
         let config = &mut self.config;
         match guest {
@@ -462,7 +465,7 @@ impl Page {
                 config.adapters.iter_mut().for_each(|it| it.card = NetworkCard::Pcnet);
                 config.sound = SoundCard::Usb;
             }
-            Guest::Other => {}
+            Guest::Custom => {} // Everything stays as it is.
         }
     }
 
@@ -567,7 +570,7 @@ impl Page {
             Control::BootOrder => {
                 list(self.boot_orders(), config.boot_order.clone(), |order| boot_order_text(&order))
             }
-            Control::Guest => list(self.guests(), self.guest(), Guest::text),
+            Control::Guest => list(GUESTS.to_vec(), self.guest(), Guest::text),
             Control::Graphics => {
                 list(GRAPHICS.map(|known| known.0).to_vec(), config.graphics, graphics_text)
             }
@@ -620,7 +623,7 @@ impl Page {
             Control::Cores => self.config.cores = self.core_counts()[line],
             Control::Start => self.set_start(STARTS[line].0),
             Control::BootOrder => self.config.boot_order = self.boot_orders().swap_remove(line),
-            Control::Guest => self.set_guest(self.guests()[line]),
+            Control::Guest => self.set_guest(GUESTS[line]),
             Control::Graphics => self.config.graphics = GRAPHICS[line].0,
             Control::DiskType => self.config.disk_type = self.disk_types()[line],
             Control::NetworkCard => {
@@ -1415,6 +1418,7 @@ mod tests {
             disk_type: DiskType::Sata,
             graphics: Graphics::Basic,
             screen: (1920, 1080),
+            custom: false,
             follow_window: false,
             stretch: true,
             disc: Some("C:\\a\\linux.iso".into()),
@@ -1447,7 +1451,7 @@ mod tests {
     #[test]
     fn one_choice_fits_everything_to_windows() {
         let mut page = page();
-        assert_eq!(page.lines(Control::Guest), (vec!["Linux".into(), "Windows".into(), "Windows XP".into()], 0));
+        assert_eq!(page.lines(Control::Guest), (["Linux", "Windows", "Windows XP", "Custom"].map(String::from).to_vec(), 0));
         pick(&mut page, Control::Guest, "Windows");
         let config = &page.config;
         assert_eq!((config.start, config.disk_type), (Start::Firmware, DiskType::Sata));
@@ -1463,7 +1467,7 @@ mod tests {
         pick(&mut page, Control::Graphics, "VMware (new)");
         assert_eq!(page.guest(), Guest::Windows);
         pick(&mut page, Control::Start, "Fast start");
-        assert_eq!(page.lines(Control::Guest).0, ["Linux", "Windows", "Windows XP", "Own choice"]);
+        assert_eq!(page.guest(), Guest::Custom);
         pick(&mut page, Control::Guest, "Linux");
         assert_eq!((page.guest(), page.config.start), (Guest::Linux, Start::Automatic));
 
@@ -1479,9 +1483,20 @@ mod tests {
         // The firmware knows no IDE disks.
         pick(&mut page, Control::Start, "Firmware");
         assert_eq!(page.config.disk_type, DiskType::Sata);
-        assert_eq!(page.guest(), Guest::Other);
+        assert_eq!(page.guest(), Guest::Custom);
         pick(&mut page, Control::NetworkCard, "Intel 82574L");
         assert_eq!(page.guest(), Guest::Windows);
+    }
+
+    #[test]
+    fn a_custom_machine_keeps_its_devices() {
+        let mut page = page();
+        pick(&mut page, Control::Guest, "Custom");
+        assert_eq!(page.config, Config { custom: true, ..Config::default() });
+        // It stays custom, even with the devices for Linux.
+        assert_eq!(page.guest(), Guest::Custom);
+        pick(&mut page, Control::Guest, "Linux");
+        assert_eq!(page.config, Config::default());
     }
 
     #[test]

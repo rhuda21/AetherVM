@@ -235,6 +235,8 @@ pub struct Config {
     pub screen: (u32, u32),
     /// Whether the screen gets the size of the window when the user changes that
     pub follow_window: bool,
+    /// Whether the user chooses the devices, whatever system they would fit.
+    pub custom: bool,
     /// Whether a picture smaller than the window is enlarged to fill it
     pub stretch: bool,
     /// The image of the CD or DVD in the drive
@@ -264,6 +266,7 @@ impl Default for Config {
             graphics: Graphics::Virtio,
             screen: (1280, 800),
             follow_window: true,
+            custom: false,
             stretch: true,
             disc: None,
             adapters: [
@@ -353,6 +356,7 @@ impl Config {
                     }
                 }
                 "follow_window" => config.follow_window = value != "off",
+                "custom" => config.custom = value == "on",
                 "stretch" => config.stretch = value != "off",
                 "disc" => config.disc = (!value.is_empty()).then(|| value.into()),
                 "sound" => sound = named(&SOUND_CARDS, value),
@@ -406,8 +410,9 @@ impl Config {
             );
         }
         let sound = name_of(&SOUND_CARDS, self.sound);
-        let switches = [self.has_disk, self.follow_window, self.stretch, self.gpu, self.opengl];
-        let [has_disk, follow, stretch, gpu, opengl] = switches.map(|on| if on { "on" } else { "off" });
+        let switches =
+            [self.has_disk, self.follow_window, self.stretch, self.gpu, self.opengl, self.custom];
+        let [has_disk, follow, stretch, gpu, opengl, custom] = switches.map(|on| if on { "on" } else { "off" });
         let newer = match self.newer_vmware {
             SvgaLevel::DirectX9 => "",
             SvgaLevel::SharedMemory => "newer_vmware = on\n",
@@ -416,7 +421,7 @@ impl Config {
         format!(
             "start = {start}\nboot_order = {order}\ncores = {cores}\nmemory_mb = {memory_mb}\n\
              disk = {has_disk}\ndisk_gb = {disk_gb}\ndisk_type = {disk_type}\ngraphics = {graphics}\n\
-             screen = {width}x{height}\nfollow_window = {follow}\nstretch = {stretch}\ndisc = {disc}\n\
+             screen = {width}x{height}\nfollow_window = {follow}\ncustom = {custom}\nstretch = {stretch}\ndisc = {disc}\n\
              {adapters}sound = {sound}\ngpu = {gpu}\nopengl = {opengl}\n{newer}"
         )
     }
@@ -798,6 +803,7 @@ mod tests {
             graphics: Graphics::Basic,
             screen: (1920, 1080),
             follow_window: false,
+            custom: true,
             stretch: false,
             disc: Some("C:\\My discs\\a=b.iso".into()),
             adapters: [
