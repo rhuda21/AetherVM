@@ -189,9 +189,12 @@ keeps the original's accounts and Android ID. Memory is what limits how many can
 ### Snapshots
 
 A snapshot keeps the disk and the settings of an Android or another virtual machine, so that you can go
-back later. Shut it down first, then choose **Snapshots** in its menu in the list. A snapshot is a
-complete copy, so it takes as much space as the disk really uses. Going back loses what changed since
-then, but the snapshot itself stays. What a running machine has in memory is not kept.
+back later. Shut it down first, then choose **Snapshots** in its menu in the list.
+
+Nothing is copied. The disk's file is frozen and moves to `layers`, and a new `disk.img` only takes what
+changes from then on. Going back is immediate and loses what changed since the last snapshot. Deleting a
+snapshot joins the files where that is possible, which takes longer the more has changed. What a running
+machine has in memory is not kept. Copying a machine makes one complete disk without snapshots.
 
 ## Virtual machines for Linux and Windows
 
@@ -291,7 +294,7 @@ cargo run --release -p aethervm-player -- images\vmlinuz-virt images\initramfs-v
 | `images/cuttlefish/data` | The main Android: its disk, `settings.txt`, `logcat.txt` and key layouts in `keys` |
 | `images/cuttlefish/androids/<n>` | Further Androids |
 | `images/machines/<n>` | One Linux or Windows machine: `machine.txt`, `disk.img`, `log.txt` |
-| `snapshots/<n>` in any of these folders | Its snapshots |
+| `snapshots` and `layers` in any of these folders | Its snapshots, and the frozen parts of its disk. `disk.img` is useless without `layers`. |
 
 To back up an Android or a machine, shut it down and copy its folder.
 

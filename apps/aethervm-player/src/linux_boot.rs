@@ -6,10 +6,9 @@
 use crate::ext4::Ext4;
 use crate::iso9660::Iso;
 use crate::volume::{self, Source, Volume};
+use aethervm_core::disk::Disk;
 use std::collections::HashMap;
-use std::fs::File;
 use std::io;
-use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -73,12 +72,7 @@ pub fn has_system(disk: &Path) -> bool {
 }
 
 fn open(image: &Path) -> io::Result<Source> {
-    const FILE_SHARE_READ: u32 = 1;
-    const FILE_SHARE_WRITE: u32 = 2;
-    let file = File::options()
-        .read(true)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-        .open(image)?;
+    let file = Disk::look_into(image)?;
     Ok(Source { file: Arc::new(file), start: 0 })
 }
 

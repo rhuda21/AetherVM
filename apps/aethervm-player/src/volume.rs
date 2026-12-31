@@ -1,8 +1,7 @@
 //! Reads files from guests' disks and discs.
 
-use std::fs::File;
+use aethervm_core::disk::Disk;
 use std::io;
-use std::os::windows::fs::FileExt;
 use std::sync::Arc;
 
 /// The most that is read of one file. Kernels and ramdisks are smaller.
@@ -20,7 +19,7 @@ pub trait Volume {
 /// The part of a file that holds a filesystem.
 #[derive(Clone)]
 pub struct Source {
-    pub file: Arc<File>,
+    pub file: Arc<Disk>,
     pub start: u64,
 }
 
@@ -34,17 +33,9 @@ impl Source {
         Ok(data)
     }
 
-    pub fn read_into(&self, offset: u64, mut data: &mut [u8]) -> io::Result<()> {
-        let mut at = self.start.checked_add(offset).ok_or_else(|| invalid("wrong position"))?;
-        while !data.is_empty() {
-            let count = self.file.seek_read(data, at)?;
-            if count == 0 {
-                return Err(io::ErrorKind::UnexpectedEof.into());
-            }
-            data = &mut data[count..];
-            at += count as u64;
-        }
-        Ok(())
+    pub fn read_into(&self, offset: u64, data: &mut [u8]) -> io::Result<()> {
+        let at = self.start.checked_add(offset).ok_or_else(|| invalid("wrong position"))?;
+        self.file.read_at(at, data)
     }
 }
 
@@ -146,7 +137,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("aethervm boot {}", std::process::id()));
         let check = |image: &[u8]| {
             std::fs::write(&path, image).unwrap();
-            let file = Arc::new(File::open(&path).unwrap());
+            let file = Arc::new(Disk::look_into(&path).unwrap());
             has_boot_partition(&Source { file, start: 0 })
         };
         assert!(!check(&image));

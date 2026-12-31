@@ -4,6 +4,8 @@
 use crate::disk_image;
 use crate::machines;
 use crate::settings;
+use crate::snapshots;
+use aethervm_core::disk::LAYERS_FOLDER;
 use std::fs::{self, File};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
@@ -117,7 +119,9 @@ pub fn create(image_dir: &Path, name: &str) -> io::Result<PathBuf> {
 pub fn lock(folder: &Path) -> io::Result<File> {
     let mut options = File::options();
     options.write(true).create(true).truncate(false).share_mode(0);
-    options.open(folder.join(LOCK_FILE))
+    let file = options.open(folder.join(LOCK_FILE))?;
+    snapshots::repair(folder)?;
+    Ok(file)
 }
 
 /// Does the same as `lock`, but gives the program that has it a moment to end.
@@ -139,7 +143,7 @@ pub fn is_locked(folder: &Path) -> bool {
     file.is_err_and(|e| e.raw_os_error() == Some(ERROR_SHARING_VIOLATION))
 }
 
-/// Copies an Android that does not run, under a new name. `progress` gets the share that is done,
+/// Copies an Android that does not run, without its snapshots, under a new name. `progress` gets the share that is done,
 /// and says whether to go on. An unfinished copy is removed.
 pub fn copy(
     image_dir: &Path,
@@ -157,21 +161,10 @@ pub fn copy_into(
     name: &str,
     progress: impl FnMut(f32) -> bool,
 ) -> io::Result<()> {
-    copy_with(parent, source, name, &[], progress)
-}
-
-/// Does the same, and takes `more` files along.
-pub fn copy_with(
-    parent: &Path,
-    source: &Path,
-    name: &str,
-    more: &[&str],
-    progress: impl FnMut(f32) -> bool,
-) -> io::Result<()> {
     let _source_lock = lock(source)?;
     let folder = create_folder(parent)?;
     let result = lock(&folder).and_then(|_lock| {
-        copy_files(source, &folder, more, progress)?;
+        copy_files(source, &folder, progress)?;
         rename(&folder, name)
     });
     if result.is_err() {
@@ -183,10 +176,9 @@ pub fn copy_with(
 fn copy_files(
     source: &Path,
     target: &Path,
-    more: &[&str],
     progress: impl FnMut(f32) -> bool,
 ) -> io::Result<()> {
-    for file in COPIED.iter().chain(more) {
+    for file in COPIED {
         if source.join(file).exists() {
             fs::copy(source.join(file), target.join(file))?;
         }
@@ -238,9 +230,15 @@ pub fn remove_unfinished_in(parent: &Path) {
     }
 }
 
-/// How much space an Android really takes, in bytes. Its disk looks larger than it is.
+/// How much space the disk of an Android really takes with all snapshots, in bytes.
 pub fn size(folder: &Path) -> u64 {
-    let path: Vec<u16> = folder.join(DISK).as_os_str().encode_wide().chain([0]).collect();
+    let layers = fs::read_dir(folder.join(LAYERS_FOLDER)).into_iter().flatten().flatten();
+    file_size(&folder.join(DISK)) + layers.map(|layer| file_size(&layer.path())).sum::<u64>()
+}
+
+/// How much space a file really takes. Disks look larger than they are.
+pub fn file_size(path: &Path) -> u64 {
+    let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
     let mut high = 0;
     let low = unsafe { GetCompressedFileSizeW(PCWSTR(path.as_ptr()), Some(&mut high)) };
     if low == u32::MAX { 0 } else { (high as u64) << 32 | low as u64 }

@@ -245,7 +245,12 @@ impl Page {
             VK_TAB | VK_RIGHT | VK_DOWN => 1,
             _ => return None,
         };
-        let controls = self.controls();
+        let mut controls = self.controls();
+        // The arrows go through the list. Tab leaves it, so that the choice stays.
+        if key == VK_TAB {
+            let chosen = self.chosen;
+            controls.retain(|control| !matches!(control, Control::Row(i) if *i != chosen));
+        }
         let now = controls.iter().position(|&control| control == self.focus).unwrap_or(0) as isize;
         self.focus = controls[(now + step).rem_euclid(controls.len() as isize) as usize];
         self.show_focus = true;
@@ -598,6 +603,14 @@ mod tests {
         assert!(page.control_at((above.x + 5.0, above.y + 5.0)).is_none());
         page.press_key(VK_DOWN, false);
         assert!(page.press_key(VK_RETURN, false) == Some(Control::Button(0)) && page.chosen == 8);
+        page.focus = Control::Row(4);
+        page.chosen = 4;
+        page.press_key(VK_TAB, false);
+        page.press_key(VK_TAB, false);
+        assert!(page.press_key(VK_RETURN, false) == Some(Control::Button(1)) && page.chosen == 4);
+        page.press_key(VK_TAB, true);
+        page.press_key(VK_TAB, true);
+        assert!(page.focus == Control::Row(4));
         page.scroll(-9);
         page.scroll(2);
         assert_eq!(page.first, 2);

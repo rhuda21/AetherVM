@@ -3,6 +3,7 @@ pub mod boot;
 mod clock;
 pub mod cpu;
 pub mod devices;
+pub mod disk;
 mod emulator;
 pub mod memory;
 mod machine;

@@ -11,7 +11,7 @@ use crate::machines::{self, Config, DiskType};
 use crate::manager::{bring_to_front, start_program, to_pixels, window_of};
 use crate::settings;
 use crate::settings_window;
-use crate::snapshots::{self, Order};
+use crate::snapshots;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -59,6 +59,8 @@ enum State {
     Running,
     /// Being copied; the percentage that is done
     Copying(u32),
+    /// The disk is joined after a snapshot was deleted; the percentage that is done
+    TidyingUp(u32),
     Deleting,
 }
 
@@ -116,7 +118,7 @@ impl Machine {
     }
 
     fn has_settings(&self) -> bool {
-        !matches!(self.state, State::Copying(_) | State::Deleting)
+        !matches!(self.state, State::Copying(_) | State::TidyingUp(_) | State::Deleting)
     }
 
     fn state_text(&self) -> String {
@@ -125,6 +127,7 @@ impl Machine {
             State::Starting => "Starting".into(),
             State::Running => "Running".into(),
             State::Copying(done) => format!("Copying, {done}%"),
+            State::TidyingUp(done) => format!("Tidying up, {done}%"),
             State::Deleting => "Deleting".into(),
         }
     }
@@ -561,6 +564,9 @@ impl Page {
     }
 }
 
+/// What a machine is after `snapshots::tidy`
+const TIDIED_UP: &str = "tidied up after its snapshot";
+
 /// Something that takes a while, done by another thread.
 struct Job {
     folder: PathBuf,
@@ -676,6 +682,9 @@ fn refresh() {
             .map(|(folder, name)| {
                 let job = manager.jobs.iter().find(|job| job.folder == folder);
                 let state = match job.map(|job| &job.copied) {
+                    Some(Some(done)) if job.is_some_and(|job| job.what == TIDIED_UP) => {
+                        State::TidyingUp(done.load(Ordering::Relaxed))
+                    }
                     Some(Some(done)) => State::Copying(done.load(Ordering::Relaxed)),
                     Some(None) => State::Deleting,
                     None if androids::is_locked(&folder) => {
@@ -809,25 +818,16 @@ fn act(home: PathBuf, machine: Machine, action: Action) -> std::result::Result<(
         }
         Action::Snapshots => {
             let window = MANAGER.with_borrow(|manager| manager.as_ref().map(|it| it.window));
-            let Some(order) = snapshots::choose(window.unwrap_or_default(), &folder, &name)? else {
-                return Ok(());
-            };
-            let what = match order {
-                Order::Take => "kept in a snapshot",
-                Order::GoBack(_) => "taken back to the snapshot",
-            };
-            let machine = folder.clone();
-            start_job(folder, Some(AtomicU32::new(0)), what, move |job| {
-                let progress = |done: f32| {
-                    let percent = (done * 100.0) as u32;
-                    job.copied.as_ref().unwrap().store(percent, Ordering::Relaxed);
-                    !STOP.load(Ordering::Relaxed)
-                };
-                match order {
-                    Order::Take => snapshots::take(&machine, progress),
-                    Order::GoBack(it) => snapshots::go_back(&machine, &it.folder, progress),
-                }
-            });
+            if snapshots::choose(window.unwrap_or_default(), &folder, &name)? {
+                let machine = folder.clone();
+                start_job(folder, Some(AtomicU32::new(0)), TIDIED_UP, move |job| {
+                    snapshots::tidy(&machine, |done| {
+                        let percent = (done * 100.0) as u32;
+                        job.copied.as_ref().unwrap().store(percent, Ordering::Relaxed);
+                        !STOP.load(Ordering::Relaxed)
+                    })
+                });
+            }
         }
         Action::Delete => {
             let text = "Its disk with everything on it, and its snapshots, are deleted for good. This \

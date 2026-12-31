@@ -1,13 +1,10 @@
 //! Builds raw disk images: GPT partition tables and Android sparse image extraction.
 
+use aethervm_core::disk::Disk;
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::os::windows::io::AsRawHandle;
-use windows::Win32::Foundation::{ERROR_MORE_DATA, HANDLE};
-use windows::Win32::System::IO::DeviceIoControl;
-use windows::Win32::System::Ioctl::{FILE_ALLOCATED_RANGE_BUFFER, FSCTL_QUERY_ALLOCATED_RANGES};
 
 const SECTOR: u64 = 512;
 const ALIGNMENT: u64 = 1024 * 1024;
@@ -36,12 +33,6 @@ pub fn create_blank(path: &Path, size: u64) -> io::Result<File> {
     let _ = Command::new("fsutil").args(["sparse", "setflag"]).arg(path).output();
     file.set_len(size)?;
     Ok(file)
-}
-
-/// Makes a disk larger. The new part is empty, and a system has to be told to use it.
-pub fn enlarge(path: &Path, size: u64) -> io::Result<()> {
-    let file = File::options().write(true).open(path)?;
-    if size > file.metadata()?.len() { file.set_len(size) } else { Ok(()) }
 }
 
 /// Writes a GPT disk holding `partitions`. An interrupted build never leaves `path` behind.
@@ -94,16 +85,16 @@ pub fn build_gpt_disk(path: &Path, partitions: &[Partition]) -> io::Result<()> {
     fs::rename(&partial, path)
 }
 
-/// Copies a disk without the parts that were never written. `progress` gets the share that is done,
+/// Copies a disk into one raw file, without the parts that were never written. `progress` gets the share that is done,
 /// and says whether to go on.
 pub fn copy_disk(
     source: &Path,
     target: &Path,
     mut progress: impl FnMut(f32) -> bool,
 ) -> io::Result<()> {
-    let mut source = File::open(source)?;
-    let size = source.metadata()?.len();
-    let ranges = written_ranges(&source, size)?;
+    let mut source = Disk::look_into(source)?;
+    let size = source.size();
+    let ranges = source.written_ranges()?;
     let total: u64 = ranges.iter().map(|(_, length)| length).sum();
     let mut target = create_blank(target, size)?;
     let mut buffer = vec![0; 4 << 20];
@@ -126,50 +117,11 @@ pub fn copy_disk(
     target.sync_all()
 }
 
-/// The parts of a file that take space on the host's disk, as start and length.
-fn written_ranges(file: &File, size: u64) -> io::Result<Vec<(u64, u64)>> {
-    let mut ranges = Vec::new();
-    let mut start = 0;
-    while start < size {
-        let rest = FILE_ALLOCATED_RANGE_BUFFER {
-            FileOffset: start as i64,
-            Length: (size - start) as i64,
-        };
-        let mut found = [FILE_ALLOCATED_RANGE_BUFFER::default(); 512];
-        let mut returned = 0;
-        let result = unsafe {
-            DeviceIoControl(
-                HANDLE(file.as_raw_handle()),
-                FSCTL_QUERY_ALLOCATED_RANGES,
-                Some(&rest as *const _ as *const _),
-                size_of_val(&rest) as u32,
-                Some(found.as_mut_ptr().cast()),
-                size_of_val(&found) as u32,
-                Some(&mut returned),
-                None,
-            )
-        };
-        let more = match result {
-            Ok(()) => false,
-            Err(e) if e.code() == ERROR_MORE_DATA.to_hresult() => true,
-            Err(e) => return Err(e.into()),
-        };
-        let count = returned as usize / size_of::<FILE_ALLOCATED_RANGE_BUFFER>();
-        for range in &found[..count] {
-            let (from, length) = (range.FileOffset as u64, range.Length as u64);
-            ranges.push((from, length.min(size - from)));
-            start = from + length;
-        }
-        if !more || count == 0 {
-            break;
-        }
-    }
-    Ok(ranges)
-}
-
-/// Overwrites the start of the partition called `name` on an existing GPT disk.
+/// Overwrites the start of the partition called `name` on an existing GPT disk. What is there
+/// already is not written again, as it would take space after a snapshot.
 pub fn write_partition(disk: &Path, name: &str, data: &[u8]) -> io::Result<()> {
-    let mut disk = File::options().read(true).write(true).open(disk)?;
+    let mut disk = Disk::open(disk, false)?;
+    const PART: usize = 64 << 10;
     let mut entries = vec![0; GPT_ENTRIES_BYTES];
     disk.seek(SeekFrom::Start(2 * SECTOR))?;
     disk.read_exact(&mut entries)?;
@@ -183,7 +135,17 @@ pub fn write_partition(disk: &Path, name: &str, data: &[u8]) -> io::Result<()> {
     if data.len() as u64 > (lba(40) + 1 - lba(32)) * SECTOR {
         return Err(invalid(&format!("the partition {name} is too small")));
     }
-    write_at(&mut disk, lba(32) * SECTOR, data)
+    let mut there = vec![0; PART];
+    for (i, part) in data.chunks(PART).enumerate() {
+        let at = lba(32) * SECTOR + (i * PART) as u64;
+        let there = &mut there[..part.len()];
+        disk.read_at(at, there)?;
+        if there != part {
+            disk.seek(SeekFrom::Start(at))?;
+            disk.write_all(part)?;
+        }
+    }
+    disk.sync_data()
 }
 
 fn gpt_header(lba: u64, other_lba: u64, entries_lba: u64, last_lba: u64, entries: &[u8]) -> Vec<u8> {

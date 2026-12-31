@@ -52,6 +52,7 @@ static MESSAGE: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 /// then if other threads are still drawing, and Windows writes a report of all the machine's memory,
 /// which can take a minute.
 pub fn leave() -> ! {
+    aethervm_core::disk::save_all();
     if let Ok(mut helper) = HELPER.try_lock()
         && let Some(helper) = helper.as_mut()
     {

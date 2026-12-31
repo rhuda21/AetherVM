@@ -1,9 +1,8 @@
 use super::virtio_pci::VirtioDevice;
 use super::virtqueue::{Descriptor, QUEUE_SIZE_MAX};
+use crate::disk::Disk;
 use crate::memory::GuestMemory;
-use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
-use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
 
 const SECTOR_SIZE: u64 = 512;
@@ -24,9 +23,9 @@ const S_OK: u8 = 0;
 const S_IOERR: u8 = 1;
 const S_UNSUPP: u8 = 2;
 
-/// virtio-blk device backed by a raw image file.
+/// virtio-blk device backed by an image file.
 pub struct VirtioBlk {
-    file: File,
+    file: Disk,
     capacity_sectors: u64,
     read_only: bool,
     id: [u8; ID_BYTES],
@@ -35,14 +34,8 @@ pub struct VirtioBlk {
 
 impl VirtioBlk {
     pub fn open(path: &Path, read_only: bool, serial: &str) -> std::io::Result<Self> {
-        // Let others read the image but not write it: two writers would corrupt the filesystem.
-        const FILE_SHARE_READ: u32 = 1;
-        let file = OpenOptions::new()
-            .read(true)
-            .write(!read_only)
-            .share_mode(FILE_SHARE_READ)
-            .open(path)?;
-        let len = file.metadata()?.len();
+        let file = Disk::open(path, read_only)?;
+        let len = file.size();
         let capacity_sectors = len / SECTOR_SIZE;
         if capacity_sectors == 0 {
             return Err(std::io::Error::new(

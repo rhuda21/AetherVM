@@ -492,8 +492,8 @@ pub fn free_name(home: &Path, wish: &str) -> String {
 
 /// How large a machine's disk is and what its file takes, in bytes, once there is one.
 pub fn disk_usage(folder: &Path) -> Option<(u64, u64)> {
-    let disk = folder.join(androids::DISK).metadata().ok()?;
-    Some((disk.len(), androids::size(folder)))
+    let size = aethervm_core::disk::size(&folder.join(androids::DISK)).ok()?;
+    Some((size, androids::size(folder)))
 }
 
 /// The disc images that were used last in any machine, the newest first. Those that are gone are

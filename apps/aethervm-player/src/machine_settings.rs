@@ -3,7 +3,6 @@
 
 use crate::dialog;
 use crate::androids;
-use crate::disk_image;
 use crate::file_dialog;
 use crate::fluent::{self, Align, Canvas, Font, Look, RADIUS, Rect, Theme};
 use crate::gpu;
@@ -1293,7 +1292,7 @@ fn save() -> std::result::Result<PathBuf, String> {
                     };
                     if config.disk_gb > old_config.disk_gb && state.page.disk.is_some() {
                         let size = (config.disk_gb as u64) << 30;
-                        let enlarged = disk_image::enlarge(&folder.join(androids::DISK), size);
+                        let enlarged = aethervm_core::disk::enlarge(&folder.join(androids::DISK), size);
                         enlarged.map_err(|e| format!("The disk cannot be enlarged: {e}"))?;
                     }
                     let saved = config.save(folder);

@@ -1,10 +1,9 @@
 //! A SATA or IDE hard disk in an image file. Every system has a driver for one, unlike for
 //! virtio-blk.
 
+use crate::disk::Disk;
 use crate::memory::GuestMemory;
-use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
-use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
 
 const SECTOR_SIZE: u64 = 512;
@@ -27,17 +26,14 @@ pub enum Answer {
 }
 
 pub struct HardDisk {
-    file: File,
+    file: Disk,
     sectors: u64,
 }
 
 impl HardDisk {
     pub fn open(path: &Path) -> io::Result<Self> {
-        // Let others read the image but not write it: two writers would corrupt the filesystem.
-        const FILE_SHARE_READ: u32 = 1;
-        let file =
-            OpenOptions::new().read(true).write(true).share_mode(FILE_SHARE_READ).open(path)?;
-        let size = file.metadata()?.len();
+        let file = Disk::open(path, false)?;
+        let size = file.size();
         let sectors = size / SECTOR_SIZE;
         if sectors == 0 {
             return Err(io::Error::new(ErrorKind::InvalidData, "the disk image is empty"));
