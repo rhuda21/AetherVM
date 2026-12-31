@@ -4,6 +4,7 @@
 //! Once each millisecond, a real one goes through lists in memory that tell what to send and to
 //! receive. As that is rarely anything new, this one looks less often and then catches up.
 
+use crate::clock;
 use super::pci::{ConfigSpace, Msi, PciDevice};
 use super::usb_mouse::{Stall, UsbDevice, UsbMouse, UsbMouseDevice};
 use super::usb_sound::UsbSound;
@@ -314,7 +315,7 @@ impl Uhci {
             self.next = None;
             self.status |= STATUS_HALTED;
         } else if self.next.is_none() {
-            let now = Instant::now();
+            let now = clock::now();
             self.next = Some(now);
             self.status &= !STATUS_HALTED;
             self.alarm.set(now + FRAME_TIME);
@@ -459,12 +460,12 @@ impl PciDevice for Uhci {
     fn poll(&mut self, mem: &GuestMemory) {
         if self.config.read_u16(COMMAND) & COMMAND_MASTER == 0 {
             if self.next.is_some() {
-                self.alarm.set(Instant::now() + QUIET_TIME);
+                self.alarm.set(clock::now() + QUIET_TIME);
             }
             return;
         }
         let Some(mut next) = self.next else { return };
-        let now = Instant::now();
+        let now = clock::now();
         let mut is_busy = false;
         for _ in 0..MOST_FRAMES {
             if next > now {

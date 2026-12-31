@@ -4,6 +4,7 @@
 //! It has two parts, each with its own ports: the mixer chip ("codec"), and the controller, which
 //! fetches samples from memory. There is no microphone, so recordings are silent.
 
+use crate::clock;
 use super::pci::{ConfigSpace, MORE_PORTS, Msi, PciDevice};
 use super::sound_output::{Output, Pace, STEP, amplify, weaker_by};
 use super::virtio_snd::Playback;
@@ -98,7 +99,7 @@ impl Stream {
             left: 0,
             tells: false,
             is_loaded: false,
-            pace: Pace::new(Instant::now()),
+            pace: Pace::new(clock::now()),
         }
     }
 
@@ -127,7 +128,7 @@ impl Stream {
             self.load(mem);
         }
         self.status &= !(STATUS_HALTED | STATUS_AT_LAST);
-        self.pace = Pace::new(Instant::now());
+        self.pace = Pace::new(clock::now());
     }
 
     /// Goes on by up to `count` samples, and has `move_samples` do so with each part.
@@ -320,7 +321,7 @@ impl Ac97 {
 
     /// Moves all samples that are due by now.
     fn advance(&mut self, mem: &GuestMemory) {
-        let now = Instant::now();
+        let now = clock::now();
         let gains = self.gains();
         let mut next: Option<Instant> = None;
         for index in 0..STREAMS {

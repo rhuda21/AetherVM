@@ -43,7 +43,11 @@ pub(super) const ERR_INVALID_PARAMETER: u32 = 0x1205;
 pub trait Display: Send {
     /// The size in pixels that the guest should give its screen. It may change at any time.
     fn size(&self) -> (u32, u32);
-    /// Hands over what to call after `size` has changed.
+    /// Whether the guest should see a monitor at all. That may change as well.
+    fn is_plugged(&self) -> bool {
+        true
+    }
+    /// Hands over what to call after `size` or `is_plugged` has changed.
     fn on_resize(&mut self, _announce: Box<dyn Fn() + Send + Sync>) {}
     /// Shows a new frame: tightly packed 32-bit pixels, bytes ordered blue, green, red, unused.
     fn present(&mut self, width: u32, height: u32, pixels: &[u8]);
@@ -193,7 +197,7 @@ pub struct VirtioGpu {
 
 impl VirtioGpu {
     pub fn new(display: Box<dyn Display>) -> Self {
-        let config = ScreenConfig::new(display.size(), 0);
+        let config = ScreenConfig::new(shown_size(&*display), 0);
         Self {
             display,
             resources: HashMap::new(),
@@ -208,7 +212,7 @@ impl VirtioGpu {
     /// Runs a control command. Returns the response type and any data following its header.
     fn execute(&mut self, mem: &GuestMemory, request: &Request) -> Result<(u32, Vec<u8>), u32> {
         match request.u32(0)? {
-            CMD_GET_DISPLAY_INFO => return Ok((RESP_OK_DISPLAY_INFO, display_info(self.display.size()))),
+            CMD_GET_DISPLAY_INFO => return Ok((RESP_OK_DISPLAY_INFO, display_info(shown_size(&*self.display)))),
             CMD_GET_EDID => return Ok((RESP_OK_EDID, monitor(&*self.display)?)),
             CMD_RESOURCE_CREATE_2D => self.create_resource(request)?,
             CMD_RESOURCE_UNREF => self.remove_resource(request.u32(24)?)?,
@@ -376,10 +380,15 @@ pub(super) fn monitor(display: &dyn Display) -> Result<Vec<u8>, u32> {
     Ok(answer)
 }
 
-/// Describes one enabled screen.
+/// The size of the monitor, or nothing if there is none.
+pub(super) fn shown_size(display: &dyn Display) -> (u32, u32) {
+    if display.is_plugged() { display.size() } else { (0, 0) }
+}
+
+/// Describes the only screen, which is on unless its size is 0.
 pub(super) fn display_info((width, height): (u32, u32)) -> Vec<u8> {
     let mut info = vec![0u8; MAX_SCANOUTS * 24];
-    for (i, value) in [0, 0, width, height, 1].into_iter().enumerate() {
+    for (i, value) in [0, 0, width, height, (width > 0) as u32].into_iter().enumerate() {
         info[i * 4..i * 4 + 4].copy_from_slice(&value.to_le_bytes());
     }
     info
@@ -416,7 +425,7 @@ impl VirtioDevice for VirtioGpu {
     }
 
     fn take_config_change(&mut self) -> bool {
-        self.config.update(self.display.size())
+        self.config.update(shown_size(&*self.display))
     }
 
     fn queue_count(&self) -> usize {
@@ -531,6 +540,26 @@ fn write_chain(mem: &GuestMemory, chain: &[Descriptor], mut data: &[u8]) -> u32 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_monitor_can_be_unplugged() {
+        struct Monitor(bool);
+        impl Display for Monitor {
+            fn size(&self) -> (u32, u32) {
+                (800, 600)
+            }
+            fn is_plugged(&self) -> bool {
+                self.0
+            }
+            fn present(&mut self, _: u32, _: u32, _: &[u8]) {}
+        }
+        let info = |plugged| display_info(shown_size(&Monitor(plugged)))[8..20].to_vec();
+        assert_eq!(info(true), [32, 3, 0, 0, 88, 2, 0, 0, 1, 0, 0, 0]);
+        assert_eq!(info(false), [0; 12]);
+        let mut config = ScreenConfig::new(shown_size(&Monitor(true)), 0);
+        assert!(config.update(shown_size(&Monitor(false))));
+        assert!(config.update(shown_size(&Monitor(true))));
+    }
 
     #[test]
     fn a_new_size_is_announced_once() {

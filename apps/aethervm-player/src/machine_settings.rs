@@ -9,7 +9,7 @@ use crate::fluent::{self, Align, Canvas, Font, Look, RADIUS, Rect, Theme};
 use crate::gpu;
 use crate::machine_screen::{WM_NEW_DISC, WM_NEW_NETWORK};
 use crate::machines::{
-    self, Adapter, Config, Connection, DISK_SIZES, DiskType, Graphics, MEMORY_SIZES, MOST_ADAPTERS,
+    self, AT_START, Adapter, AtStart, Config, Connection, DISK_SIZES, DiskType, Graphics, MEMORY_SIZES, MOST_ADAPTERS,
     SCREENS, SoundCard, Start,
 };
 use crate::manager::{to_pixels, window_of};
@@ -79,6 +79,7 @@ enum Control {
     Screen,
     Graphics,
     Follow,
+    AtStart,
     Gpu,
     OpenGl,
     Disc,
@@ -99,7 +100,7 @@ enum Control {
 }
 
 /// The cards with their section, icon, title and explanation.
-const CARDS: [(Section, Control, char, &str, &str); 20] = [
+const CARDS: [(Section, Control, char, &str, &str); 21] = [
     (Section::General, Control::Name, '\u{E8AC}', "Name", "Shown in the list and on its window"),
     (
         Section::General,
@@ -107,6 +108,13 @@ const CARDS: [(Section, Control, char, &str, &str); 20] = [
         '\u{E770}',
         "Made for",
         "Sets devices, unless it is Custom",
+    ),
+    (
+        Section::General,
+        Control::AtStart,
+        '\u{E7B3}',
+        "When it starts",
+        "It can run without a window or a screen",
     ),
     (Section::System, Control::Memory, '\u{E964}', "Memory", "Taken from Windows while it runs"),
     (Section::System, Control::Cores, '\u{E950}', "Processor cores", "Shared with Windows"),
@@ -321,6 +329,15 @@ fn graphics_text(card: Graphics) -> String {
 
 fn network_card_text(card: NetworkCard) -> String {
     NETWORK_CARDS.iter().find(|known| known.0 == card).map_or("", |known| known.1).into()
+}
+
+fn at_start_text(at_start: AtStart) -> String {
+    let text = match at_start {
+        AtStart::Window => "Show its window",
+        AtStart::Hidden => "Run without a window",
+        AtStart::Unplugged => "Unplug the screen",
+    };
+    text.into()
 }
 
 fn usb_text(version: Option<UsbVersion>) -> String {
@@ -607,6 +624,7 @@ impl Page {
                 list(self.boot_orders(), config.boot_order.clone(), |order| boot_order_text(&order))
             }
             Control::Usb => list(USB_VERSIONS.map(|known| known.0).to_vec(), config.usb, usb_text),
+            Control::AtStart => list(self.start_choices(), config.at_start, at_start_text),
             Control::Guest => list(GUESTS.to_vec(), self.guest(), Guest::text),
             Control::Graphics => {
                 list(GRAPHICS.map(|known| known.0).to_vec(), config.graphics, graphics_text)
@@ -661,6 +679,7 @@ impl Page {
             Control::Start => self.set_start(STARTS[line].0),
             Control::BootOrder => self.config.boot_order = self.boot_orders().swap_remove(line),
             Control::Usb => self.config.usb = USB_VERSIONS[line].0,
+            Control::AtStart => self.config.at_start = self.start_choices()[line],
             Control::Guest => self.set_guest(GUESTS[line]),
             Control::Graphics => self.config.graphics = GRAPHICS[line].0,
             Control::DiskType => self.config.disk_type = self.disk_types()[line],
@@ -705,6 +724,15 @@ impl Page {
     /// Only one graphics card can do no 3D at all.
     fn knows_3d(&self) -> bool {
         self.config.graphics != Graphics::Basic
+    }
+
+    fn start_choices(&self) -> Vec<AtStart> {
+        let possible = |choice: &AtStart| {
+            *choice != AtStart::Unplugged
+                || self.has_virtio_graphics()
+                || self.config.at_start == AtStart::Unplugged
+        };
+        AT_START.map(|known| known.0).into_iter().filter(possible).collect()
     }
 
     /// Whether everything for 3D is there. Only one graphics card needs a program for it.
@@ -1457,6 +1485,7 @@ mod tests {
             custom: false,
             follow_window: false,
             stretch: true,
+            at_start: AtStart::Window,
             disc: Some("C:\\a\\linux.iso".into()),
             adapters: [
                 Adapter {

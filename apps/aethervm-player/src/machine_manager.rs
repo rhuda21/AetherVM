@@ -11,6 +11,7 @@ use crate::machines::{self, Config, DiskType};
 use crate::manager::{bring_to_front, start_program, to_pixels, window_of};
 use crate::settings;
 use crate::settings_window;
+use crate::snapshots::{self, Order};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -78,6 +79,7 @@ enum Action {
     ShutDown,
     SwitchOff,
     Copy,
+    Snapshots,
     Delete,
 }
 
@@ -89,6 +91,7 @@ impl Action {
             Action::ShutDown => "Shut down",
             Action::SwitchOff => "Switch off at once",
             Action::Copy => "Copy",
+            Action::Snapshots => "Snapshots",
             Action::Delete => "Delete",
         }
     }
@@ -106,7 +109,7 @@ impl Machine {
 
     fn menu(&self) -> &'static [Action] {
         match self.state {
-            State::Stopped => &[Action::Copy, Action::Delete],
+            State::Stopped => &[Action::Copy, Action::Snapshots, Action::Delete],
             State::Running => &[Action::ShutDown, Action::SwitchOff],
             _ => &[],
         }
@@ -563,6 +566,8 @@ struct Job {
     folder: PathBuf,
     /// The percentage that is copied. `None` for a deletion
     copied: Option<AtomicU32>,
+    /// For an error: what it cannot be
+    what: &'static str,
     result: Mutex<Option<io::Result<()>>>,
 }
 
@@ -658,8 +663,7 @@ fn refresh() {
         let Some(manager) = manager else { return };
         manager.jobs.retain(|job| match job.result.lock().unwrap().take() {
             Some(Err(e)) => {
-                let what = if job.copied.is_some() { "copied" } else { "deleted completely" };
-                errors.push(format!("The virtual machine cannot be {what}: {e}"));
+                errors.push(format!("The virtual machine cannot be {}: {e}", job.what));
                 false
             }
             result => result.is_none(),
@@ -795,7 +799,7 @@ fn act(home: PathBuf, machine: Machine, action: Action) -> std::result::Result<(
         Action::Copy => {
             let copy_name = machines::free_name(&home, &format!("{name} copy"));
             let source = folder.clone();
-            start_job(folder, Some(AtomicU32::new(0)), move |job| {
+            start_job(folder, Some(AtomicU32::new(0)), "copied", move |job| {
                 androids::copy_into(&home, &source, &copy_name, |done| {
                     let percent = (done * 100.0) as u32;
                     job.copied.as_ref().unwrap().store(percent, Ordering::Relaxed);
@@ -803,12 +807,34 @@ fn act(home: PathBuf, machine: Machine, action: Action) -> std::result::Result<(
                 })
             });
         }
+        Action::Snapshots => {
+            let window = MANAGER.with_borrow(|manager| manager.as_ref().map(|it| it.window));
+            let Some(order) = snapshots::choose(window.unwrap_or_default(), &folder, &name)? else {
+                return Ok(());
+            };
+            let what = match order {
+                Order::Take => "kept in a snapshot",
+                Order::GoBack(_) => "taken back to the snapshot",
+            };
+            let machine = folder.clone();
+            start_job(folder, Some(AtomicU32::new(0)), what, move |job| {
+                let progress = |done: f32| {
+                    let percent = (done * 100.0) as u32;
+                    job.copied.as_ref().unwrap().store(percent, Ordering::Relaxed);
+                    !STOP.load(Ordering::Relaxed)
+                };
+                match order {
+                    Order::Take => snapshots::take(&machine, progress),
+                    Order::GoBack(it) => snapshots::go_back(&machine, &it.folder, progress),
+                }
+            });
+        }
         Action::Delete => {
-            let text = "Its disk with everything on it is deleted for good. This cannot be undone. \
-                        Disc images stay.";
+            let text = "Its disk with everything on it, and its snapshots, are deleted for good. This \
+                        cannot be undone. Disc images stay.";
             if ask(&format!("Delete {name}?"), text, "Delete") {
                 let target = folder.clone();
-                start_job(folder, None, move |_| machines::delete(&home, &target));
+                start_job(folder, None, "deleted completely", move |_| machines::delete(&home, &target));
             }
         }
     }
@@ -818,9 +844,10 @@ fn act(home: PathBuf, machine: Machine, action: Action) -> std::result::Result<(
 fn start_job(
     folder: PathBuf,
     copied: Option<AtomicU32>,
+    what: &'static str,
     work: impl FnOnce(&Job) -> io::Result<()> + Send + 'static,
 ) {
-    let job = Arc::new(Job { folder, copied, result: Mutex::default() });
+    let job = Arc::new(Job { folder, copied, what, result: Mutex::default() });
     MANAGER.with_borrow_mut(|manager| {
         manager.iter_mut().for_each(|manager| manager.jobs.push(Arc::clone(&job)));
     });
@@ -989,7 +1016,7 @@ mod tests {
         click(&mut page, Target::Row(1));
         assert_eq!(click(&mut page, Target::Main), Outcome::Do(Action::Start));
         click(&mut page, Target::More);
-        assert_eq!(click(&mut page, Target::Line(1)), Outcome::Do(Action::Delete));
+        assert_eq!(click(&mut page, Target::Line(2)), Outcome::Do(Action::Delete));
         for (section, ..) in SECTIONS {
             assert_eq!(click(&mut page, Target::Card(section)), Outcome::Settings(section));
         }
@@ -1076,7 +1103,7 @@ mod tests {
         assert_eq!(page.press_key(VK_RETURN, false), Outcome::Settings(Section::General));
         page.press_key(VK_TAB, false);
         assert_eq!(page.press_key(VK_RETURN, false), Outcome::Do(Action::Start));
-        for key in [VK_TAB, VK_RETURN, VK_DOWN] {
+        for key in [VK_TAB, VK_RETURN, VK_DOWN, VK_DOWN] {
             assert_eq!(page.press_key(key, false), Outcome::Nothing);
         }
         assert_eq!(page.press_key(VK_RETURN, false), Outcome::Do(Action::Delete));

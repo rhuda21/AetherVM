@@ -4,13 +4,14 @@
 //! Its registers are chosen by number with one port and reached with another. The numbered ones
 //! come in two groups, "CSR" for the network and "BCR" for the bus.
 
+use crate::clock;
 use super::pci::{ConfigSpace, Msi, PciDevice};
 use super::virtio_net::Cable;
 use crate::memory::GuestMemory;
 use crate::network::offload;
 use crate::wake::{Alarm, Waker};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const COMMAND: usize = 0x04;
 const COMMAND_PORTS: u16 = 1;
@@ -488,7 +489,7 @@ impl Pcnet {
             }
             if let Some(frame) = self.hand_over(frame, mem) {
                 self.waiting = Some(frame);
-                self.alarm.set(Instant::now() + WAIT);
+                self.alarm.set(clock::now() + WAIT);
                 break;
             }
         }

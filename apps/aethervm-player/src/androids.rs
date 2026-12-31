@@ -18,7 +18,7 @@ use windows::core::PCWSTR;
 pub const DISK: &str = "disk.img";
 const MAIN_FOLDER: &str = "data";
 const OTHERS_FOLDER: &str = "androids";
-const NAME_FILE: &str = "name.txt";
+pub const NAME_FILE: &str = "name.txt";
 const LOCK_FILE: &str = "lock";
 /// What a copy takes along besides the disk
 const COPIED: [&str; 3] = [settings::FILE_NAME, "sent files.txt", machines::CONFIG_FILE];
@@ -157,10 +157,21 @@ pub fn copy_into(
     name: &str,
     progress: impl FnMut(f32) -> bool,
 ) -> io::Result<()> {
+    copy_with(parent, source, name, &[], progress)
+}
+
+/// Does the same, and takes `more` files along.
+pub fn copy_with(
+    parent: &Path,
+    source: &Path,
+    name: &str,
+    more: &[&str],
+    progress: impl FnMut(f32) -> bool,
+) -> io::Result<()> {
     let _source_lock = lock(source)?;
     let folder = create_folder(parent)?;
     let result = lock(&folder).and_then(|_lock| {
-        copy_files(source, &folder, progress)?;
+        copy_files(source, &folder, more, progress)?;
         rename(&folder, name)
     });
     if result.is_err() {
@@ -172,9 +183,10 @@ pub fn copy_into(
 fn copy_files(
     source: &Path,
     target: &Path,
+    more: &[&str],
     progress: impl FnMut(f32) -> bool,
 ) -> io::Result<()> {
-    for file in COPIED {
+    for file in COPIED.iter().chain(more) {
         if source.join(file).exists() {
             fs::copy(source.join(file), target.join(file))?;
         }

@@ -1,6 +1,7 @@
+use crate::clock;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use windows::Win32::Foundation::SYSTEMTIME;
 use windows::Win32::System::SystemInformation::GetSystemTime;
 
@@ -46,7 +47,7 @@ struct TickerState {
 impl Ticker {
     /// Calls `tick` at the chosen speed until `stop`.
     pub fn run(&self, tick: impl Fn()) {
-        let mut next = Instant::now();
+        let mut next = clock::now();
         loop {
             let state = self.state.lock().unwrap();
             let is_idle = |state: &mut TickerState| state.period.is_none() && !state.stopped;
@@ -54,8 +55,8 @@ impl Ticker {
             let (false, Some(period)) = (state.stopped, state.period) else { return };
             drop(state);
             // Missed ticks are not made up for.
-            next = (next + period).max(Instant::now());
-            thread::sleep(next - Instant::now().min(next));
+            next = (next + period).max(clock::now());
+            thread::sleep(next - clock::now().min(next));
             tick();
         }
     }

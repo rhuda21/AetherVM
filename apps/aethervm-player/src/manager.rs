@@ -7,6 +7,7 @@ use crate::fluent::{self, Align, Canvas, Font, Look, RADIUS, Rect, Theme};
 use crate::name_box;
 use crate::settings::{self, Settings};
 use crate::settings_window;
+use crate::snapshots::{self, Order};
 use crate::toolbar::{self, Tool};
 use std::cell::RefCell;
 use std::ffi::OsStr;
@@ -73,6 +74,7 @@ enum Action {
     Settings,
     Rename,
     Copy,
+    Snapshots,
     Delete,
 }
 
@@ -103,8 +105,9 @@ impl Item {
             State::Stopped => {
                 let copy = (Action::Copy, '\u{E8C8}', "Copy");
                 let delete = (Action::Delete, '\u{E74D}', "Delete");
-                let mut menu = vec![settings, rename, copy, delete];
-                menu.truncate(if self.android.is_main { 3 } else { 4 });
+                let snapshots = (Action::Snapshots, '\u{E81C}', "Snapshots");
+                let mut menu = vec![settings, rename, copy, snapshots, delete];
+                menu.truncate(if self.android.is_main { 4 } else { 5 });
                 menu
             }
             State::Running => {
@@ -404,6 +407,8 @@ struct Job {
     folder: PathBuf,
     /// The percentage that is copied. `None` for a deletion
     copied: Option<AtomicU32>,
+    /// For an error: what it cannot be
+    what: &'static str,
     result: Mutex<Option<io::Result<()>>>,
 }
 
@@ -533,6 +538,8 @@ pub fn bring_to_front(window: HWND) {
     unsafe {
         if IsIconic(window).as_bool() {
             let _ = ShowWindow(window, SW_RESTORE);
+        } else if !IsWindowVisible(window).as_bool() {
+            let _ = ShowWindow(window, SW_SHOW); // It ran without a window.
         }
         let _ = SetForegroundWindow(window);
     }
@@ -577,10 +584,7 @@ fn refresh() {
         let Some(manager) = manager else { return };
         manager.jobs.retain(|job| match job.result.lock().unwrap().take() {
             Some(Err(e)) => {
-                errors.push(match job.copied {
-                    Some(_) => format!("The Android cannot be copied: {e}"),
-                    None => format!("The Android cannot be deleted completely: {e}"),
-                });
+                errors.push(format!("The Android cannot be {}: {e}", job.what));
                 false
             }
             result => result.is_none(),
@@ -715,7 +719,7 @@ fn act(
             let taken = others.iter().any(|android| android.name == first);
             let copy_name = if taken { copy_name } else { first };
             let source = folder.clone();
-            start_job(folder, Some(AtomicU32::new(0)), move |job| {
+            start_job(folder, Some(AtomicU32::new(0)), "copied", move |job| {
                 androids::copy(&image_dir, &source, &copy_name, |done| {
                     let percent = (done * 100.0) as u32;
                     job.copied.as_ref().unwrap().store(percent, Ordering::Relaxed);
@@ -723,12 +727,34 @@ fn act(
                 })
             });
         }
+        Action::Snapshots => {
+            let window = MANAGER.with_borrow(|manager| manager.as_ref().map(|it| it.window));
+            let Some(order) = snapshots::choose(window.unwrap_or_default(), &folder, &name)? else {
+                return Ok(());
+            };
+            let what = match order {
+                Order::Take => "kept in a snapshot",
+                Order::GoBack(_) => "taken back to the snapshot",
+            };
+            let machine = folder.clone();
+            start_job(folder, Some(AtomicU32::new(0)), what, move |job| {
+                let progress = |done: f32| {
+                    let percent = (done * 100.0) as u32;
+                    job.copied.as_ref().unwrap().store(percent, Ordering::Relaxed);
+                    !STOP.load(Ordering::Relaxed)
+                };
+                match order {
+                    Order::Take => snapshots::take(&machine, progress),
+                    Order::GoBack(it) => snapshots::go_back(&machine, &it.folder, progress),
+                }
+            });
+        }
         Action::Delete => {
-            let text = "Its apps, games, accounts and files are deleted for good. This cannot be \
-                        undone.";
+            let text = "Its apps, games, accounts, files and snapshots are deleted for good. This \
+                        cannot be undone.";
             if ask(&format!("Delete {name}?"), text, "Delete") {
                 let target = folder.clone();
-                start_job(folder, None, move |_| androids::delete(&image_dir, &target));
+                start_job(folder, None, "deleted completely", move |_| androids::delete(&image_dir, &target));
             }
         }
     }
@@ -738,9 +764,10 @@ fn act(
 fn start_job(
     folder: PathBuf,
     copied: Option<AtomicU32>,
+    what: &'static str,
     work: impl FnOnce(&Job) -> io::Result<()> + Send + 'static,
 ) {
-    let job = Arc::new(Job { folder, copied, result: Mutex::default() });
+    let job = Arc::new(Job { folder, copied, what, result: Mutex::default() });
     MANAGER.with_borrow_mut(|manager| {
         manager.iter_mut().for_each(|manager| manager.jobs.push(Arc::clone(&job)));
     });
@@ -942,7 +969,7 @@ mod tests {
         assert_eq!(click(&mut page, Target::New), Outcome::New);
 
         click(&mut page, Target::More(1));
-        assert_eq!(click(&mut page, Target::Line(3)), Outcome::Do(1, Action::Delete));
+        assert_eq!(click(&mut page, Target::Line(4)), Outcome::Do(1, Action::Delete));
         click(&mut page, Target::More(0));
         assert_eq!(click(&mut page, Target::Line(2)), Outcome::Do(0, Action::ShutDown));
         // Clicking elsewhere only closes the menu.

@@ -1,3 +1,4 @@
+use crate::clock;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -75,7 +76,7 @@ impl Alarm {
                     now = changed.wait(now).unwrap();
                     continue;
                 };
-                let left = time.saturating_duration_since(Instant::now());
+                let left = time.saturating_duration_since(clock::now());
                 if left.is_zero() {
                     now.time = None;
                     waker.wake();

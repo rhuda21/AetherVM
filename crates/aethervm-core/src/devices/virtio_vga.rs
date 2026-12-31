@@ -32,6 +32,10 @@ impl Display for SharedDisplay {
         self.0.lock().unwrap().size()
     }
 
+    fn is_plugged(&self) -> bool {
+        self.0.lock().unwrap().is_plugged()
+    }
+
     fn on_resize(&mut self, announce: Box<dyn Fn() + Send + Sync>) {
         self.0.lock().unwrap().on_resize(announce);
     }

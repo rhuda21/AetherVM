@@ -5,21 +5,23 @@ use crate::crash;
 use crate::dialog;
 use crate::androids;
 use crate::controls;
+use crate::cover::{self, Cover};
 use crate::file_dialog;
 use crate::fluent;
 use crate::gpu_view::{Area, CardView, GpuView};
 use crate::key_map::pc_key;
 use crate::machine_bar::{self, Action};
 use crate::machine_settings::{self, Section, Subject};
-use crate::machines::{self, Config, Graphics};
+use crate::machines::{self, AtStart, Config, Graphics};
 use crate::manager::{self, FOLDER_PROPERTY};
 use crate::rotation::Rotation;
 use crate::screenshot;
 use crate::settings::Settings;
-use crate::window::{fit, set_title};
+use crate::usb_menu;
+use crate::window::{fit, is_release, set_title};
 use aethervm_core::devices::cd_drive::DiscTray;
 use aethervm_core::devices::virtio_gpu::{CardScreen, Display, GpuScreen};
-use aethervm_core::Plug;
+use aethervm_core::{Pauser, Plug, UsbEvent, UsbId, UsbPort};
 use aethervm_core::devices::virtio_input::{Keyboard, Mouse, MouseButton};
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
@@ -64,6 +66,8 @@ const WM_DISC_EJECTED: u32 = WM_APP + 6;
 const WM_CARD_SCREEN: u32 = WM_APP + 8;
 /// `shows_card` or the size of its pictures has changed.
 const WM_SHOW_CARD: u32 = WM_APP + 9;
+/// Something happened to the USB device. It is in `usb_events`.
+const WM_USB: u32 = WM_APP + 10;
 const KEY_POWER: u16 = 116;
 
 /// The smallest and largest screen a machine is asked for, in pixels. Its monitor's description has
@@ -80,6 +84,9 @@ const NOTICE_TIME: u32 = 4000;
 const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_OVERLAPPEDWINDOW.0 | WS_CLIPCHILDREN.0);
 const FULL_SCREEN_STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_POPUP.0 | WS_CLIPCHILDREN.0);
 
+/// How large the pictures of the GPU screen are said to be before there is one
+const NO_PICTURE: (u32, u32) = (1, 1);
+
 #[derive(Default)]
 struct Picture {
     size: (u32, u32),
@@ -92,6 +99,8 @@ struct Shared {
     wanted: Mutex<(u32, u32)>,
     /// Whether that is the window's
     follow_window: AtomicBool,
+    /// Whether the machine has a monitor
+    is_plugged: AtomicBool,
     /// The drive whose disc can be changed while the machine runs
     tray: Option<DiscTray>,
     /// Tells the machine to look at `wanted`
@@ -107,8 +116,13 @@ struct Shared {
     /// See `Display::crop_gpu_screen`
     crop: Mutex<((u32, u32), (u32, u32))>,
     input: OnceLock<(Keyboard, Mouse)>,
+    pauser: OnceLock<Pauser>,
     /// The cables of the network adapters, with the numbers of these from 0
     plugs: OnceLock<Vec<(usize, Plug)>>,
+    /// Takes a USB device of this computer
+    usb_port: OnceLock<UsbPort>,
+    /// On their way to the window's thread
+    usb_events: Mutex<Vec<UsbEvent>>,
     folder: PathBuf,
 }
 
@@ -122,6 +136,17 @@ impl Shared {
     /// The size of the machine's screen as it is now
     fn size(&self) -> (u32, u32) {
         self.picture.lock().unwrap().size
+    }
+
+    /// Whether the machine has shown anything
+    fn has_picture(&self) -> bool {
+        self.shows_card.load(Ordering::Acquire)
+            || self.crop.lock().unwrap().0 != NO_PICTURE
+            || !self.picture.lock().unwrap().pixels.is_empty()
+    }
+
+    fn is_paused(&self) -> bool {
+        self.pauser.get().is_some_and(Pauser::is_paused)
     }
 }
 
@@ -138,9 +163,31 @@ impl Input {
         let _ = self.0.input.set((keyboard, mouse));
     }
 
+    /// Lets the menu pause the machine.
+    pub fn connect_pauser(&self, pauser: Pauser) {
+        let _ = self.0.pauser.set(pauser);
+    }
+
     /// Lets the settings move the cables of the network adapters, which come with their numbers.
     pub fn connect_network(&self, plugs: Vec<(usize, Plug)>) {
         let _ = self.0.plugs.set(plugs);
+    }
+
+    /// Lets the menu choose the USB device of the machine, which starts with this one. `window` is
+    /// the screen's.
+    pub fn connect_usb(&self, window: isize, port: UsbPort, device: Option<UsbId>) {
+        let shared = Arc::clone(&self.0);
+        port.on_event(Box::new(move |event| {
+            eprintln!("[AetherVM] USB device: {event:?}");
+            shared.usb_events.lock().unwrap().push(event);
+            let window = HWND(window as *mut _);
+            let _ = unsafe { PostMessageW(window, WM_USB, WPARAM(0), LPARAM(0)) };
+        }));
+        let _ = self.0.usb_port.set(port.clone());
+        if let Some(device) = device {
+            // The machine need not wait for it.
+            thread::spawn(move || usb_menu::connect(&port, device));
+        }
     }
 }
 
@@ -181,12 +228,14 @@ impl Screen {
     pub fn open(
         size: (u32, u32),
         follow_window: bool,
+        at_start: AtStart,
         folder: PathBuf,
         tray: Option<DiscTray>,
     ) -> Result<Self> {
         let shared = Arc::new(Shared {
             wanted: Mutex::new(size),
             follow_window: AtomicBool::new(follow_window),
+            is_plugged: AtomicBool::new(at_start != AtStart::Unplugged),
             tray,
             announce: OnceLock::new(),
             picture: Mutex::new(Picture { size, pixels: Vec::new() }),
@@ -194,14 +243,17 @@ impl Screen {
             card_screen: Mutex::default(),
             shows_card: AtomicBool::new(false),
             covers_gpu: AtomicBool::new(false),
-            crop: Mutex::new(((1, 1), (1, 1))),
+            crop: Mutex::new((NO_PICTURE, NO_PICTURE)),
             input: OnceLock::new(),
+            pauser: OnceLock::new(),
             plugs: OnceLock::new(),
+            usb_port: OnceLock::new(),
+            usb_events: Mutex::default(),
             folder,
         });
         let (sender, receiver) = mpsc::channel();
         let for_window = Arc::clone(&shared);
-        thread::spawn(move || match create(for_window) {
+        thread::spawn(move || match create(for_window, at_start != AtStart::Hidden) {
             Ok(window) => {
                 let _ = sender.send(Ok(window.0 as isize));
                 let mut message = MSG::default();
@@ -246,6 +298,10 @@ impl Display for Screen {
         *self.shared.wanted.lock().unwrap()
     }
 
+    fn is_plugged(&self) -> bool {
+        self.shared.is_plugged.load(Ordering::Relaxed)
+    }
+
     fn on_resize(&mut self, announce: Box<dyn Fn() + Send + Sync>) {
         let _ = self.shared.announce.set(announce);
     }
@@ -253,11 +309,12 @@ impl Display for Screen {
     fn present(&mut self, width: u32, height: u32, pixels: &[u8]) {
         let mut picture = self.shared.picture.lock().unwrap();
         let before = std::mem::replace(&mut picture.size, (width, height));
+        let is_first = picture.pixels.is_empty();
         picture.pixels.clear();
         picture.pixels.extend_from_slice(pixels);
         drop(picture);
         let window = HWND(self.window as *mut _);
-        if before != (width, height) {
+        if is_first || before != (width, height) {
             announce_size(window);
         }
         let _ = unsafe { InvalidateRect(window, None, false) };
@@ -326,7 +383,7 @@ impl Display for Screen {
     }
 }
 
-fn create(shared: Arc<Shared>) -> Result<HWND> {
+fn create(shared: Arc<Shared>, visible: bool) -> Result<HWND> {
     STRETCH.set(Config::load(&shared.folder).stretch);
     unsafe {
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -370,12 +427,16 @@ fn create(shared: Arc<Shared>) -> Result<HWND> {
         set_title(window, &shared.folder, "");
         SetPropW(window, FOLDER_PROPERTY, androids::mark(&shared.folder))?;
         BAR.set(machine_bar::create(window, bar_state, act)?);
+        cover::create(window)?;
         place_bar(window);
         KNOWN_SIZE.set(client_size(window));
         FITTED_SIZE.set(shared.size());
+        update_cover(window, &shared);
         SHARED.set(Some(shared));
         fluent::colour_title_bar(window);
-        let _ = ShowWindow(window, SW_SHOW);
+        if visible {
+            let _ = ShowWindow(window, SW_SHOW);
+        }
         Ok(window)
     }
 }
@@ -408,8 +469,34 @@ fn place_bar(window: HWND) {
 /// Gives the bar and the picture their places in the window.
 fn lay_out(window: HWND, shared: &Shared) {
     place_bar(window);
+    update_cover(window, shared);
     place_gpu_view(window, shared);
     let _ = unsafe { InvalidateRect(window, None, false) };
+}
+
+/// Covers the picture while there is none.
+fn update_cover(window: HWND, shared: &Shared) {
+    let mut client = RECT::default();
+    let _ = unsafe { GetClientRect(window, &mut client) };
+    let bar = bar_height(window);
+    cover::place(0, bar, client.right, client.bottom - bar);
+    let name = || androids::title(&shared.folder);
+    cover::show(if !shared.is_plugged.load(Ordering::Relaxed) {
+        Some(Cover::Unplugged { name: name() })
+    } else if !shared.has_picture() {
+        Some(Cover::Starting { name: name(), line: "Starting...".into(), expected: None })
+    } else {
+        None
+    });
+}
+
+/// Lets the machine have a monitor, or not.
+fn plug_screen(window: HWND, shared: &Shared, plugged: bool) {
+    shared.is_plugged.store(plugged, Ordering::Relaxed);
+    if let Some(announce) = shared.announce.get() {
+        announce();
+    }
+    lay_out(window, shared);
 }
 
 fn toggle_full_screen(window: HWND, shared: &Shared) {
@@ -466,6 +553,7 @@ fn use_original_size(window: HWND, shared: &Shared) {
 /// Gives the window the size of the machine's new screen, so that each of its pixels gets one of
 /// the monitor's.
 fn follow_machine(window: HWND, shared: &Shared) {
+    update_cover(window, shared);
     let screen = shared.size();
     if screen == FITTED_SIZE.get() && !FIT_LATER.get() {
         return;
@@ -536,12 +624,15 @@ fn bar_state() -> machine_bar::State {
     let config = Config::load(&shared.folder);
     let disc = match &shared.tray {
         Some(tray) => tray.disc(),
-        None => config.disc,
+        None => config.disc.clone(),
     };
     machine_bar::State {
+        is_paused: shared.is_paused(),
+        usb: Some(usb_menu::state(&config, shared.usb_port.get())),
         full_screen: FULL_SCREEN.get().is_some(),
         can_follow: config.graphics == Graphics::Virtio,
         stretches: STRETCH.get(),
+        is_unplugged: !shared.is_plugged.load(Ordering::Relaxed),
         follows_window: shared.follow_window.load(Ordering::Relaxed),
         disc: disc.map(|disc| machine_settings::disc_text(Some(&disc))),
         changes_disc_now: shared.tray.is_some(),
@@ -567,6 +658,10 @@ fn act(action: Action) {
             let folder = Settings::default().screenshots_folder();
             let saved = take_screenshot(window, &shared, &folder);
             saved.map(|name| tell(window, &shared, &format!("Saved {name} in {}", folder.display())))
+        }
+        Action::Pause => {
+            pause(window, &shared, !shared.is_paused());
+            Ok(())
         }
         Action::Restart => {
             let title = format!("Restart {name} at once?");
@@ -612,6 +707,18 @@ fn act(action: Action) {
             let _ = unsafe { InvalidateRect(window, None, false) };
             change_config(&shared, |config| config.stretch = stretch)
         }
+        Action::Unplug => {
+            plug_screen(window, &shared, !shared.is_plugged.load(Ordering::Relaxed));
+            Ok(())
+        }
+        // The list of machines can show it again.
+        Action::Hide => match manager::start_program(&["--machines".as_ref()]) {
+            Ok(()) => {
+                let _ = unsafe { ShowWindow(window, SW_HIDE) };
+                Ok(())
+            }
+            Err(e) => Err(format!("The list of machines, which can show it again, does not start: {e}")),
+        },
         Action::Keys(keys) => {
             if let Some((keyboard, _)) = shared.input.get() {
                 keys.iter().for_each(|&key| keyboard.key(key, true));
@@ -628,9 +735,70 @@ fn act(action: Action) {
             shared.tray.iter().for_each(DiscTray::eject);
             change_config(&shared, |config| config.disc = None)
         }
+        Action::Usb(id) => switch_usb(window, &shared, &name, id),
+        Action::UsbHelp => {
+            usb_menu::offer_program(window);
+            Ok(())
+        }
     };
     if let Err(text) = result {
         dialog::show_error(window, &text);
+    }
+}
+
+/// Connects a USB device of this computer, or disconnects it if the machine has it already.
+fn switch_usb(
+    window: HWND,
+    shared: &Shared,
+    machine: &str,
+    id: UsbId,
+) -> std::result::Result<(), String> {
+    let port = shared.usb_port.get();
+    let connected = port.and_then(UsbPort::device).filter(|device| device.1);
+    let old = match port {
+        Some(port) => port.device().map(|device| device.0),
+        None => Config::load(&shared.folder).usb_device,
+    };
+    let new = (old != Some(id)).then_some(id);
+    // There is only one port, so the old one has to go in any case.
+    if connected.is_some_and(|(old, _)| !usb_menu::may_remove(window, machine, old))
+        || new.is_some() && !usb_menu::allow(window, machine, id)?
+    {
+        return Ok(());
+    }
+    if let Some(port) = port {
+        port.choose(new);
+        if new.is_none() {
+            tell(window, shared, &format!("{} is disconnected", usb_menu::name(id)));
+        }
+    }
+    change_config(shared, |config| config.usb_device = new)
+}
+
+/// Tells what happened to the USB device.
+fn show_usb_events(window: HWND, shared: &Shared) {
+    let events = std::mem::take(&mut *shared.usb_events.lock().unwrap());
+    for event in events {
+        match event {
+            UsbEvent::Connected(id) => {
+                tell(window, shared, &format!("{} is connected", usb_menu::name(id)));
+            }
+            UsbEvent::Lost(id) => {
+                tell(window, shared, &format!("{} was unplugged", usb_menu::name(id)));
+            }
+            UsbEvent::Waiting(id, reason) => {
+                let title = format!("{} cannot be connected yet", usb_menu::name(id));
+                let text = format!("The reason: {reason}.\n\nThe machine gets it once that works.");
+                dialog::show_info(window, &title, &text);
+            }
+        }
+    }
+}
+
+fn pause(window: HWND, shared: &Shared, paused: bool) {
+    if let Some(pauser) = shared.pauser.get() {
+        pauser.set(paused);
+        show_state(window, shared);
     }
 }
 
@@ -730,7 +898,13 @@ fn tell(window: HWND, shared: &Shared, text: &str) {
 
 fn show_state(window: HWND, shared: &Shared) {
     let _ = unsafe { KillTimer(window, NOTICE_TIMER) };
-    let state = if CLOSING.get() { "Shutting down... Close again to switch it off" } else { "" };
+    let state = if CLOSING.get() {
+        "Shutting down... Close again to switch it off"
+    } else if shared.is_paused() {
+        "Paused"
+    } else {
+        ""
+    };
     set_title(window, &shared.folder, state);
 }
 
@@ -849,6 +1023,7 @@ fn create_gpu_view(window: HWND, shared: &Shared) -> bool {
     match GpuView::new(window, screen, Area { x, y, width, height }, Rotation::None) {
         Ok(view) => {
             GPU_VIEW.set(Some(view));
+            place_gpu_view(window, shared);
             true
         }
         Err(e) => {
@@ -877,7 +1052,7 @@ fn place_card_view(window: HWND, shared: &Shared) {
     let size = shared.size();
     CARD_VIEW.with_borrow(|view| {
         let Some(view) = view else { return };
-        if !shared.shows_card.load(Ordering::Acquire) {
+        if !shared.shows_card.load(Ordering::Acquire) || cover::is_shown() {
             let _ = view.hide();
         } else if let Some((x, y, width, height)) = placement(window, size) {
             let _ = view.show(Area { x, y, width, height }, size);
@@ -891,7 +1066,7 @@ fn place_gpu_view(window: HWND, shared: &Shared) {
     let (picture, visible) = *shared.crop.lock().unwrap();
     GPU_VIEW.with_borrow_mut(|view| {
         if let Some(view) = view {
-            if shared.covers_gpu.load(Ordering::Acquire) {
+            if shared.covers_gpu.load(Ordering::Acquire) || cover::is_shown() {
                 let _ = view.hide();
                 return;
             }
@@ -903,6 +1078,7 @@ fn place_gpu_view(window: HWND, shared: &Shared) {
 
 /// Shuts the machine down like its power button, or switches it off the second time.
 fn close(window: HWND, shared: &Shared) {
+    pause(window, shared, false); // Otherwise it could not hear of this.
     let on_gpu = GPU_VIEW.with_borrow(Option::is_some);
     let on_card = shared.shows_card.load(Ordering::Acquire);
     let has_started = on_gpu || on_card || !shared.picture.lock().unwrap().pixels.is_empty();
@@ -944,6 +1120,7 @@ extern "system" fn screen_proc(window: HWND, message: u32, w: WPARAM, l: LPARAM)
                 }
             }
             WM_NEW_DISC => use_new_disc(window, &shared),
+            WM_USB => show_usb_events(window, &shared),
             WM_NEW_NETWORK => use_new_network(window, &shared),
             // Unless another disc is in the drive already. Its settings are not worth a message.
             WM_DISC_EJECTED if shared.tray.as_ref().is_some_and(|tray| tray.disc().is_none()) => {
@@ -956,7 +1133,10 @@ extern "system" fn screen_proc(window: HWND, message: u32, w: WPARAM, l: LPARAM)
                 IN_USERS_HAND.set(false);
                 announce_size(window);
             }
-            WM_CROP => place_gpu_view(window, &shared),
+            WM_CROP => {
+                update_cover(window, &shared);
+                place_gpu_view(window, &shared);
+            }
             WM_TIMER if w.0 == RESIZE_TIMER => resize_machine(window, &shared),
             WM_TIMER if w.0 == NOTICE_TIMER => show_state(window, &shared),
             WM_KEYDOWN | WM_SYSKEYDOWN if is_full_screen_key(w, l) => {
@@ -965,6 +1145,7 @@ extern "system" fn screen_proc(window: HWND, message: u32, w: WPARAM, l: LPARAM)
             WM_GPU_SCREEN => return LRESULT(create_gpu_view(window, &shared) as isize),
             WM_CARD_SCREEN => return LRESULT(create_card_view(window, &shared) as isize),
             WM_SHOW_CARD => {
+                update_cover(window, &shared);
                 place_card_view(window, &shared);
                 let _ = InvalidateRect(window, None, false);
             }
@@ -980,6 +1161,7 @@ extern "system" fn screen_proc(window: HWND, message: u32, w: WPARAM, l: LPARAM)
                 let handled = shared
                     .input
                     .get()
+                    .filter(|_| !shared.is_paused() || is_release(message))
                     .is_some_and(|(keys, mouse)| {
                         use_keyboard(keys, message, w, l) || use_mouse(window, mouse, &shared, message, w, l)
                     });

@@ -7,7 +7,6 @@
 use crate::androids;
 use crate::controls;
 use crate::crash::{self, Guest};
-use crate::dialog;
 use crate::disk_image;
 use crate::gpu;
 use crate::linux_boot::{self, Linux};
@@ -22,8 +21,6 @@ use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::thread;
-use windows::Win32::Foundation::HWND;
 
 const MACHINES_FOLDER: &str = "machines";
 pub const CONFIG_FILE: &str = "machine.txt";
@@ -47,7 +44,7 @@ const NETWORK_ROMS: [(NetworkCard, &str); 3] = [
     (NetworkCard::Pcnet, "efi-pcnet.rom"),
 ];
 /// The settings of a machine's own firmware
-const OWN_FIRMWARE_SETTINGS: &str = "firmware settings.fd";
+pub const OWN_FIRMWARE_SETTINGS: &str = "firmware settings.fd";
 /// Lists the discs that were used last, beside the machines.
 const DISCS_FILE: &str = "discs.txt";
 const MOST_DISCS: usize = 6;
@@ -78,6 +75,22 @@ pub enum Start {
     /// Like an older PC
     Bios,
 }
+
+/// What there is to see of a machine when it starts
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AtStart {
+    Window,
+    /// It runs without a window until the user wants to see it.
+    Hidden,
+    /// It has no monitor until the user plugs one in. Only the Virtio graphics card can tell that.
+    Unplugged,
+}
+
+pub const AT_START: [(AtStart, &str); 3] = [
+    (AtStart::Window, "window"),
+    (AtStart::Hidden, "hidden"),
+    (AtStart::Unplugged, "unplugged"),
+];
 
 impl Start {
     const NAMES: [(Self, &str); 4] = [
@@ -250,6 +263,8 @@ pub struct Config {
     pub screen: (u32, u32),
     /// Whether the screen gets the size of the window when the user changes that
     pub follow_window: bool,
+    /// What there is to see when it starts
+    pub at_start: AtStart,
     /// Whether the user chooses the devices, whatever system they would fit.
     pub custom: bool,
     /// Whether a picture smaller than the window is enlarged to fill it
@@ -260,7 +275,7 @@ pub struct Config {
     pub sound: SoundCard,
     /// The USB controller, unless the one that fits the way to start is fine
     pub usb: Option<UsbVersion>,
-    /// A USB device of this computer that the machine gets. Only the file can choose it so far.
+    /// A USB device of this computer that the machine gets
     pub usb_device: Option<UsbId>,
     /// Whether Linux may draw on this computer's graphics card
     pub gpu: bool,
@@ -287,6 +302,7 @@ impl Default for Config {
             follow_window: true,
             custom: false,
             stretch: true,
+            at_start: AtStart::Window,
             disc: None,
             adapters: [
                 Adapter { connection: Connection::Shared, ..Adapter::NONE },
@@ -378,6 +394,7 @@ impl Config {
                 }
                 "follow_window" => config.follow_window = value != "off",
                 "custom" => config.custom = value == "on",
+                "at_start" => config.at_start = named(&AT_START, value).unwrap_or(config.at_start),
                 "stretch" => config.stretch = value != "off",
                 "disc" => config.disc = (!value.is_empty()).then(|| value.into()),
                 "sound" => sound = named(&SOUND_CARDS, value),
@@ -434,6 +451,7 @@ impl Config {
         }
         let sound = name_of(&SOUND_CARDS, self.sound);
         let usb = name_of(&USB_VERSIONS, self.usb);
+        let at_start = name_of(&AT_START, self.at_start);
         let switches =
             [self.has_disk, self.follow_window, self.stretch, self.gpu, self.opengl, self.custom];
         let [has_disk, follow, stretch, gpu, opengl, custom] = switches.map(|on| if on { "on" } else { "off" });
@@ -446,7 +464,7 @@ impl Config {
         format!(
             "start = {start}\nboot_order = {order}\ncores = {cores}\nmemory_mb = {memory_mb}\n\
              disk = {has_disk}\ndisk_gb = {disk_gb}\ndisk_type = {disk_type}\ngraphics = {graphics}\n\
-             screen = {width}x{height}\nfollow_window = {follow}\ncustom = {custom}\nstretch = {stretch}\ndisc = {disc}\n\
+             screen = {width}x{height}\nfollow_window = {follow}\ncustom = {custom}\nstretch = {stretch}\nat_start = {at_start}\ndisc = {disc}\n\
              {adapters}sound = {sound}\nusb = {usb}\ngpu = {gpu}\nopengl = {opengl}\n{usb_device}{newer}"
         )
     }
@@ -594,7 +612,11 @@ pub fn run(folder: &Path) -> Result<(), Box<dyn Error>> {
     }
     // Only the Virtio graphics card can be told another size.
     let follows = config.follow_window && config.graphics == Graphics::Virtio;
-    let screen = Screen::open(config.screen, follows, folder.into(), tray)?;
+    let at_start = match config.at_start {
+        AtStart::Unplugged if config.graphics != Graphics::Virtio => AtStart::Window,
+        at_start => at_start,
+    };
+    let screen = Screen::open(config.screen, follows, at_start, folder.into(), tray)?;
     let input = screen.input();
     let window = screen.handle();
     vm.on_trouble(crash::teller(Guest::Machine, folder, window));
@@ -619,17 +641,18 @@ pub fn run(folder: &Path) -> Result<(), Box<dyn Error>> {
     if let Some(version) = config.usb {
         vm.use_usb_version(version);
     }
-    if let Some(id) = config.usb_device
-        && let Err(e) = vm.use_real_usb_device(id)
-    {
-        eprintln!("[AetherVM] No USB device: {e}");
-        let text = format!("The machine runs without it: {e}.");
-        // The machine need not wait until this is read.
-        thread::spawn(move || {
-            dialog::show_info(HWND::default(), "The USB device cannot be connected", &text)
-        });
+    if config.usb_device.is_some() {
+        vm.need_usb_port();
     }
     input.connect(vm.attach_keyboard(), vm.attach_mouse());
+    input.connect_pauser(vm.pauser());
+    match vm.usb_port() {
+        Some(port) => input.connect_usb(window, port, config.usb_device),
+        None if config.usb_device.is_some() => {
+            eprintln!("[AetherVM] No USB device: that needs the USB version 3.0")
+        }
+        None => {}
+    }
     if config.start != Start::Bios {
         vm.attach_rng(); // Old systems have no driver for it.
     }
@@ -852,6 +875,7 @@ mod tests {
             follow_window: false,
             custom: true,
             stretch: false,
+            at_start: AtStart::Hidden,
             disc: Some("C:\\My discs\\a=b.iso".into()),
             adapters: [
                 Adapter {

@@ -17,6 +17,10 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, Result, w};
 
 const CLASS: PCWSTR = w!("AetherVM dialog");
+/// The height of a line in a list, and how many are seen at once
+const ROW_HEIGHT: f32 = 44.0;
+const MOST_ROWS: usize = 6;
+const LIST_GAP: f32 = 12.0;
 const LINK: &str = "Show the log";
 
 // In units of 1/96 inch
@@ -120,10 +124,16 @@ fn shorten(text: &str) -> String {
 enum Control {
     Button(usize),
     Link,
+    Row(usize),
 }
 
 struct Page {
     dialog: Dialog,
+    /// A list to choose from, each line with a remark
+    rows: Vec<(String, String)>,
+    chosen: usize,
+    /// The first line that is seen
+    first: usize,
     title_height: f32,
     text_height: f32,
     hovered: Option<Control>,
@@ -133,7 +143,7 @@ struct Page {
 }
 
 impl Page {
-    fn new(mut dialog: Dialog) -> Result<Self> {
+    fn new(mut dialog: Dialog, rows: Vec<(String, String)>) -> Result<Self> {
         dialog.text = shorten(&dialog.text);
         Ok(Self {
             title_height: fluent::measure(&dialog.title, Font::Subtitle, TEXT_WIDTH)?,
@@ -143,6 +153,9 @@ impl Page {
             },
             focus: Control::Button(dialog.usual),
             dialog,
+            rows,
+            chosen: 0,
+            first: 0,
             hovered: None,
             pressed: None,
             show_focus: false,
@@ -159,7 +172,27 @@ impl Page {
     }
 
     fn footer(&self) -> f32 {
-        self.link().map_or(self.text_top() + self.text_height, Rect::bottom) + MARGIN
+        let rows = self.rows.len().min(MOST_ROWS);
+        let above = self.link().map_or(self.text_top() + self.text_height, Rect::bottom);
+        let list = if rows == 0 { 0.0 } else { LIST_GAP + rows as f32 * ROW_HEIGHT };
+        above + list + MARGIN
+    }
+
+    fn row(&self, i: usize) -> Rect {
+        let rows = self.rows.len().min(MOST_ROWS);
+        let top = self.footer() - MARGIN - rows as f32 * ROW_HEIGHT;
+        let y = top + (i as f32 - self.first as f32) * ROW_HEIGHT;
+        Rect::new(LEFT, y + 2.0, TEXT_WIDTH, ROW_HEIGHT - 4.0)
+    }
+
+    fn is_seen(&self, i: usize) -> bool {
+        (self.first..self.first + MOST_ROWS).contains(&i)
+    }
+
+    fn scroll(&mut self, by: isize) {
+        let last = self.rows.len().saturating_sub(MOST_ROWS);
+        self.first = self.first.saturating_add_signed(by).min(last);
+        self.hovered = None;
     }
 
     fn height(&self) -> f32 {
@@ -180,17 +213,22 @@ impl Page {
         match control {
             Control::Button(i) => self.button(i),
             Control::Link => self.link().unwrap_or_default(),
+            Control::Row(i) => self.row(i),
         }
     }
 
     /// In the order of the Tab key
     fn controls(&self) -> Vec<Control> {
         let buttons = (0..self.dialog.buttons.len()).map(Control::Button);
-        self.link().map(|_| Control::Link).into_iter().chain(buttons).collect()
+        let rows = (0..self.rows.len()).map(Control::Row);
+        self.link().map(|_| Control::Link).into_iter().chain(rows).chain(buttons).collect()
     }
 
     fn control_at(&self, point: (f32, f32)) -> Option<Control> {
-        self.controls().into_iter().find(|&control| self.area(control).contains(point))
+        self.controls().into_iter().find(|&control| {
+            let is_seen = !matches!(control, Control::Row(i) if !self.is_seen(i));
+            is_seen && self.area(control).contains(point)
+        })
     }
 
     fn release(&mut self, point: (f32, f32)) -> Option<Control> {
@@ -211,6 +249,10 @@ impl Page {
         let now = controls.iter().position(|&control| control == self.focus).unwrap_or(0) as isize;
         self.focus = controls[(now + step).rem_euclid(controls.len() as isize) as usize];
         self.show_focus = true;
+        if let Control::Row(i) = self.focus {
+            self.chosen = i;
+            self.first = self.first.clamp((i + 1).saturating_sub(MOST_ROWS), i);
+        }
         None
     }
 
@@ -244,6 +286,19 @@ impl Page {
             canvas.subtle(area, self.look(Control::Link), theme);
             canvas.text(LINK, area, Font::Body, Align::Centre, theme.accent);
         }
+        for (i, (text, remark)) in self.rows.iter().enumerate().filter(|(i, _)| self.is_seen(*i)) {
+            let area = self.row(i);
+            if i == self.chosen {
+                canvas.fill(area, RADIUS, theme.subtle_hovered);
+                canvas.mark(area, theme);
+            } else {
+                canvas.subtle(area, self.look(Control::Row(i)), theme);
+            }
+            let line = Rect { x: area.x + 14.0, width: area.width - 104.0, ..area };
+            canvas.text(text, line, Font::Body, Align::Left, theme.text);
+            let line = Rect { x: area.right() - 90.0, width: 80.0, ..area };
+            canvas.text(remark, line, Font::Caption, Align::Left, theme.text_secondary);
+        }
         for (i, text) in self.dialog.buttons.iter().enumerate() {
             let look = self.look(Control::Button(i));
             canvas.button(self.button(i), text, i == self.dialog.usual, look, theme);
@@ -264,11 +319,20 @@ struct State {
 /// Shows a dialog and waits for the answer: the number of a button, or nothing if the user closes
 /// it. The owner, if any, takes no input meanwhile.
 pub fn show(owner: HWND, dialog: Dialog) -> Option<usize> {
+    show_list(owner, dialog, Vec::new()).map(|(button, _)| button)
+}
+
+/// Does the same with a list in it, and also returns which line is chosen.
+pub fn show_list(
+    owner: HWND,
+    dialog: Dialog,
+    rows: Vec<(String, String)>,
+) -> Option<(usize, usize)> {
     let before =
         unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
-    let answer = show_window(owner, &dialog).unwrap_or_else(|e| {
+    let answer = show_window(owner, &dialog, rows).unwrap_or_else(|e| {
         eprintln!("[AetherVM] Cannot show a dialog: {e}");
-        show_plain(owner, &dialog)
+        show_plain(owner, &dialog).map(|button| (button, 0))
     });
     unsafe { SetThreadDpiAwarenessContext(before) };
     answer
@@ -294,8 +358,12 @@ fn show_plain(owner: HWND, dialog: &Dialog) -> Option<usize> {
     }
 }
 
-fn show_window(owner: HWND, dialog: &Dialog) -> Result<Option<usize>> {
-    let page = Page::new(dialog.clone())?;
+fn show_window(
+    owner: HWND,
+    dialog: &Dialog,
+    rows: Vec<(String, String)>,
+) -> Result<Option<(usize, usize)>> {
+    let page = Page::new(dialog.clone(), rows)?;
     let height = page.height();
     let state = RefCell::new(State { page, canvas: None, answer: None, done: false });
     unsafe {
@@ -362,7 +430,8 @@ fn show_window(owner: HWND, dialog: &Dialog) -> Result<Option<usize>> {
         SetWindowLongPtrW(window, GWLP_USERDATA, 0);
         let _ = DestroyWindow(window);
     }
-    Ok(state.into_inner().answer)
+    let state = state.into_inner();
+    Ok(state.answer.map(|button| (button, state.page.chosen)))
 }
 
 extern "system" fn dialog_proc(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -390,6 +459,7 @@ extern "system" fn dialog_proc(window: HWND, message: u32, w: WPARAM, l: LPARAM)
             // Logs may be named so that Windows does not know a program for them.
             unsafe { ShellExecuteW(None, w!("open"), w!("notepad.exe"), &log, None, SW_SHOWNORMAL) };
         }
+        Some(Control::Row(i)) => state.borrow_mut().page.chosen = i,
         None => {}
     };
     unsafe {
@@ -425,6 +495,11 @@ extern "system" fn dialog_proc(window: HWND, message: u32, w: WPARAM, l: LPARAM)
                 let _ = TrackMouseEvent(&mut track);
                 redraw();
             }
+            WM_MOUSEWHEEL => {
+                let up = (w.0 >> 16) as i16 > 0;
+                state.borrow_mut().page.scroll(if up { -1 } else { 1 });
+                redraw();
+            }
             WM_MOUSELEAVE => {
                 state.borrow_mut().page.hovered = None;
                 redraw();
@@ -438,8 +513,8 @@ extern "system" fn dialog_proc(window: HWND, message: u32, w: WPARAM, l: LPARAM)
             }
             WM_LBUTTONUP => {
                 let chosen = state.borrow_mut().page.release(point());
-                redraw();
                 choose(chosen);
+                redraw();
             }
             WM_KEYDOWN if w.0 == VK_ESCAPE.0 as usize => state.borrow_mut().done = true,
             WM_KEYDOWN => {
@@ -467,7 +542,7 @@ mod tests {
     fn page(buttons: Vec<&'static str>, log: Option<PathBuf>) -> Page {
         let usual = buttons.len() - 1;
         let (title, text) = ("A title".to_string(), "A text.\n\nAnd more".to_string());
-        Page::new(Dialog { kind: Kind::Error, title, text, buttons, usual, log }).unwrap()
+        Page::new(Dialog { kind: Kind::Error, title, text, buttons, usual, log }, Vec::new()).unwrap()
     }
 
     #[test]
@@ -503,6 +578,29 @@ mod tests {
         assert!(page.release((0.0, 0.0)).is_none());
         page.pressed = page.control_at((x, y));
         assert!(page.release((x, y)) == Some(Control::Button(0)));
+    }
+
+    #[test]
+    fn a_list_scrolls_with_the_keyboard() {
+        let mut page = page(vec!["Take", "Go back", "Delete"], None);
+        let height = page.height();
+        page.rows = vec![("Name".into(), "1 GB".into()); 9];
+        assert_eq!(page.height(), height + LIST_GAP + MOST_ROWS as f32 * ROW_HEIGHT);
+        page.focus = Control::Row(0);
+        for _ in 0..8 {
+            page.press_key(VK_DOWN, false);
+        }
+        assert_eq!((page.chosen, page.first), (8, 3));
+        assert!(page.row(3).y > page.text_top() + page.text_height);
+        assert!(page.row(8).bottom() < page.footer());
+        // Lines that are scrolled out cannot be hit; the buttons keep the choice.
+        let above = page.row(2);
+        assert!(page.control_at((above.x + 5.0, above.y + 5.0)).is_none());
+        page.press_key(VK_DOWN, false);
+        assert!(page.press_key(VK_RETURN, false) == Some(Control::Button(0)) && page.chosen == 8);
+        page.scroll(-9);
+        page.scroll(2);
+        assert_eq!(page.first, 2);
     }
 
     #[test]

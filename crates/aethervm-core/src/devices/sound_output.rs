@@ -1,5 +1,6 @@
 //! What the older sound cards have in common: they fetch samples from memory at their own pace.
 
+use crate::clock;
 use super::virtio_snd::{Format, Playback};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -28,7 +29,7 @@ impl Output {
         if self.now.is_none_or(|(before, _)| before != rate) {
             self.playback.set_live(Some(Format { rate, channels: 2 }));
         }
-        self.now = Some((rate, Instant::now()));
+        self.now = Some((rate, clock::now()));
         let bytes: Vec<u8> = samples.iter().flat_map(|sample| sample.to_le_bytes()).collect();
         self.playback.push(&bytes);
     }

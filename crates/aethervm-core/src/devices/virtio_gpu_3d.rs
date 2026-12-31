@@ -98,7 +98,7 @@ type Response = Result<(u32, Vec<u8>), Failure>;
 
 impl VirtioGpu3d {
     pub fn new(mut display: Box<dyn Display>, renderer: Gfxstream) -> Self {
-        let config = ScreenConfig::new(display.size(), 1);
+        let config = ScreenConfig::new(shown_size(&*display), 1);
         let on_gpu_screen =
             renderer.screen().is_some_and(|screen| display.use_gpu_screen(screen));
         Self {
@@ -122,7 +122,7 @@ impl VirtioGpu3d {
         let context = request.u32(16)?;
         match request.u32(0)? {
             CMD_GET_DISPLAY_INFO => {
-                return Ok((RESP_OK_DISPLAY_INFO, display_info(self.display.size())));
+                return Ok((RESP_OK_DISPLAY_INFO, display_info(shown_size(&*self.display))));
             }
             CMD_GET_EDID => return Ok((RESP_OK_EDID, monitor(&*self.display)?)),
             CMD_GET_CAPSET_INFO => {
@@ -414,7 +414,7 @@ impl VirtioDevice for VirtioGpu3d {
     }
 
     fn take_config_change(&mut self) -> bool {
-        self.config.update(self.display.size())
+        self.config.update(shown_size(&*self.display))
     }
 
     fn queue_count(&self) -> usize {

@@ -21,6 +21,7 @@ pub mod serial;
 pub(crate) mod sound_blaster;
 mod sound_output;
 pub(crate) mod usb_ip;
+pub(crate) mod usb_port;
 pub(crate) mod svga;
 pub(crate) mod svga3d;
 mod svga_buffers;

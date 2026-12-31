@@ -5,9 +5,11 @@
 //! Controller and driver talk through rings of 16-byte entries in memory. An entry's cycle bit tells
 //! whether it is new.
 
+use crate::clock;
 use super::pci::{ConfigSpace, Msi, PciDevice};
 use super::usb_ip::{Answer, Failure, Speed, Transfer, UsbIpDevice};
 use super::usb_mouse::{Stall, UsbDevice, UsbMouse, UsbMouseDevice};
+use super::usb_port::UsbPort;
 use super::usb_sound::UsbSound;
 use crate::memory::GuestMemory;
 use crate::wake::{Alarm, Waker};
@@ -223,8 +225,8 @@ struct Slot {
     is_on: bool,
     /// Whether its device is the sound card, not the mouse
     is_sound: bool,
-    /// Whether it is the real device
-    is_real: bool,
+    /// If it is a real device, which of all that were connected so far
+    real: Option<u32>,
     /// Where to read next
     endpoints: [Option<Ring>; 32],
     /// What was read but is not finished, for the real device
@@ -249,7 +251,10 @@ pub struct Xhci {
     config: ConfigSpace,
     mouse: UsbMouseDevice,
     sound: Option<UsbSound>,
+    /// Where real devices come from, the one that is there, and how many there were
+    real_source: UsbPort,
     real: Option<UsbIpDevice>,
+    real_count: u32,
     /// When it began to count the time
     started: Instant,
     /// How often the count has started again
@@ -277,7 +282,7 @@ impl Xhci {
     pub fn new(
         waker: Waker,
         sound: Option<UsbSound>,
-        real: Option<UsbIpDevice>,
+        real_source: UsbPort,
     ) -> (Self, UsbMouse) {
         let mut config = ConfigSpace::new(0x1B36, 0x000D, 0x0C_0330);
         config.set_writable(0x04, &0x0406u16.to_le_bytes()); // Memory, bus master, INTx disable
@@ -293,8 +298,10 @@ impl Xhci {
             config,
             mouse,
             sound,
-            real,
-            started: Instant::now(),
+            real_source,
+            real: None,
+            real_count: 0,
+            started: clock::now(),
             wraps: 0,
             command: 0,
             status: 0,
@@ -325,16 +332,7 @@ impl Xhci {
         const NO_DEVICE: u32 = 5 << 5;
         let sound = if self.sound.is_some() { connected } else { NO_DEVICE };
         self.ports = [connected, sound, NO_DEVICE, NO_DEVICE].map(|state| PORT_POWER | state);
-        if let Some(real) = self.real.as_ref().filter(|real| !real.is_gone()) {
-            let (speed, link) = match real.speed {
-                Speed::Full => (1, PORT_POLLING),
-                Speed::Low => (2, PORT_POLLING),
-                Speed::High => (3, PORT_POLLING),
-                Speed::Super => (4, PORT_ENABLED), // USB 3 needs no reset for that.
-            };
-            let state = PORT_POWER | PORT_CONNECTED | PORT_CONNECT_CHANGED | link;
-            self.ports[self.real_port() as usize - 1] = state | speed << PORT_SPEED;
-        }
+        self.connect_real();
         self.drop_all_pending();
         self.slots = Default::default();
         (self.interrupts, self.pace) = (0, 4000);
@@ -343,6 +341,51 @@ impl Xhci {
         self.has_interrupt = false;
         for port in 1..=SOUND_PORT {
             self.reset_device(port);
+        }
+    }
+
+    /// Shows the real device on its port, if there is one.
+    fn connect_real(&mut self) {
+        let Some(real) = self.real.as_ref().filter(|real| !real.is_gone()) else { return };
+        let (speed, link) = match real.speed {
+            Speed::Full => (1, PORT_POLLING),
+            Speed::Low => (2, PORT_POLLING),
+            Speed::High => (3, PORT_POLLING),
+            Speed::Super => (4, PORT_ENABLED), // USB 3 needs no reset for that.
+        };
+        let state = PORT_POWER | PORT_CONNECTED | PORT_CONNECT_CHANGED | link;
+        self.ports[self.real_port() as usize - 1] = state | speed << PORT_SPEED;
+    }
+
+    /// Takes the real device off its port.
+    fn disconnect_real(&mut self, mem: &GuestMemory) {
+        let port = self.real_port() as usize - 1;
+        if self.ports[port] & PORT_CONNECTED != 0 {
+            const NO_DEVICE: u32 = 5 << 5;
+            self.ports[port] = PORT_POWER | NO_DEVICE | PORT_CONNECT_CHANGED;
+            self.tell_port_change(port, mem);
+        }
+    }
+
+    /// Uses another real device if the user has chosen one.
+    fn change_real(&mut self, mem: &GuestMemory) {
+        let Some(new) = self.real_source.take_change() else { return };
+        if self.real.is_some() {
+            self.disconnect_real(mem);
+            self.fail_all_pending();
+        }
+        self.real = new;
+        if self.real.is_some() {
+            self.real_count += 1;
+            self.connect_real();
+            self.tell_port_change(self.real_port() as usize - 1, mem);
+        }
+    }
+
+    /// Transfers of a device that is gone will not be finished.
+    fn fail_all_pending(&mut self) {
+        for pending in self.slots.iter_mut().flat_map(|slot| &mut slot.pending).flatten() {
+            pending.answer.get_or_insert(Err(Failure::Error));
         }
     }
 
@@ -365,7 +408,7 @@ impl Xhci {
 
     /// How long it has been counting the time.
     fn time(&self) -> Duration {
-        if self.command & COMMAND_RUN != 0 { self.started.elapsed() } else { Duration::ZERO }
+        if self.command & COMMAND_RUN != 0 { clock::elapsed(self.started) } else { Duration::ZERO }
     }
 
     fn read_register(&self, register: u32) -> u32 {
@@ -416,7 +459,7 @@ impl Xhci {
                     self.status |= STATUS_HALTED;
                 }
                 if is_started {
-                    (self.started, self.wraps) = (Instant::now(), 0);
+                    (self.started, self.wraps) = (clock::now(), 0);
                     for port in 0..self.ports.len() {
                         if self.ports[port] & PORT_CHANGES != 0 {
                             self.tell_port_change(port, mem);
@@ -456,7 +499,7 @@ impl Xhci {
                     // While Linux starts the controller, it answers without looking at events. It
                     // could never finish on a single CPU if the next interrupt came at once.
                     let pause = Duration::from_nanos((self.pace & 0xFFFF) as u64 * 250);
-                    self.alarm.set(Instant::now() + pause);
+                    self.alarm.set(clock::now() + pause);
                 }
             }
             0x103C => self.dequeue = high(self.dequeue),
@@ -623,7 +666,8 @@ impl Xhci {
                 copy(input + CONTEXT, output, mem);
                 let port = mem.read_u32(output as usize + 4) >> 16 & 0xFF;
                 self.slots[slot - 1].is_sound = port == SOUND_PORT && self.sound.is_some();
-                self.slots[slot - 1].is_real = port == self.real_port() && self.real.is_some();
+                let is_real = port == self.real_port() && self.real.is_some();
+                self.slots[slot - 1].real = is_real.then_some(self.real_count);
                 self.drop_pending(slot, CONTROL_ENDPOINT, 0);
                 self.add_endpoint(slot, CONTROL_ENDPOINT, input, output, mem);
                 set_state(if entry.control & WITHOUT_REQUEST != 0 { 1 } else { 2 });
@@ -639,7 +683,7 @@ impl Xhci {
                     let at = input + CONTEXT * (endpoint as u64 + 1) + 4;
                     mem.read_u32(at as usize) >> 3 & 3 == 1
                 };
-                let is_real = self.slots[slot - 1].is_real;
+                let is_real = self.slots[slot - 1].real.is_some();
                 if is_real && (2..32).any(|it| added >> it & 1 != 0 && is_timed(it)) {
                     return (NO_BANDWIDTH, slot);
                 }
@@ -811,7 +855,6 @@ impl Xhci {
 
     /// Notes what the real device has answered, and whether it was unplugged.
     fn hear_from_real(&mut self, mem: &GuestMemory) {
-        let port = self.real_port() as usize - 1;
         let Some(real) = &mut self.real else { return };
         let is_gone = real.is_gone();
         for (key, answer) in real.take_answers() {
@@ -820,10 +863,11 @@ impl Xhci {
                 transfer.answer = Some(answer);
             }
         }
-        if is_gone && self.ports[port] & PORT_CONNECTED != 0 {
-            const NO_DEVICE: u32 = 5 << 5;
-            self.ports[port] = PORT_POWER | NO_DEVICE | PORT_CONNECT_CHANGED;
-            self.tell_port_change(port, mem);
+        if is_gone {
+            self.disconnect_real(mem);
+            self.fail_all_pending();
+            self.real = None;
+            self.real_source.lose();
         }
     }
 
@@ -834,7 +878,7 @@ impl Xhci {
             let pending = &mut self.slots[slot - 1].pending[endpoint];
             if pending.front().is_some_and(|first| first.answer.is_some()) {
                 if !self.has_room() {
-                    self.alarm.set(Instant::now() + Duration::from_millis(1));
+                    self.alarm.set(clock::now() + Duration::from_millis(1));
                     return;
                 }
                 let first = self.slots[slot - 1].pending[endpoint].pop_front().unwrap();
@@ -858,14 +902,17 @@ impl Xhci {
             let Some(entries) = after.take_transfer(mem) else { return };
             self.slots[slot - 1].endpoints[endpoint] = Some(after);
             let about = mem.read_u32((output + endpoint as u64 * CONTEXT) as usize);
-            let next = self.submit(endpoint, about >> 16 & 0xFF, start, entries, mem);
+            let is_there = self.slots[slot - 1].real == Some(self.real_count);
+            let next = self.submit(is_there, endpoint, about >> 16 & 0xFF, start, entries, mem);
             self.slots[slot - 1].pending[endpoint].push_back(next);
         }
     }
 
-    /// Sends a transfer to the real device. `interval` is how often to ask it, as a power of 2.
+    /// Sends a transfer to the real device, if that `is_there` still. `interval` is how often to ask
+    /// it, as a power of 2.
     fn submit(
         &mut self,
+        is_there: bool,
         endpoint: usize,
         interval: u32,
         start: Ring,
@@ -882,7 +929,7 @@ impl Xhci {
         let mut pending = Pending { key: 0, entries: Vec::new(), start, is_input, answer: None };
         match &mut self.real {
             _ if is_empty => pending.answer = Some(Ok(Vec::new())),
-            Some(real) if size <= LARGEST_TRANSFER => {
+            Some(real) if is_there && size <= LARGEST_TRANSFER => {
                 let mut data = Vec::new();
                 if !is_input {
                     parts().for_each(|entry| read_part(entry, &mut data, mem));
@@ -907,7 +954,7 @@ impl Xhci {
     }
 
     fn serve_endpoint(&mut self, slot: usize, endpoint: usize, output: u64, mem: &GuestMemory) {
-        if self.slots[slot - 1].is_real {
+        if self.slots[slot - 1].real.is_some() {
             return self.serve_real(slot, endpoint, output, mem);
         }
         let is_sound = self.slots[slot - 1].is_sound;
@@ -946,7 +993,7 @@ impl Xhci {
 
     /// Plays the packets whose time has come, one for each millisecond.
     fn play(&mut self, slot: usize, output: u64, mem: &GuestMemory) {
-        let now = Instant::now();
+        let now = clock::now();
         while endpoint_state(output, SOUND_ENDPOINT, mem) == RUNNING {
             let Some(ring) = self.slots[slot - 1].endpoints[SOUND_ENDPOINT] else { return };
             let mut after = ring;
@@ -1134,6 +1181,7 @@ impl PciDevice for Xhci {
     }
 
     fn poll(&mut self, mem: &GuestMemory) {
+        self.change_real(mem);
         if self.command & COMMAND_RUN == 0 {
             return;
         }
@@ -1144,7 +1192,7 @@ impl PciDevice for Xhci {
         self.hear_from_real(mem);
         for slot in 1..=SLOTS {
             let state = &self.slots[slot - 1];
-            if state.is_real {
+            if state.real.is_some() {
                 let Some(output) = self.context(slot, mem) else { continue };
                 for endpoint in 1..32 {
                     if !self.slots[slot - 1].pending[endpoint].is_empty() {
@@ -1182,6 +1230,10 @@ mod tests {
     const CONTROL_RING: usize = 0x5000;
     const REPORT_RING: usize = 0x6000;
 
+    fn no_real_device() -> UsbPort {
+        UsbPort::new(crate::devices::usb_ip::SERVER, Waker::new(&Arc::default(), 0))
+    }
+
     fn put(mem: &GuestMemory, at: usize, parameter: u64, status: u32, control: u32) {
         mem.write_u64(at, parameter);
         mem.write_u32(at + 8, status);
@@ -1198,7 +1250,7 @@ mod tests {
     fn a_driver_finds_the_mouse_and_hears_from_it() {
         let mem = GuestMemory::for_tests(0x10000);
         let queue = Arc::new(WakeQueue::default());
-        let (mut usb, mouse) = Xhci::new(Waker::new(&queue, 0), None, None);
+        let (mut usb, mouse) = Xhci::new(Waker::new(&queue, 0), None, no_real_device());
         mem.write_u64(0x7000, EVENTS as u64);
         mem.write_u32(0x7008, 16);
         mem.write_u64(0x7108, OUTPUT as u64); // Slot 1
@@ -1275,7 +1327,7 @@ mod tests {
         let queue = Arc::new(WakeQueue::default());
         let playback = Playback::new(Waker::new(&queue, 1));
         let sound = UsbSound::new(Arc::clone(&playback));
-        let (mut usb, _mouse) = Xhci::new(Waker::new(&queue, 0), Some(sound), None);
+        let (mut usb, _mouse) = Xhci::new(Waker::new(&queue, 0), Some(sound), no_real_device());
         mem.write_u64(0x7000, EVENTS as u64);
         mem.write_u32(0x7008, 64);
         mem.write_u64(0x7108, OUTPUT as u64);
@@ -1328,7 +1380,7 @@ mod tests {
 
     #[test]
     fn a_real_device_works_and_can_be_unplugged() {
-        use crate::devices::usb_ip::{TakenDevice, tests as usb_ip};
+        use crate::devices::usb_ip::tests as usb_ip;
         const READ_RING: usize = 0x6800;
         const NO_OP: u32 = 8;
         // It answers what it was sent, but only once it has got two pieces.
@@ -1355,9 +1407,14 @@ mod tests {
         let mem = GuestMemory::for_tests(0x10000);
         let queue = Arc::new(WakeQueue::default());
         let waker = Waker::new(&queue, 0);
-        let real = TakenDevice::new(server, usb_ip::ID).unwrap().start(waker.clone()).unwrap();
-        let (mut usb, _mouse) = Xhci::new(waker, None, Some(real));
+        let source = UsbPort::new(server, waker.clone());
+        let (mut usb, _mouse) = Xhci::new(waker, None, source.clone());
         let port = PORTS + (REAL_PORT - 1) * 16;
+        source.choose(Some(usb_ip::ID));
+        while usb.read(port, 4) as u32 & PORT_CONNECTED == 0 {
+            queue.wait();
+            usb.poll(&mem);
+        }
         assert_eq!(usb.read(port, 4) as u32 >> PORT_SPEED & 15, 3);
 
         mem.write_u64(0x7000, EVENTS as u64);
@@ -1444,5 +1501,6 @@ mod tests {
         assert_eq!(last[0].1, FAILED << 24 | 512);
         assert_eq!(last[1].0, (REAL_PORT as u64) << 24);
         assert_eq!(usb.read(port, 4) as u32 & PORT_CONNECTED, 0);
+        assert_eq!(source.device(), Some((usb_ip::ID, false)));
     }
 }

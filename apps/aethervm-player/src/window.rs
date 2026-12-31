@@ -5,6 +5,7 @@
 //! screen has buttons for everything else.
 
 use crate::androids;
+use crate::cover::{self, Cover};
 use crate::crash;
 use crate::dialog;
 use crate::manager;
@@ -23,15 +24,17 @@ use crate::rotation::Rotation;
 use crate::settings::Settings;
 use crate::settings_window;
 use crate::toolbar::{self, Press, Tool, WM_TOOL};
+use aethervm_core::Pauser;
 use aethervm_core::devices::virtio_gpu::{Display, GpuScreen};
 use aethervm_core::devices::virtio_input::{self, Keyboard, MouseButton, Touchscreen};
 use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
+use std::fs;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -91,6 +94,7 @@ struct Shared {
     settings_file: PathBuf,
     /// The name of the app in front
     app: Mutex<String>,
+    pauser: OnceLock<Pauser>,
     /// Handed over to the window's thread.
     gpu_screen: Mutex<Option<GpuScreen>>,
 }
@@ -101,6 +105,16 @@ struct Input {
     mouse: virtio_input::Pointer,
 }
 
+/// Has the seconds that Android needed to start last time
+const START_TIME_FILE: &str = "start time.txt";
+/// Until its first app is there Android shows an almost black screen. If it is not found by then,
+/// the user should see what happens.
+const LONGEST_START: Duration = Duration::from_secs(240);
+/// What Android runs for a moment before its home screen
+const FALLBACK: &str = "com.android.settings";
+/// How long the home screen takes to draw itself
+const FIRST_DRAWING: u32 = 1500;
+const START_TIMER: usize = 3;
 const TOUCH_TIMER: usize = 1;
 const REGRIP_TIMER: usize = 2;
 
@@ -157,6 +171,7 @@ impl Window {
             files: OnceLock::new(),
             actions: OnceLock::new(),
             visits: OnceLock::new(),
+            pauser: OnceLock::new(),
             settings_file,
             app: Mutex::default(),
             gpu_screen: Mutex::default(),
@@ -196,6 +211,10 @@ impl Window {
     }
 
     /// Reports what the user asks of Android from now on.
+    pub fn connect_pauser(&self, pauser: Pauser) {
+        let _ = self.shared.pauser.set(pauser);
+    }
+
     pub fn connect_actions(&self, actions: mpsc::Sender<Action>) {
         let _ = self.shared.actions.set(actions);
     }
@@ -230,6 +249,10 @@ pub struct Follower {
 
 impl Shared {
     /// The Android's folder
+    fn is_paused(&self) -> bool {
+        self.pauser.get().is_some_and(Pauser::is_paused)
+    }
+
     fn folder(&self) -> &Path {
         self.settings_file.parent().unwrap_or(&self.settings_file)
     }
@@ -361,6 +384,8 @@ fn create(width: u32, height: u32, shared: Arc<Shared>) -> Result<HWND> {
         set_title(hwnd, shared.folder(), "");
         let _ = SetPropW(hwnd, manager::FOLDER_PROPERTY, androids::mark(shared.folder()));
         TOOLBAR.set(toolbar::create(hwnd)?);
+        cover::create(hwnd)?;
+        show_start(hwnd, &shared);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Arc::into_raw(shared) as isize);
         place_toolbar(hwnd);
         fluent::colour_title_bar(hwnd);
@@ -395,6 +420,7 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam:
         }
         if let Some(shared) = shared
             && let Some(input) = shared.input.get()
+            && (!shared.is_paused() || is_release(message))
             && (handle_mouse(hwnd, shared, input, message, wparam, lparam)
                 || handle_input(hwnd, shared, input, message, lparam))
         {
@@ -468,6 +494,12 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam:
                 }
                 LRESULT(0)
             }
+            WM_TIMER if wparam.0 == START_TIMER => {
+                if let Some(shared) = shared {
+                    end_start(hwnd, shared);
+                }
+                LRESULT(0)
+            }
             WM_TIMER if wparam.0 == REGRIP_TIMER => {
                 if let Some(shared) = shared {
                     go_on_regripping(hwnd, shared);
@@ -476,6 +508,12 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam:
             }
             WM_APP_SWITCHED | WM_KEYS_SAVED | WM_SETFOCUS => {
                 if let Some(shared) = shared {
+                    if message == WM_APP_SWITCHED
+                        && cover::is_shown()
+                        && *shared.app.lock().unwrap() != FALLBACK
+                    {
+                        SetTimer(hwnd, START_TIMER, FIRST_DRAWING, None);
+                    }
                     if message == WM_APP_SWITCHED && !CLOSING.get() {
                         set_title(hwnd, shared.folder(), "");
                     }
@@ -540,6 +578,9 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam:
 /// this is the second attempt or Android cannot be told.
 fn close(hwnd: HWND, restart: bool) {
     let shared = unsafe { (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Shared).as_ref() };
+    if let Some(shared) = shared {
+        pause(hwnd, shared, false); // Otherwise it could not hear of this.
+    }
     let actions = shared.and_then(|shared| shared.actions.get());
     let told = !CLOSING.replace(true)
         && actions.is_some_and(|actions| actions.send(Action::Close { restart }).is_ok());
@@ -571,6 +612,9 @@ fn use_tool(hwnd: HWND, shared: &Shared, tool: Tool, press: Press) {
             let _ = actions.send(action);
         }
     };
+    if shared.is_paused() && matches!(tool, Tool::Back | Tool::Home | Tool::Recent) {
+        return;
+    }
     match (tool, press) {
         // Android keeps changing the volume while these are held.
         (Tool::VolumeUp, _) => key(KEY_VOLUMEUP, press == Press::Down),
@@ -588,6 +632,7 @@ fn use_tool(hwnd: HWND, shared: &Shared, tool: Tool, press: Press) {
         (Tool::FullScreen, Press::Up) => toggle_full_screen(hwnd, shared),
         (Tool::Turn, Press::Up) => ask(Action::Turn { sideways: !is_sideways(ROTATION.get()) }),
         (Tool::Screenshot, Press::Up) => ask(Action::Screenshot),
+        (Tool::Pause, Press::Up) => pause(hwnd, shared, !shared.is_paused()),
         (Tool::Fetch, Press::Up) => ask(Action::Fetch),
         (Tool::Install, Press::Up) => {
             let files = file_dialog::pick_files(hwnd);
@@ -608,6 +653,31 @@ fn use_tool(hwnd: HWND, shared: &Shared, tool: Tool, press: Press) {
                 eprintln!("[AetherVM] Cannot show the settings: {e}");
             }
         }
+    }
+}
+
+/// Whether something is let go, which even a paused machine must hear of.
+pub fn is_release(message: u32) -> bool {
+    matches!(
+        message,
+        WM_KEYUP
+            | WM_SYSKEYUP
+            | WM_LBUTTONUP
+            | WM_RBUTTONUP
+            | WM_MBUTTONUP
+            | WM_KILLFOCUS
+            | WM_CAPTURECHANGED
+    )
+}
+
+fn pause(hwnd: HWND, shared: &Shared, paused: bool) {
+    let Some(pauser) = shared.pauser.get().filter(|pauser| pauser.is_paused() != paused) else {
+        return;
+    };
+    pauser.set(paused);
+    set_title(hwnd, shared.folder(), if paused { "Paused" } else { "" });
+    if !paused && let Some(actions) = shared.actions.get() {
+        let _ = actions.send(Action::SetClock);
     }
 }
 
@@ -853,8 +923,38 @@ fn place_toolbar(hwnd: HWND) {
 }
 
 /// Gives the toolbar and the picture their places in the window.
+fn place_cover(hwnd: HWND) {
+    let mut client = RECT::default();
+    let _ = unsafe { GetClientRect(hwnd, &mut client) };
+    cover::place(0, 0, client.right - toolbar_width(hwnd), client.bottom);
+}
+
+/// Covers the screen while Android starts.
+fn show_start(hwnd: HWND, shared: &Shared) {
+    let last = fs::read_to_string(shared.folder().join(START_TIME_FILE));
+    let last = last.ok().and_then(|seconds| seconds.trim().parse().ok()).map(Duration::from_secs);
+    let line = match last {
+        Some(_) => "Starting Android...",
+        None => "Starting Android. The first time takes longer.",
+    };
+    let name = androids::title(shared.folder());
+    cover::show(Some(Cover::Starting { name, line: line.into(), expected: last }));
+    unsafe { SetTimer(hwnd, START_TIMER, LONGEST_START.as_millis() as u32, None) };
+}
+
+/// Shows Android's screen from now on.
+fn end_start(hwnd: HWND, shared: &Shared) {
+    let _ = unsafe { KillTimer(hwnd, START_TIMER) };
+    if let Some(time) = cover::time_starting().filter(|&time| time < LONGEST_START) {
+        let _ = fs::write(shared.folder().join(START_TIME_FILE), time.as_secs().to_string());
+    }
+    cover::show(None);
+    place_gpu_view(hwnd, shared);
+}
+
 fn lay_out(hwnd: HWND, shared: &Shared) {
     place_toolbar(hwnd);
+    place_cover(hwnd);
     place_gpu_view(hwnd, shared);
     let _ = unsafe { InvalidateRect(hwnd, None, false) };
 }
@@ -919,6 +1019,7 @@ fn create_gpu_view(hwnd: HWND, shared: &Shared) -> bool {
     match GpuView::new(hwnd, screen, area, ROTATION.get()) {
         Ok(view) => {
             GPU_VIEW.set(Some(view));
+            place_gpu_view(hwnd, shared);
             true
         }
         Err(e) => {
@@ -933,7 +1034,11 @@ fn place_gpu_view(hwnd: HWND, shared: &Shared) {
     hold_mouse(hwnd, shared);
     let area = placement(hwnd, &shared.frame.lock().unwrap()).map(|(_, area)| area);
     GPU_VIEW.with_borrow(|view| {
-        if let (Some(view), Some(area)) = (view, area)
+        if let Some(view) = view
+            && cover::is_shown()
+        {
+            let _ = view.hide();
+        } else if let (Some(view), Some(area)) = (view, area)
             && let Err(e) = view.place(area, ROTATION.get())
         {
             eprintln!("[AetherVM] Cannot move the GPU's picture: {e}");

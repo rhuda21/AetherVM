@@ -141,7 +141,7 @@ needs them put in by hand.
 ### Toolbar and shortcuts
 
 The toolbar beside the screen has buttons for full screen, volume, turning the screen, screenshots,
-installing apps, copying files from Android, key mapping, the list of Androids, settings, and
+pausing, installing apps, copying files from Android, key mapping, the list of Androids, settings, and
 Android's own Back, Home and Recent apps.
 
 | Input | Action |
@@ -151,6 +151,8 @@ Android's own Back, Home and Recent apps.
 | F9 | Pause key mapping |
 | Esc or right click | Back |
 | Middle click | Home |
+
+Pausing stands still completely: apps, sound and Android's own time wait until you go on.
 
 Closing the window shuts Android down properly, which takes a few seconds. Closing it a second time
 stops it at once.
@@ -181,8 +183,15 @@ turn the camera in shooters.
 
 ### Several Androids
 
-The list of Androids makes new ones, and copies or deletes them. The main one cannot be deleted. A copy keeps the original's accounts
-and Android ID. Memory is what limits how many can run at once.
+The list of Androids makes new ones, and copies or deletes them. The main one cannot be deleted. A copy
+keeps the original's accounts and Android ID. Memory is what limits how many can run at once.
+
+### Snapshots
+
+A snapshot keeps the disk and the settings of an Android or another virtual machine, so that you can go
+back later. Shut it down first, then choose **Snapshots** in its menu in the list. A snapshot is a
+complete copy, so it takes as much space as the disk really uses. Going back loses what changed since
+then, but the snapshot itself stays. What a running machine has in memory is not kept.
 
 ## Virtual machines for Linux and Windows
 
@@ -205,19 +214,25 @@ Every choice can also be made by hand.
 - **USB version:** Automatic means USB 1.1 with the BIOS and USB 3.0 otherwise. Windows 7 and Vista have
   no driver for USB 3.0, so choose USB 1.1 for them if they start with the firmware.
 - **Real USB devices (new):** a machine with USB 3.0 can have one USB device of your PC, such as a stick.
-  1. Install [usbipd-win](https://github.com/dorssel/usbipd-win) and plug the device in.
-  2. Find its number with `usbipd list`, for example `0951:1666`.
-  3. Allow it once, as administrator: `usbipd bind --hardware-id 0951:1666`.
-  4. Add the line `usb_device = 0951:1666` to the `machine.txt` of the machine, and start it.
+  Install [usbipd-win](https://github.com/dorssel/usbipd-win), then choose the device in the machine's
+  Devices menu. The first time, Windows asks for permission to share it. The menu also takes the device
+  away again; eject a stick in the machine first. A device that you unplug comes back by itself when you
+  plug it in again. With the fast start for Linux, the first choice only counts from the next start.
 
-  Windows cannot use the device until the machine is closed. Webcams and headsets do not work yet, and a
-  device that is unplugged only comes back when the machine starts again.
+  Windows cannot use the device while the machine has it. Webcams and headsets do not work yet, and
+  two devices of the same model cannot be told apart.
 - **Older sound cards:** Intel AC'97 is for Windows 2000 and XP. Sound Blaster 16 is for even older
   systems and needs the BIOS (port 220, interrupt 5, DMA 1 and 5). It has no music synthesizer (FM).
 - **BIOS:** all graphics cards work with it. Windows XP has no driver of its own for the Virtio card, so
   it only gets a simple picture there.
 - **Screen:** Linux can follow the size of the window. The View menu decides whether a small picture is
   stretched. Ctrl+Alt+Enter switches to full screen.
+- **Pause:** the Machine menu stops the machine and lets it go on. Its clock is behind afterwards, until
+  the system sets it from the network.
+- **Without a window or screen (new):** "Run without a window" in the Machine menu hides the window, and
+  the list of machines shows it again. "Unplug the screen" in the View menu takes the monitor away from
+  the machine, which only works with the Virtio graphics card. Under General, **When it starts** does
+  either one from the start.
 - **Taking out a disk** never deletes it. Its file stays in the machine's folder.
 - **Crashes:** a message appears when the system can no longer go on, or when AetherVM itself crashes.
   You can start again from there. The same goes for Android.
@@ -276,6 +291,7 @@ cargo run --release -p aethervm-player -- images\vmlinuz-virt images\initramfs-v
 | `images/cuttlefish/data` | The main Android: its disk, `settings.txt`, `logcat.txt` and key layouts in `keys` |
 | `images/cuttlefish/androids/<n>` | Further Androids |
 | `images/machines/<n>` | One Linux or Windows machine: `machine.txt`, `disk.img`, `log.txt` |
+| `snapshots/<n>` in any of these folders | Its snapshots |
 
 To back up an Android or a machine, shut it down and copy its folder.
 
@@ -365,7 +381,7 @@ OpenGL 4.1 with an older one (Bodhi 7), and browsers have WebGL 2. OpenGL 4.3 ne
 - No TPM or Secure Boot, which an unmodified Windows 11 Setup asks for.
 - 3D in Windows stops at DirectX 9. It is new and has seen little testing.
 - The BIOS and IDE disks are new. Windows XP can be installed, but nothing older has been tried.
-- No snapshots, shared folders or shared clipboard.
+- Snapshots only while shut down, as for Android. No shared folders or shared clipboard.
 - At most 8 GB of memory and 16 cores for each machine.
 - The shared network only has IPv4. Bridging over Wi-Fi does too.
 

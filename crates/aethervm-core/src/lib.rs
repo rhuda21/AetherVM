@@ -1,5 +1,6 @@
 pub mod acpi;
 pub mod boot;
+mod clock;
 pub mod cpu;
 pub mod devices;
 mod emulator;
@@ -9,6 +10,7 @@ mod mmio;
 mod network;
 mod smbios;
 mod speaker;
+mod usb_host;
 mod wake;
 mod watch;
 
@@ -34,7 +36,10 @@ pub use devices::svga::Level as SvgaLevel;
 use devices::svga3d;
 pub use devices::svga3d::record::record_to as record_graphics_to;
 pub use devices::usb_ip::UsbId;
-use devices::usb_ip::{self, TakenDevice};
+pub use clock::Pauser;
+pub use usb_host::{HostUsbDevice, usb_devices, usb_program};
+use devices::usb_ip;
+pub use devices::usb_port::{UsbEvent, UsbPort};
 use devices::usb_sound::UsbSound;
 use devices::sound_blaster::SoundBlaster;
 use devices::uhci::Uhci;
@@ -184,13 +189,15 @@ pub struct VirtualMachine {
     screen_file: &'static str,
     usb_sound: bool,
     usb_version: Option<UsbVersion>,
-    real_usb_device: Option<TakenDevice>,
+    needs_usb_port: bool,
+    usb_port: Option<UsbPort>,
     old_sound: Option<Mutex<SoundBlaster>>,
     /// The devices it can start from, by their place
     boot_places: Vec<(BootDevice, String)>,
     /// How many bridged network cards there are, whose places come first
     bridged_count: usize,
     clocks: HostClocks,
+    pauser: Pauser,
     wake_queue: Arc<WakeQueue>,
     /// Queues of the devices that have their own thread.
     device_queues: Vec<Arc<WakeQueue>>,
@@ -327,11 +334,13 @@ impl VirtualMachine {
                 screen_file: Vga::ROM_FILE,
                 usb_sound: false,
                 usb_version: None,
-                real_usb_device: None,
+                needs_usb_port: false,
+                usb_port: None,
                 old_sound: None,
                 boot_places: Vec::new(),
                 bridged_count: 0,
                 clocks,
+                pauser: Pauser::new(partition, cpu_count),
                 wake_queue: Arc::default(),
                 device_queues: Vec::new(),
                 on_trouble: None,
@@ -619,8 +628,7 @@ impl VirtualMachine {
     /// Attaches a mouse that points at places on the screen, given in units of `Mouse::RANGE`.
     pub fn attach_mouse(&mut self) -> Mouse {
         let mut usb = None;
-        let real = self.real_usb_device.take();
-        if self.firmware.is_some() || self.usb_sound || real.is_some() {
+        if self.firmware.is_some() || self.usb_sound || self.needs_usb_port {
             let queue = Arc::new(WakeQueue::default());
             let waker = Waker::new(&queue, self.pci.device_count());
             let sound = self.usb_sound.then(|| Playback::new(waker.clone()));
@@ -642,14 +650,9 @@ impl VirtualMachine {
                     mouse
                 }
                 UsbVersion::Usb3 => {
-                    let real = real.and_then(|device| match device.start(waker.clone()) {
-                        Ok(device) => Some(device),
-                        Err(e) => {
-                            eprintln!("[AetherVM] The USB device does not work: {e}");
-                            None
-                        }
-                    });
-                    let (controller, mouse) = Xhci::new(waker, sound, real);
+                    let port = UsbPort::new(usb_ip::SERVER, waker.clone());
+                    self.usb_port = Some(port.clone());
+                    let (controller, mouse) = Xhci::new(waker, sound, port);
                     self.pci.attach(controller, None);
                     mouse
                 }
@@ -753,15 +756,17 @@ impl VirtualMachine {
         self.usb_version.unwrap_or(usual)
     }
 
-    /// Takes a USB device of this computer away from Windows for as long as the machine runs. It is
-    /// on the controller that comes with the mouse, which must be attached after this. The program
-    /// usbipd-win must run and share the device.
-    pub fn use_real_usb_device(&mut self, id: UsbId) -> std::io::Result<()> {
-        if self.usb_version() != UsbVersion::Usb3 {
-            return Err(std::io::Error::other("USB devices need the USB version 3.0"));
-        }
-        self.real_usb_device = Some(TakenDevice::new(usb_ip::SERVER, id)?);
-        Ok(())
+    /// Makes sure that there is a USB controller, even if nothing else needs it. The mouse must be
+    /// attached after this.
+    pub fn need_usb_port(&mut self) {
+        self.needs_usb_port = true;
+    }
+
+    /// The port for a USB device of this computer, which Windows cannot use while the machine has
+    /// it. The program usbipd-win must run and share the device. Only the controller for USB 3.0
+    /// has such a port, and the mouse must be attached before.
+    pub fn usb_port(&self) -> Option<UsbPort> {
+        self.usb_port.clone()
     }
 
     /// Adds a USB sound card to the controller that comes with the mouse, which must be attached
@@ -904,12 +909,18 @@ impl VirtualMachine {
             firmware,
             self.vcpus.len(),
             self.on_trouble.as_ref(),
+            &self.pauser,
         );
         machine.run(&self.vcpus)?;
         let failure = machine.failure();
         let exit = machine.exit();
         self.failure = failure;
         Ok(exit)
+    }
+
+    /// Pauses the machine and lets it go on, from any thread.
+    pub fn pauser(&self) -> Pauser {
+        self.pauser.clone()
     }
 
     /// Calls `tell` once if the machine gets to a point where it cannot go on by itself. It keeps

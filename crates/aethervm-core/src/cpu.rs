@@ -251,6 +251,7 @@ impl Vcpu {
         let (mut is_open, mut has_asked) = (false, false);
         let mut exits = 0;
         while !machine.stopping() {
+            machine.pauser.wait();
             if self.index == 0 && machine.has_old_interrupt() {
                 // The CPU may have stopped before it took the last one.
                 if is_open && !self.has_pending_event()? {

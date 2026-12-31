@@ -2,6 +2,7 @@
 //! the larger pictures that came later. BIOS programs, DOS and the first screens of Windows need
 //! that. It is the "standard" card of Bochs and QEMU, for which SeaBIOS has a driver.
 
+use crate::clock;
 use super::basic_display::{Clock, MappedBar, Picture};
 use super::pci::{ConfigSpace, FIXED_PORTS, Msi, PciDevice};
 use super::virtio_gpu::Display;
@@ -253,7 +254,7 @@ impl OldCard {
         Self {
             registers,
             sizes: Sizes::new(),
-            started: Instant::now(),
+            started: clock::now(),
             is_changed: true,
             drawn_blink: (false, false),
         }
@@ -402,7 +403,7 @@ impl OldCard {
         const VISIBLE: u128 = 480;
         const VERTICAL: u8 = 8;
         const OUTSIDE: u8 = 1;
-        let time = self.started.elapsed().as_nanos();
+        let time = clock::elapsed(self.started).as_nanos();
         let line = time / LINE_NS % LINES;
         let is_beside = time % LINE_NS > LINE_NS * 4 / 5;
         let outside = if line >= VISIBLE || is_beside { OUTSIDE } else { 0 };
@@ -475,7 +476,7 @@ impl OldCard {
         if self.sizes.is_on() {
             return self.draw_large(memory, picture);
         }
-        let now = self.started.elapsed().as_millis();
+        let now = clock::elapsed(self.started).as_millis();
         let blink = (now / CURSOR_BLINK_MS % 2 == 0, now / TEXT_BLINK_MS % 2 == 0);
         let is_graphics = self.registers.graphics.values[6] & 1 != 0;
         let blinks = !is_graphics && self.drawn_blink != blink;

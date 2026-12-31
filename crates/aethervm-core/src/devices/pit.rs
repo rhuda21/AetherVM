@@ -1,6 +1,7 @@
 //! The timer of old PCs (Intel 8254). Its first counter interrupts regularly, and the third one
 //! makes the sounds of the built-in speaker, which nobody hears here.
 
+use crate::clock;
 use std::time::{Duration, Instant};
 
 const COUNTER_PORTS: std::ops::RangeInclusive<u16> = 0x40..=0x42;
@@ -138,7 +139,7 @@ impl Pit {
         Self {
             counters: [Counter::new(), Counter::new(), Counter::new()],
             speaker: 0,
-            started: Instant::now(),
+            started: clock::now(),
             next: None,
         }
     }

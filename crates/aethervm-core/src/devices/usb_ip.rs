@@ -243,7 +243,8 @@ impl Drop for UsbIpDevice {
 
 fn open(server: SocketAddr) -> io::Result<TcpStream> {
     const PATIENCE: Duration = Duration::from_secs(5);
-    let connection = TcpStream::connect_timeout(&server, Duration::from_secs(1))
+    // Whether somebody listens on the own computer is known at once.
+    let connection = TcpStream::connect_timeout(&server, Duration::from_millis(250))
         .map_err(|_| io::Error::new(io::ErrorKind::NotConnected, "usbipd-win does not run"))?;
     connection.set_nodelay(true)?;
     connection.set_read_timeout(Some(PATIENCE))?;
@@ -264,8 +265,19 @@ fn read_status(connection: &mut TcpStream) -> io::Result<u32> {
     Ok(word(&reply, 4))
 }
 
+/// The devices that can be taken
+pub fn shared_devices(server: SocketAddr) -> io::Result<Vec<UsbId>> {
+    Ok(list(&mut open(server)?)?.into_iter().map(|(id, _)| id).collect())
+}
+
 /// Where the devices with this number are
 fn find(connection: &mut TcpStream, id: UsbId) -> io::Result<Vec<Vec<u8>>> {
+    let devices = list(connection)?.into_iter();
+    Ok(devices.filter(|device| device.0 == id).map(|device| device.1).collect())
+}
+
+/// All devices, and where they are
+fn list(connection: &mut TcpStream) -> io::Result<Vec<(UsbId, Vec<u8>)>> {
     send_request(connection, LIST, &[])?;
     let status = read_status(connection)?;
     let mut count = [0; 4];
@@ -276,9 +288,8 @@ fn find(connection: &mut TcpStream, id: UsbId) -> io::Result<Vec<Vec<u8>>> {
         connection.read_exact(&mut device)?;
         let numbers = PATH_SIZE + BUS_ID_SIZE + 12;
         let number = |at: usize| u16::from_be_bytes([device[at], device[at + 1]]);
-        if (number(numbers), number(numbers + 2)) == (id.vendor, id.product) {
-            found.push(device[PATH_SIZE..PATH_SIZE + BUS_ID_SIZE].to_vec());
-        }
+        let id = UsbId { vendor: number(numbers), product: number(numbers + 2) };
+        found.push((id, device[PATH_SIZE..PATH_SIZE + BUS_ID_SIZE].to_vec()));
         let mut interfaces = vec![0; device[DEVICE_SIZE - 1] as usize * 4];
         connection.read_exact(&mut interfaces)?;
     }

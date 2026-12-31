@@ -1,5 +1,6 @@
 //! One TCP connection between the guest and a socket on the host. Either side can open it.
 
+use crate::clock;
 use super::packet::{be16, be32, Route, IP_HEADER, MTU, TCP_HEADER};
 use super::sys;
 use crate::devices::virtio_net::{Cable, LongSegment};
@@ -220,7 +221,7 @@ impl Connection {
             route,
             ports,
             state,
-            last_used: Instant::now(),
+            last_used: clock::now(),
             upload: VecDeque::new(),
             expected: 0,
             guest_closed: false,
@@ -280,7 +281,7 @@ impl Connection {
 
     /// Handles a segment from the guest. `pump` has to follow.
     pub fn receive(&mut self, segment: &Segment, cable: &Cable) {
-        self.last_used = Instant::now();
+        self.last_used = clock::now();
         if segment.flags & RST != 0 {
             self.state = State::Finished;
             return;

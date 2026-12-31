@@ -13,7 +13,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{env, fs, io, thread};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -28,6 +28,8 @@ pub enum Action {
     /// Holds the screen upright or sideways.
     Turn { sideways: bool },
     Screenshot,
+    /// Sets Android's clock, which stood still during a pause.
+    SetClock,
     /// Copies Android's Downloads to Windows.
     Fetch,
     /// Shuts Android down and ends the program, or starts it again.
@@ -60,6 +62,10 @@ pub fn start(
                     });
                     thread::sleep(NOTICE_TIME);
                     notices.set_status("");
+                }),
+                Action::SetClock => connect().and_then(|mut adb| {
+                    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+                    run(&mut adb, &format!("su 0 date @{}", now.as_secs())).map(drop)
                 }),
                 Action::Fetch => connect().map(|adb| {
                     // Nothing else has to wait for this.

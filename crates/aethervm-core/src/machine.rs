@@ -1,5 +1,6 @@
 //! The parts of a running VM that its CPUs share.
 
+use crate::clock::{self, Pauser};
 use crate::acpi;
 use crate::cpu::Vcpu;
 use crate::devices::flash::Flash;
@@ -73,6 +74,7 @@ pub struct Machine<'a> {
     watch: Watch,
     bios_words: Mutex<BiosWords>,
     on_trouble: Option<&'a TroubleSink>,
+    pub pauser: &'a Pauser,
     /// Whether the old interrupt controller wants to interrupt the first CPU, if there is one
     old_request: Option<Arc<AtomicBool>>,
 }
@@ -123,7 +125,7 @@ impl LegacyDevices {
     /// Interrupts if the old timer is due, and waits for the next time.
     fn update_timer(&mut self) {
         let Some(OldTimer { pit, alarm }) = &mut self.timer else { return };
-        if pit.is_due(Instant::now()) {
+        if pit.is_due(clock::now()) {
             let mut ioapic = self.ioapic.lock().unwrap();
             ioapic.set_old_line(TIMER_IRQ, true);
             ioapic.set_old_line(TIMER_IRQ, false);
@@ -132,7 +134,7 @@ impl LegacyDevices {
             alarm.set(next);
         }
         if self.ioapic.lock().unwrap().old.as_ref().is_some_and(|old| old.remind()) {
-            alarm.set(Instant::now() + SOON);
+            alarm.set(clock::now() + SOON);
         }
     }
 }
@@ -149,6 +151,7 @@ impl Drop for StopOnExit<'_> {
         self.machine.wake_queue.stop();
         self.machine.ticker.stop();
         self.machine.watch.stop();
+        self.machine.pauser.end();
         self.machine.device_queues.iter().for_each(|queue| queue.stop());
         for vcpu in self.vcpus {
             vcpu.cancel();
@@ -187,6 +190,7 @@ impl<'a> Machine<'a> {
         firmware: Option<FirmwareDevices<'a>>,
         cpu_count: usize,
         on_trouble: Option<&'a TroubleSink>,
+        pauser: &'a Pauser,
     ) -> Self {
         let old_request = pci.io_apic().lock().unwrap().old.as_ref().map(|old| old.request());
         let timer = old_request.as_ref().map(|_| OldTimer {
@@ -209,7 +213,7 @@ impl<'a> Machine<'a> {
             legacy: Mutex::new(legacy),
             wake_queue,
             device_queues,
-            started: Instant::now(),
+            started: clock::now(),
             pm1_enable: AtomicU16::new(0),
             stopping: AtomicBool::new(false),
             exit: OnceLock::new(),
@@ -217,6 +221,7 @@ impl<'a> Machine<'a> {
             watch: Watch::new(cpu_count),
             bios_words: Mutex::default(),
             on_trouble,
+            pauser,
             old_request,
         }
     }
@@ -230,7 +235,7 @@ impl<'a> Machine<'a> {
     /// does not tell that it can be interrupted now.
     pub fn look_again_soon(&self) {
         if let Some(timer) = &self.legacy.lock().unwrap().timer {
-            timer.alarm.set(Instant::now() + SOON);
+            timer.alarm.set(clock::now() + SOON);
         }
     }
 
@@ -413,7 +418,7 @@ impl<'a> Machine<'a> {
             acpi::PM1_ENABLE => self.pm1_enable.load(Ordering::Relaxed) as u32,
             acpi::PM1_CONTROL => 1, // ACPI PM1 control: SCI enabled
             acpi::PM_TIMER => {
-                let nanos = self.started.elapsed().as_nanos();
+                let nanos = clock::elapsed(self.started).as_nanos();
                 (nanos * PM_TIMER_HZ / 1_000_000_000) as u32
             }
             _ => self.pci.read_port(port, size, self.memory).unwrap_or(u32::MAX),
@@ -480,7 +485,7 @@ impl<'a> Machine<'a> {
         }
         if Pit::claims_port(port) {
             let mut legacy = self.legacy.lock().unwrap();
-            return legacy.timer.as_mut().map(|timer| timer.pit.io_read(port, Instant::now()));
+            return legacy.timer.as_mut().map(|timer| timer.pit.io_read(port, clock::now()));
         }
         if SoundBlaster::claims_port(port) {
             return self.use_old_sound(|sound| sound.read(port, self.memory));
@@ -496,7 +501,7 @@ impl<'a> Machine<'a> {
         } else if Pit::claims_port(port) {
             let mut legacy = self.legacy.lock().unwrap();
             if let Some(timer) = &mut legacy.timer {
-                timer.pit.io_write(port, val, Instant::now());
+                timer.pit.io_write(port, val, clock::now());
             }
             legacy.update_timer();
         } else if SoundBlaster::claims_port(port) {

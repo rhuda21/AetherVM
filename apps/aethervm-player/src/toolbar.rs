@@ -23,6 +23,7 @@ pub enum Tool {
     VolumeDown,
     Turn,
     Screenshot,
+    Pause,
     Install,
     Fetch,
     Keys,
@@ -44,12 +45,13 @@ pub enum Press {
 }
 
 /// The tools with their icons in Windows' own icon font.
-const TOOLS: [(Tool, char, PCWSTR); 14] = [
+const TOOLS: [(Tool, char, PCWSTR); 15] = [
     (Tool::FullScreen, '\u{E740}', w!("Full screen (Alt+Enter)")),
     (Tool::VolumeUp, '\u{E995}', w!("Volume up (F12)")),
     (Tool::VolumeDown, '\u{E993}', w!("Volume down (F11)")),
     (Tool::Turn, '\u{E7AD}', w!("Turn the screen")),
     (Tool::Screenshot, '\u{E722}', w!("Take a screenshot")),
+    (Tool::Pause, '\u{E769}', w!("Pause or continue")),
     (Tool::Install, '\u{E710}', w!("Install apps or send files (or drop them on the screen)")),
     (Tool::Fetch, '\u{E896}', w!("Copy Android's Downloads to Windows")),
     (Tool::Keys, '\u{E765}', w!("Keys and gamepad for this app")),

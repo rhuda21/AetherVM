@@ -1,6 +1,8 @@
 //! The bar with menus at the top of a virtual machine's window.
 
 use crate::fluent::{self, Align, Canvas, Font, Look, Rect, Theme};
+use crate::usb_menu::UsbState;
+use aethervm_core::UsbId;
 use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -24,6 +26,8 @@ pub enum Action {
     Settings,
     Manager,
     Screenshot,
+    /// Pauses the machine, or lets it go on
+    Pause,
     Restart,
     ShutDown,
     SwitchOff,
@@ -31,9 +35,17 @@ pub enum Action {
     OriginalSize,
     Follow,
     Stretch,
+    /// Unplugs the screen from the machine, or plugs it in again
+    Unplug,
+    /// Lets the machine run without a window
+    Hide,
     Keys(&'static [u16]),
     InsertDisc,
     EjectDisc,
+    /// Connects or disconnects a device of this computer
+    Usb(UsbId),
+    /// Tells how to get USB devices
+    UsbHelp,
     /// Only tells something
     None,
 }
@@ -57,16 +69,20 @@ const MENUS: [(Menu, &str, f32, char); 4] = [
 /// What the menus depend on.
 #[derive(Default)]
 pub struct State {
+    pub is_paused: bool,
     pub full_screen: bool,
     pub follows_window: bool,
     /// Whether the machine's graphics card can do that
     pub can_follow: bool,
     /// Whether a small picture is enlarged to fill the window
     pub stretches: bool,
+    pub is_unplugged: bool,
     /// The name of the disc in the drive
     pub disc: Option<String>,
     /// Whether another disc is noticed at once, and not only at the next start
     pub changes_disc_now: bool,
+    /// The USB devices of this computer
+    pub usb: Option<UsbState>,
 }
 
 /// The icon of an action in Windows' own icon font.
@@ -75,14 +91,18 @@ fn icon(action: Action) -> Option<char> {
         Action::Settings => '\u{E713}',
         Action::Manager => '\u{E8FD}',
         Action::Screenshot => '\u{E722}',
+        Action::Pause => '\u{E769}',
         Action::Restart => '\u{E72C}',
         Action::ShutDown => '\u{E7E8}',
         Action::SwitchOff => '\u{E711}',
         Action::FullScreen => '\u{E740}',
         Action::OriginalSize => '\u{E73F}',
+        Action::Unplug => '\u{E7F4}',
+        Action::Hide => '\u{ED1A}',
         Action::Keys(_) => '\u{E765}',
         Action::InsertDisc => '\u{E958}',
         Action::EjectDisc => '\u{F847}',
+        Action::Usb(_) | Action::UsbHelp => '\u{E88E}',
         Action::Follow | Action::Stretch | Action::None => return None,
     })
 }
@@ -107,7 +127,13 @@ fn items(menu: Menu, state: &State) -> Vec<Item> {
             item("Settings...", Action::Settings),
             item("Take a screenshot", Action::Screenshot),
             item("Show all machines", Action::Manager),
-            Item { starts_group: true, ..item("Restart at once...", Action::Restart) },
+            item("Run without a window", Action::Hide),
+            Item {
+                starts_group: true,
+                is_on: state.is_paused,
+                ..item("Pause", Action::Pause)
+            },
+            item("Restart at once...", Action::Restart),
             item("Shut down", Action::ShutDown),
             item("Switch off at once...", Action::SwitchOff),
         ],
@@ -127,6 +153,8 @@ fn items(menu: Menu, state: &State) -> Vec<Item> {
             if state.can_follow {
                 let follow = item("Resize with the window", Action::Follow);
                 items.push(Item { is_on: state.follows_window, ..follow });
+                let unplug = item("Unplug the screen", Action::Unplug);
+                items.push(Item { is_on: state.is_unplugged, starts_group: true, ..unplug });
             }
             items
         }
@@ -155,7 +183,28 @@ fn items(menu: Menu, state: &State) -> Vec<Item> {
                 let note = item("Changes are for the next start", Action::None);
                 items.push(Item { starts_group: true, ..note });
             }
+            let usb = state.usb.iter().flat_map(usb_items).enumerate();
+            items.extend(usb.map(|(i, item)| Item { starts_group: i == 0, ..item }));
             items
+        }
+    }
+}
+
+fn usb_items(usb: &UsbState) -> Vec<Item> {
+    match usb {
+        UsbState::TooOld => vec![item("USB devices need USB 3.0 (Settings)", Action::None)],
+        UsbState::NoProgram => vec![item("Connect USB devices...", Action::UsbHelp)],
+        UsbState::Devices { devices, changes_now } => {
+            let title = match (devices.is_empty(), changes_now) {
+                (true, _) => "No USB devices",
+                (_, true) => "USB devices",
+                (_, false) => "USB devices for the next start",
+            };
+            let devices = devices.iter().map(|device| Item {
+                is_on: device.is_on,
+                ..item(&device.text, Action::Usb(device.id))
+            });
+            std::iter::once(item(title, Action::None)).chain(devices).collect()
         }
     }
 }
@@ -429,6 +478,7 @@ fn draw(window: HWND, canvas: &Canvas, theme: &Theme) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::usb_menu::UsbLine;
 
     fn actions(menu: Menu, state: &State) -> Vec<Action> {
         items(menu, state).into_iter().map(|item| item.action).collect()
@@ -442,6 +492,17 @@ mod tests {
         assert!(actions(Menu::Devices, &state).contains(&Action::EjectDisc));
         state.changes_disc_now = false;
         assert_eq!(items(Menu::Devices, &state).last().unwrap().action, Action::None);
+    }
+
+    #[test]
+    fn usb_devices_come_last() {
+        let id = UsbId { vendor: 1, product: 2 };
+        let line = UsbLine { id, text: "Stick".into(), is_on: true };
+        let usb = Some(UsbState::Devices { devices: vec![line], changes_now: true });
+        let items = items(Menu::Devices, &State { usb, ..State::default() });
+        let [.., title, stick] = &items[..] else { panic!("too few") };
+        assert!(title.starts_group && title.action == Action::None);
+        assert!(stick.is_on && !stick.starts_group && stick.action == Action::Usb(id));
     }
 
     #[test]

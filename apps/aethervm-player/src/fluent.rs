@@ -427,6 +427,26 @@ impl Canvas {
         });
     }
 
+    /// Draws a square picture with premultiplied opacity, made to fit the area.
+    pub fn picture(&self, pixels: &[u8], length: u32, area: Rect) {
+        if pixels.len() != (length * length * 4) as usize {
+            return;
+        }
+        let format = D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        };
+        let properties = D2D1_BITMAP_PROPERTIES { pixelFormat: format, dpiX: 96.0, dpiY: 96.0 };
+        let size = D2D_SIZE_U { width: length, height: length };
+        let mode = D2D1_BITMAP_INTERPOLATION_MODE_LINEAR;
+        unsafe {
+            let data = Some(pixels.as_ptr().cast());
+            if let Ok(picture) = self.target.CreateBitmap(size, data, length * 4, &properties) {
+                self.target.DrawBitmap(&picture, Some(&to_rect(area)), 1.0, mode, None);
+            }
+        }
+    }
+
     pub fn icon(&self, icon: char, area: Rect, font: Font, colour: Colour) {
         self.text(icon.encode_utf8(&mut [0; 4]), area, font, Align::Centre, colour);
     }
@@ -548,6 +568,14 @@ impl Canvas {
         self.fill(area, 8.0, theme.flyout);
         self.outline(area, 8.0, 1.0, theme.control_edge);
     }
+}
+
+/// The size of a window's inside
+pub fn size_of_window(window: HWND) -> (f32, f32) {
+    let mut client = RECT::default();
+    let _ = unsafe { GetClientRect(window, &mut client) };
+    let scale = 96.0 / unsafe { GetDpiForWindow(window) }.max(1) as f32;
+    (client.right as f32 * scale, client.bottom as f32 * scale)
 }
 
 /// Answers WM_PAINT. `canvas` is kept from one time to the next. Without a `background` the window

@@ -123,6 +123,7 @@ pub fn boot(image_dir: &Path, data_dir: &Path, options: Options) -> Result<(), B
     window.connect_files(dropped);
     let (asked, actions) = mpsc::channel();
     window.connect_actions(asked);
+    window.connect_pauser(vm.pauser());
     let (visited, visits) = mpsc::channel();
     window.connect_visits(visited);
     let handle = window.handle();

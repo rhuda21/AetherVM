@@ -5,6 +5,7 @@
 //! the MIDI port are missing: their ports answer nothing, so programs do not look for them. There is
 //! no microphone, so recordings are silent.
 
+use crate::clock;
 use super::dma::Dma;
 use super::sound_output::{Output, Pace, STEP, amplify, weaker_by};
 use super::virtio_snd::Playback;
@@ -13,7 +14,6 @@ use crate::wake::{Alarm, Waker};
 use std::collections::VecDeque;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
-use std::time::Instant;
 
 pub const FIRST_PORT: u16 = 0x220;
 pub const PORT_COUNT: u8 = 16;
@@ -132,7 +132,7 @@ impl SoundBlaster {
             rate_is_for_all: false,
             old_block: 1,
             transfer: None,
-            pace: Pace::new(Instant::now()),
+            pace: Pace::new(clock::now()),
             is_done: [false; 2],
             left_line: None,
             output: Output::new(playback),
@@ -241,13 +241,13 @@ impl SoundBlaster {
 
     fn start(&mut self, transfer: Transfer) {
         self.transfer = Some(transfer);
-        self.pace = Pace::new(Instant::now());
+        self.pace = Pace::new(clock::now());
     }
 
     fn pause(&mut self, is_16: bool, is_paused: bool) {
         if let Some(transfer) = self.transfer.as_mut().filter(|it| it.is_16 == is_16) {
             transfer.is_paused = is_paused;
-            self.pace = Pace::new(Instant::now());
+            self.pace = Pace::new(clock::now());
         }
     }
 
@@ -334,7 +334,7 @@ impl SoundBlaster {
     /// Moves the samples that are due by now, but not beyond the end of a block. So the system can
     /// see each end.
     fn advance(&mut self, mem: &GuestMemory) {
-        let now = Instant::now();
+        let now = clock::now();
         let mut next = self.output.rest(now);
         if let Some(transfer) = self.transfer.filter(|transfer| !transfer.is_paused) {
             let channels = transfer.channels();
@@ -465,6 +465,7 @@ fn compressed(in_a_byte: u32, block: u32) -> Transfer {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
     use super::super::dma::tests::set_up;
     use super::super::virtio_snd::Format;
     use super::*;

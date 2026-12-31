@@ -11,6 +11,7 @@ mod pcap;
 mod sys;
 mod tcp;
 
+use crate::clock;
 use crate::devices::virtio_net::{Cable, Network};
 pub(crate) use packet::checksum;
 use packet::{be16, be32, Ipv4Packet, Mac, Route};
@@ -209,7 +210,7 @@ impl Router {
     fn wait(&mut self, poll: &mut Poll, mailbox: &Mailbox) -> io::Result<()> {
         poll.clear();
         let bell = poll.add(&mailbox.bell, true, false);
-        let mut next = Instant::now() + Duration::from_secs(10);
+        let mut next = clock::now() + Duration::from_secs(10);
         for flow in self.tcp.values_mut() {
             let (read, write) = flow.connection.interest();
             flow.poll_index = if read || write {
@@ -229,7 +230,7 @@ impl Router {
             && !mailbox.disconnected.load(Ordering::SeqCst);
         let timeout = if idle {
             // Rounded up, or the last millisecond would be spent asking again and again.
-            next.saturating_duration_since(Instant::now()).as_millis() as i32 + 1
+            next.saturating_duration_since(clock::now()).as_millis() as i32 + 1
         } else {
             0
         };
@@ -242,7 +243,7 @@ impl Router {
     }
 
     fn serve_sockets(&mut self, poll: &Poll) {
-        let now = Instant::now();
+        let now = clock::now();
         let is_ready = |index| index != NOT_POLLED && poll.is_ready(index);
         self.tcp.retain(|_, flow| {
             let ready = is_ready(flow.poll_index);
@@ -421,7 +422,7 @@ impl Router {
     /// Finds out where on the host's network the guest's traffic should go.
     fn resolve(&mut self, ip: Ipv4Addr, port: u16) -> Option<SocketAddr> {
         if ip == DNS {
-            let now = Instant::now();
+            let now = clock::now();
             let server = match self.dns_server {
                 Some((server, found)) if now - found < DNS_SERVER_LIFETIME => server,
                 _ => {
@@ -456,7 +457,7 @@ impl Router {
             let oldest = self.udp.iter().min_by_key(|(_, flow)| flow.last_used).map(|(k, _)| *k);
             oldest.and_then(|key| self.udp.remove(&key));
         }
-        let now = Instant::now();
+        let now = clock::now();
         let flow = match self.udp.entry((guest_port, to_dns)) {
             Entry::Occupied(flow) => flow.into_mut(),
             Entry::Vacant(entry) => match open_udp(&destination) {
