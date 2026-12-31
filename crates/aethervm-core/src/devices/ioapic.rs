@@ -1,4 +1,7 @@
 use super::pci::{Msi, MsiSink};
+use super::pic::Pic;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const BASE: u64 = 0xFEC0_0000;
 pub const SIZE: u64 = 0x1000;
@@ -17,6 +20,43 @@ const LEVEL: u64 = 1 << 15;
 const IN_SERVICE: u64 = 1 << 14;
 const READ_ONLY: u64 = IN_SERVICE | 1 << 12;
 
+/// The old interrupt controllers, which get the same lines as the I/O APIC.
+pub struct OldController {
+    pic: Pic,
+    /// Whether the first CPU should be interrupted. It can look without waiting for anyone.
+    request: Arc<AtomicBool>,
+    /// Makes that CPU look
+    notify: Box<dyn Fn() + Send>,
+}
+
+impl OldController {
+    pub fn new(notify: Box<dyn Fn() + Send>) -> Self {
+        Self { pic: Pic::new(), request: Arc::default(), notify }
+    }
+
+    pub fn request(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.request)
+    }
+
+    /// Makes the CPU look if it still should be interrupted. Returns whether that is so.
+    pub fn remind(&self) -> bool {
+        let wants = self.request.load(Ordering::Acquire);
+        if wants {
+            (self.notify)();
+        }
+        wants
+    }
+
+    pub fn use_pic<T>(&mut self, access: impl FnOnce(&mut Pic) -> T) -> T {
+        let result = access(&mut self.pic);
+        let wants = self.pic.wants_interrupt();
+        if self.request.swap(wants, Ordering::AcqRel) != wants && wants {
+            (self.notify)();
+        }
+        result
+    }
+}
+
 /// I/O APIC: turns the interrupt lines of devices into messages to the CPUs.
 pub struct IoApic {
     selected: u32,
@@ -25,6 +65,7 @@ pub struct IoApic {
     /// Edges that arrived while the pin was masked.
     pending: [bool; PIN_COUNT],
     sink: MsiSink,
+    pub old: Option<OldController>,
 }
 
 impl IoApic {
@@ -35,6 +76,18 @@ impl IoApic {
             level: [false; PIN_COUNT],
             pending: [false; PIN_COUNT],
             sink,
+            old: None,
+        }
+    }
+
+    /// Sets the state of a line of old devices, which both kinds of controllers have.
+    pub fn set_old_line(&mut self, line: usize, high: bool) {
+        const TIMER: usize = 0;
+        // ACPI tells that the timer is there.
+        const TIMER_PIN: usize = 2;
+        self.set_line(if line == TIMER { TIMER_PIN } else { line }, high);
+        if let Some(old) = &mut self.old {
+            old.use_pic(|pic| pic.set_line(line, high));
         }
     }
 

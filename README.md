@@ -46,6 +46,7 @@ through the Windows Hypervisor Platform and emulates the devices itself.
 
 - Starts Linux directly from its disc or disk, without firmware, in a few seconds
 - Starts other systems with UEFI firmware, from a disc, a disk or the network (PXE)
+- Starts older and 32-bit systems with a BIOS on a board like those of the late 1990s
 - Offers 3D acceleration
 - Has up to four network adapters, shared with Windows or bridged to your network
 - Changes discs and network connections while the machine runs
@@ -113,7 +114,8 @@ needs them put in by hand.
 | `images/cuttlefish/image` | An unpacked Cuttlefish x86_64 phone image | Android |
 | `images/cuttlefish/translator` | An unpacked build of Teto | 64-bit ARM apps |
 | `images/firmware` | `OVMF_CODE_4M.fd`, `OVMF_VARS_4M.fd` | Machines that start with firmware, such as Windows |
-| `images/firmware` | `efi-e1000e.rom`, `efi-e1000.rom` | Network start with the Intel cards |
+| `images/firmware` | `bios-256k.bin`, `vgabios-stdvga.bin`, `vgabios-vmware.bin`, `vgabios-virtio.bin` | Machines that start with a BIOS, such as Windows XP |
+| `images/firmware` | `efi-e1000e.rom`, `efi-e1000.rom`, `efi-pcnet.rom` | Network start with the Intel and AMD cards |
 
 - **Android image:** the one in use is
   [build 17174557](https://ci.android.com/builds/submitted/17174557/aosp_cf_x86_64_only_phone-userdebug/latest)
@@ -123,7 +125,7 @@ needs them put in by hand.
 - **ARM translator:** [Teto's builds](https://denialwm.github.io/droidloom/teto/). Its `system` folder
   must lie directly in `translator`. Without it, AetherVM refuses apps that are only made for ARM.
   The [translator](translator/README.md) folder has changes that make it faster, to build yourself.
-- **Firmware:** the files come from Ubuntu's packages `ovmf` and `ipxe-qemu`.
+- **Firmware:** the files come from Ubuntu's packages `ovmf`, `seabios` and `ipxe-qemu`.
 
 ### 3. Start
 
@@ -185,18 +187,21 @@ and Android ID. Memory is what limits how many can run at once.
 
 Start `AetherVMManager.exe` and choose **New**. **Made for** under General picks fitting devices:
 
-| | Linux | Windows |
-|---|---|---|
-| Start | Fast start if possible, otherwise firmware | Firmware |
-| Disk | Virtio | SATA |
-| Network card | Virtio | Intel 82574L |
-| Graphics card | Virtio | Basic |
-| Sound card | Virtio | USB |
+| | Linux | Windows | Windows XP |
+|---|---|---|---|
+| Start | Fast start if possible, otherwise firmware | Firmware | BIOS |
+| Disk | Virtio | SATA | IDE |
+| Network card | Virtio | Intel 82574L | AMD PCnet |
+| Graphics card | Virtio | Basic | Basic (VGA) |
+| Sound card | Virtio | USB | USB |
 
 Every choice can also be made by hand.
 
 - **Fast start** reads the boot menu on the disc or disk and loads the Linux kernel itself. It needs an
   ext2, ext3 or ext4 disk without encryption or LVM. Everything else uses the firmware.
+- **32-bit systems** need the BIOS, because the UEFI firmware is only for 64-bit ones.
+- **BIOS:** all graphics cards work with it. Windows XP has no driver of its own for the Virtio card, so
+  it only gets a simple picture there.
 - **Screen:** Linux can follow the size of the window. The View menu decides whether a small picture is
   stretched. Ctrl+Alt+Enter switches to full screen.
 - **Taking out a disk** never deletes it. Its file stays in the machine's folder.
@@ -286,12 +291,12 @@ flowchart TD
 
 | Kind | Devices |
 |---|---|
-| Graphics | virtio-gpu (2D and gfxstream), VMware SVGA II, basic display |
-| Disks | virtio-blk, SATA (AHCI) with hard disk and disc drive |
-| Network | virtio-net, Intel 82574L, Intel 82540EM |
+| Graphics | virtio-gpu (2D and gfxstream), VMware SVGA II, basic display, VGA |
+| Disks | virtio-blk, SATA (AHCI) and IDE (PIIX3), both with hard disk and disc drive |
+| Network | virtio-net, Intel 82574L, Intel 82540EM, AMD PCnet-PCI II |
 | Sound | virtio-snd, USB sound card |
 | Input | virtio-input, PS/2 keyboard, USB tablet mouse |
-| Other | virtio console and random numbers, USB 3 controller (xHCI), serial port, clock, I/O APIC, firmware flash |
+| Other | virtio console and random numbers, USB controllers (xHCI, UHCI), serial port, clock, timer, interrupt controllers (I/O APIC, 8259), firmware flash |
 
 The shared network needs no driver and no administrator rights. AetherVM contains a small router that
 ends the guest's connections and continues them with ordinary Windows sockets.
@@ -343,7 +348,7 @@ OpenGL 4.1 with an older one (Bodhi 7), and browsers have WebGL 2. OpenGL 4.3 ne
 
 - No TPM or Secure Boot, which an unmodified Windows 11 Setup asks for.
 - 3D in Windows stops at DirectX 9. It is new and has seen little testing.
-- No old-style BIOS or IDE disks, so no Windows XP.
+- The BIOS and IDE disks are new. Windows XP can be installed, but nothing older has been tried.
 - No snapshots, shared folders or shared clipboard.
 - At most 8 GB of memory and 16 cores for each machine.
 - The shared network only has IPv4. Bridging over Wi-Fi does too.
@@ -353,7 +358,7 @@ OpenGL 4.1 with an older one (Bodhi 7), and browsers have WebGL 2. OpenGL 4.3 ne
 1. DirectX 10 and 11 for Windows on the VMware card. Its first two parts, command buffers and shared
    graphics memory, are done. A Direct3D 11 renderer is next.
 2. TPM and Secure Boot
-3. Older systems such as Windows XP, with BIOS, IDE disk and AMD PCnet card
+3. Older systems: Windows 98
 4. A live shared folder, microphone and native gamepad for Android
 5. A custom Android image
 6. An own renderer for Android as an alternative. gfxstream stays as the stable choice.
@@ -366,7 +371,8 @@ AetherVM uses these projects. This repository contains none of their files, only
 - [gfxstream](https://github.com/google/gfxstream), the renderer, loaded from the installed Android SDK
 - [Teto](https://github.com/denialwm/teto), the translator for ARM apps
 - [EDK II / OVMF](https://github.com/tianocore/edk2), the firmware
-- [iPXE](https://ipxe.org/), network start for the Intel cards
+- [SeaBIOS](https://www.seabios.org/), the BIOS
+- [iPXE](https://ipxe.org/), network start for the Intel and AMD cards
 - [Npcap](https://npcap.com/), bridged networking
 
 Each has its own licence, which must be checked before passing any of its files on. AetherVM itself has

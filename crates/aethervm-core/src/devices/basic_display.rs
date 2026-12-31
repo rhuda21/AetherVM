@@ -151,6 +151,23 @@ impl Picture {
         &mut self.pixels[start..start + width * 4]
     }
 
+    /// Takes over a whole line if it is different.
+    pub fn show_line(&mut self, y: usize, pixels: &[u8]) {
+        let width = pixels.len() / 4;
+        if self.line(0, y, width) != pixels {
+            self.line_mut(0, y, width).copy_from_slice(pixels);
+        }
+    }
+
+    /// Whether the screen still shows what came from the graphics card.
+    pub fn has_card_picture(&self) -> bool {
+        self.is_on_card
+    }
+
+    pub fn change_all(&mut self) {
+        self.changed = 0..self.size.1 as usize;
+    }
+
     fn mark(&mut self, y: usize) {
         let old = self.changed.clone();
         self.changed =
@@ -161,14 +178,12 @@ impl Picture {
     pub fn follow(&mut self, memory: &HostMemory, layout: Layout) {
         self.resize(layout.size);
         if self.is_on_card {
-            self.changed = 0..layout.size.1 as usize;
+            self.change_all();
         }
         let mut now = vec![0; layout.size.0 as usize * 4];
         for y in 0..layout.size.1 as usize {
             memory.read(layout.start + y * layout.line, &mut now);
-            if self.line(0, y, layout.size.0 as usize) != now {
-                self.line_mut(0, y, layout.size.0 as usize).copy_from_slice(&now);
-            }
+            self.show_line(y, &now);
         }
     }
 
@@ -233,9 +248,10 @@ impl MappedBar {
     pub fn follow(&mut self, config: &ConfigSpace) {
         let address = self.address(config);
         // While the guest finds out the size, the address makes no sense.
-        const PLACES: Range<u32> = 0x1000_0000..0xF000_0000;
+        const PLACES: Range<u32> = 0x1000_0000..0xFEC0_0000;
         let is_on = config.read_u16(COMMAND) & COMMAND_MEMORY != 0;
-        let wanted = (is_on && PLACES.contains(&address)).then_some(address);
+        let fits = address <= PLACES.end - self.size && address >= PLACES.start;
+        let wanted = (is_on && fits).then_some(address);
         if wanted == self.mapped_at {
             return;
         }

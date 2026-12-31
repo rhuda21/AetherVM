@@ -268,7 +268,7 @@ mod tests {
         recorder.present();
         let mut again = dx::Both::new().unwrap();
         let mut count = 0;
-        replay(&path, &mut again, |_, _| count += 1);
+        replay(&path, &mut again, |entry, _| count += (entry.0 != SLOW) as i32); // On a busy computer
         _ = std::fs::remove_file(&path);
         assert_eq!((count, &first[..]), (4, &[7; 16 * 8 * 4][..]));
         assert_eq!(again.part([1, 0, 0], part).unwrap().pixels.to_vec(), first);

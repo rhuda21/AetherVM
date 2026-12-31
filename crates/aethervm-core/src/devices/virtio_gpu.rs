@@ -59,6 +59,8 @@ pub trait Display: Send {
     /// Tells how large the pictures on the GPU screen are, and how much of that, from the top left
     /// corner, is meant to be seen.
     fn crop_gpu_screen(&mut self, _picture: (u32, u32), _visible: (u32, u32)) {}
+    /// Says whether what `present` gives should be seen instead of the GPU screen.
+    fn cover_gpu_screen(&mut self, _is_covered: bool) {}
     /// Offers to show frames straight from the graphics card, for a guest with VMware's. Returns
     /// whether the display can do that whenever `show_card_screen` says so.
     fn use_card_screen(&mut self, _screen: CardScreen) -> bool {

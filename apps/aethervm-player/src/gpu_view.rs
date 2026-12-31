@@ -31,7 +31,7 @@ pub struct GpuView {
     /// The size of the renderer's pictures, and of the part to show
     crop: ((u32, u32), (u32, u32)),
     /// Dropping it would end the display.
-    _target: IDCompositionTarget,
+    target: IDCompositionTarget,
 }
 
 impl GpuView {
@@ -48,9 +48,8 @@ impl GpuView {
             visual.SetBitmapInterpolationMode(
                 DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
             )?;
-            target.SetRoot(&visual)?;
             let crop = ((1, 1), (1, 1));
-            let view = Self { screen, hidden, device, visual, crop, _target: target };
+            let view = Self { screen, hidden, device, visual, crop, target };
             view.place(area, rotation)?;
             if GetWindow(hidden, GW_CHILD).is_err() {
                 return Err(E_FAIL.into()); // The renderer refused.
@@ -95,6 +94,15 @@ impl GpuView {
             let whole_height = whole(height, picture.1, visible.1);
             self.screen.place(self.hidden.0, 0, 0, whole_width, whole_height);
             self.visual.SetTransform2(&transform)?;
+            self.target.SetRoot(&self.visual)?;
+            self.device.cast::<IDCompositionDevice2>()?.Commit()
+        }
+    }
+
+    /// Uncovers the window until `place` is called.
+    pub fn hide(&self) -> Result<()> {
+        unsafe {
+            self.target.SetRoot(None)?;
             self.device.cast::<IDCompositionDevice2>()?.Commit()
         }
     }

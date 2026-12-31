@@ -31,9 +31,17 @@ const GRAPHICS_FILE: &str = "graphics.rec";
 const FIRMWARE_FOLDER: &str = "firmware";
 const FIRMWARE_CODE: &str = "OVMF_CODE_4M.fd";
 const FIRMWARE_SETTINGS: &str = "OVMF_VARS_4M.fd";
-/// The firmware's drivers for the Intel network cards, from iPXE
-const INTEL_ROMS: [(NetworkCard, &str); 2] =
-    [(NetworkCard::Intel82574, "efi-e1000e.rom"), (NetworkCard::Intel82540, "efi-e1000.rom")];
+/// The BIOS and its part for the graphics card, from SeaBIOS
+const BIOS_CODE: &str = "bios-256k.bin";
+const BIOS_SCREEN: &str = "vgabios-stdvga.bin";
+const BIOS_VMWARE_SCREEN: &str = "vgabios-vmware.bin";
+const BIOS_VIRTIO_SCREEN: &str = "vgabios-virtio.bin";
+/// The drivers of the firmware and the BIOS for the older network cards, from iPXE
+const NETWORK_ROMS: [(NetworkCard, &str); 3] = [
+    (NetworkCard::Intel82574, "efi-e1000e.rom"),
+    (NetworkCard::Intel82540, "efi-e1000.rom"),
+    (NetworkCard::Pcnet, "efi-pcnet.rom"),
+];
 /// The settings of a machine's own firmware
 const OWN_FIRMWARE_SETTINGS: &str = "firmware settings.fd";
 /// Lists the discs that were used last, beside the machines.
@@ -63,13 +71,16 @@ pub enum Start {
     Fast,
     /// Like a real PC
     Firmware,
+    /// Like an older PC
+    Bios,
 }
 
 impl Start {
-    const NAMES: [(Self, &str); 3] = [
+    const NAMES: [(Self, &str); 4] = [
         (Self::Automatic, "automatic"),
         (Self::Fast, "fast"),
         (Self::Firmware, "firmware"),
+        (Self::Bios, "bios"),
     ];
 }
 
@@ -80,6 +91,8 @@ pub enum DiskType {
     Virtio,
     /// Known to every system since Windows Vista
     Sata,
+    /// Known to every system since the nineties. Only a machine with a BIOS has it.
+    Ide,
 }
 
 /// The graphics card of a machine.
@@ -107,11 +120,13 @@ const SOUND_CARDS: [(SoundCard, &str); 3] =
     [(SoundCard::Off, "off"), (SoundCard::Virtio, "virtio"), (SoundCard::Usb, "usb")];
 const GRAPHICS: [(Graphics, &str); 3] =
     [(Graphics::Virtio, "virtio"), (Graphics::Basic, "basic"), (Graphics::VmWare, "vmware")];
-const DISK_TYPES: [(DiskType, &str); 2] = [(DiskType::Virtio, "virtio"), (DiskType::Sata, "sata")];
-const NETWORK_CARDS: [(NetworkCard, &str); 3] = [
+const DISK_TYPES: [(DiskType, &str); 3] =
+    [(DiskType::Virtio, "virtio"), (DiskType::Sata, "sata"), (DiskType::Ide, "ide")];
+const NETWORK_CARDS: [(NetworkCard, &str); 4] = [
     (NetworkCard::Virtio, "virtio"),
     (NetworkCard::Intel82574, "intel"),
     (NetworkCard::Intel82540, "intel-82540em"),
+    (NetworkCard::Pcnet, "pcnet"),
 ];
 const BOOT_DEVICES: [(BootDevice, &str); 3] =
     [(BootDevice::Disc, "disc"), (BootDevice::Disk, "disk"), (BootDevice::Network, "network")];
@@ -484,7 +499,7 @@ pub fn run(folder: &Path) -> Result<(), Box<dyn Error>> {
     let disk = folder.join(androids::DISK);
     let was_installed = config.has_disk && linux_boot::has_system(&disk);
     let linux = match config.start {
-        Start::Firmware => None,
+        Start::Firmware | Start::Bios => None,
         _ => match fast_source(&config, &disk, was_installed) {
             Some(image) => linux_boot::find(image)
                 .map_err(|e| format!("{} cannot be read: {e}", image.display()))?,
@@ -495,7 +510,7 @@ pub fn run(folder: &Path) -> Result<(), Box<dyn Error>> {
         && config.has_network()
         && config.boot_order.contains(&BootDevice::Network);
     let is_empty = config.disc.is_none() && !(config.has_disk && disk.exists());
-    if config.start != Start::Firmware && is_empty && !can_use_network {
+    if !matches!(config.start, Start::Firmware | Start::Bios) && is_empty && !can_use_network {
         return Err(if config.has_disk { NO_SYSTEM } else { NOTHING_TO_START }.into());
     }
     if linux.is_none() && config.start == Start::Fast {
@@ -510,12 +525,18 @@ pub fn run(folder: &Path) -> Result<(), Box<dyn Error>> {
 
     let mut vm = VirtualMachine::new(config.memory_mb as usize * MB, config.cores)?;
     let has_firmware = linux.is_none();
-    if has_firmware {
+    let has_bios = config.start == Start::Bios;
+    if has_bios {
+        install_bios(&mut vm, config.graphics)?;
+    } else if has_firmware {
         install_firmware(&mut vm, folder)?;
+        if config.disk_type == DiskType::Ide {
+            config.disk_type = DiskType::Sata; // The closest that newer boards have
+        }
     }
-    let is_sata = config.disk_type == DiskType::Sata;
-    let sata_disk = (config.has_disk && is_sata).then_some(disk.as_path());
-    if config.has_disk && !is_sata {
+    let is_virtio = config.disk_type == DiskType::Virtio;
+    let own_disk = (config.has_disk && !is_virtio).then_some(disk.as_path());
+    if config.has_disk && is_virtio {
         crate::attach_disk(&mut vm, &disk, false)?;
     }
     let mut drive = None;
@@ -528,7 +549,12 @@ pub fn run(folder: &Path) -> Result<(), Box<dyn Error>> {
         remember_disc(folder, disc);
     }
     let tray = drive.as_ref().map(CdDrive::tray);
-    vm.attach_sata(drive, sata_disk)
+    let attached = if has_bios && config.disk_type != DiskType::Sata {
+        vm.attach_ide(drive, own_disk)
+    } else {
+        vm.attach_sata(drive, own_disk)
+    };
+    attached
         .map_err(|e| format!("cannot open disk {}: {e}", disk.display()))?;
     vm.set_boot_order(&config.boot_order);
     vm.set_id(own_id(folder));
@@ -540,7 +566,7 @@ pub fn run(folder: &Path) -> Result<(), Box<dyn Error>> {
     let screen = Screen::open(config.screen, follows, folder.into(), tray)?;
     let input = screen.input();
     let has_gpu = match config.graphics {
-        Graphics::Virtio => attach_screen(&mut vm, screen, config.gpu, folder),
+        Graphics::Virtio => attach_screen(&mut vm, screen, config.gpu, folder)?,
         Graphics::VmWare => {
             let file = folder.join(GRAPHICS_FILE);
             if std::fs::metadata(&file).is_ok_and(|file| file.len() == 0) {
@@ -558,15 +584,17 @@ pub fn run(folder: &Path) -> Result<(), Box<dyn Error>> {
         vm.use_usb_sound_card();
     }
     input.connect(vm.attach_keyboard(), vm.attach_mouse());
-    vm.attach_rng();
+    if config.start != Start::Bios {
+        vm.attach_rng(); // Old systems have no driver for it.
+    }
     let starts_from_network = has_firmware && config.boot_order.contains(&BootDevice::Network);
     let mut plugs = Vec::new();
     for (i, adapter) in config.adapters.iter().enumerate().filter(|(_, it)| it.is_there()) {
-        let rom = INTEL_ROMS.iter().find(|known| known.0 == adapter.card);
+        let rom = NETWORK_ROMS.iter().find(|known| known.0 == adapter.card);
         if let Some((_, rom)) = rom.filter(|_| starts_from_network) {
             let file = home().with_file_name(FIRMWARE_FOLDER).join(rom);
             match fs::read(&file) {
-                Ok(rom) => vm.set_intel_rom(rom),
+                Ok(rom) => vm.set_network_rom(rom),
                 Err(e) => eprintln!(
                     "[AetherVM] The Intel card cannot start from the network: {}: {e}",
                     file.display()
@@ -687,15 +715,37 @@ fn install_firmware(vm: &mut VirtualMachine, folder: &Path) -> Result<(), String
     vm.install_firmware(&code, &settings).map_err(fail)
 }
 
+/// Lets the machine start with a BIOS, like older PCs.
+fn install_bios(vm: &mut VirtualMachine, graphics: Graphics) -> Result<(), String> {
+    let source = home().with_file_name(FIRMWARE_FOLDER);
+    let read = |name| {
+        fs::read(source.join(name))
+            .map_err(|e| format!("The BIOS in {} cannot be used: {e}", source.join(name).display()))
+    };
+    let screen = match graphics {
+        Graphics::Virtio => BIOS_VIRTIO_SCREEN,
+        Graphics::VmWare => BIOS_VMWARE_SCREEN,
+        Graphics::Basic => BIOS_SCREEN,
+    };
+    let (code, screen) = (read(BIOS_CODE)?, read(screen)?);
+    println!("[AetherVM] Starting with a BIOS");
+    vm.install_bios(&code, screen).map_err(|e| format!("The BIOS cannot be used: {e}"))
+}
+
 /// Returns whether Linux can draw on the graphics card.
-fn attach_screen(vm: &mut VirtualMachine, screen: Screen, gpu: bool, folder: &Path) -> bool {
+fn attach_screen(
+    vm: &mut VirtualMachine,
+    screen: Screen,
+    gpu: bool,
+    folder: &Path,
+) -> windows::core::Result<bool> {
     let renderer = if gpu { gpu::find_renderer() } else { None };
     let Some(renderer) = renderer else {
         if gpu {
             println!("[AetherVM] Drawing on the CPU: no Android SDK with the emulator was found.");
         }
-        vm.attach_display(Box::new(screen));
-        return false;
+        vm.attach_display(Box::new(screen))?;
+        return Ok(false);
     };
     if let Err(e) = gpu::add_linux_layer(folder) {
         println!("[AetherVM] Linux programs may not reach the GPU: {e}");
@@ -703,12 +753,12 @@ fn attach_screen(vm: &mut VirtualMachine, screen: Screen, gpu: bool, folder: &Pa
     match vm.attach_accelerated_display(Box::new(screen), &renderer) {
         Ok(()) => {
             println!("[AetherVM] Drawing on the GPU with {}", renderer.display());
-            true
+            Ok(true)
         }
         Err((screen, e)) => {
             println!("[AetherVM] Drawing on the CPU: cannot use {}: {e}", renderer.display());
-            vm.attach_display(screen);
-            false
+            vm.attach_display(screen)?;
+            Ok(false)
         }
     }
 }
@@ -756,7 +806,7 @@ mod tests {
                     card: NetworkCard::Intel82540,
                     bridge_to: Some("Ethernet 2".into()),
                 },
-                Adapter { connection: Connection::Shared, ..Adapter::NONE },
+                Adapter { connection: Connection::Shared, card: NetworkCard::Pcnet, bridge_to: None },
                 Adapter { connection: Connection::Unplugged, ..Adapter::NONE },
                 Adapter { card: NetworkCard::Intel82574, ..Adapter::NONE },
             ],
@@ -766,9 +816,11 @@ mod tests {
             newer_vmware: SvgaLevel::DirectX11,
         };
         assert_eq!(Config::parse(&config.to_text()), config);
+        let old = Config { start: Start::Bios, disk_type: DiskType::Ide, ..config };
+        assert_eq!(Config::parse(&old.to_text()), old);
         assert_eq!(Config::parse(&Config::default().to_text()), Config::default());
         let wrong = "cores = 0\nmemory_mb = 999999\nscreen = 5x5\ndisk_gb = x\nnonsense\n\
-                     boot_order = disk, disk\ndisk_type = ide";
+                     boot_order = disk, disk\ndisk_type = scsi";
         assert_eq!(Config::parse(wrong), Config::default());
         let connection = |text| Config::parse(text).adapters[0].connection;
         assert_eq!(connection("network = on"), Connection::Shared);

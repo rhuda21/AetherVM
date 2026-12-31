@@ -215,10 +215,11 @@ pub fn cores_text(count: u32) -> String {
 }
 
 /// The ways to start, as the user reads them
-const STARTS: [(Start, &str); 3] = [
+const STARTS: [(Start, &str); 4] = [
     (Start::Automatic, "Automatic"),
     (Start::Fast, "Fast start"),
     (Start::Firmware, "Firmware"),
+    (Start::Bios, "BIOS (older systems)"),
 ];
 
 const BOOT_ORDERS: [&[BootDevice]; 8] = {
@@ -235,8 +236,11 @@ const BOOT_ORDERS: [&[BootDevice]; 8] = {
     ]
 };
 
-const DISK_TYPES: [(DiskType, &str); 2] =
-    [(DiskType::Virtio, "Virtio (fastest)"), (DiskType::Sata, "SATA")];
+const DISK_TYPES: [(DiskType, &str); 3] = [
+    (DiskType::Virtio, "Virtio (fastest)"),
+    (DiskType::Sata, "SATA"),
+    (DiskType::Ide, "IDE (older)"),
+];
 
 const GRAPHICS: [(Graphics, &str); 3] = [
     (Graphics::Virtio, "Virtio (fastest)"),
@@ -255,6 +259,7 @@ const SOUND_CARDS: [(SoundCard, &str); 3] = [
 enum Guest {
     Linux,
     Windows,
+    WindowsXp,
     /// The user has chosen the devices one by one.
     Other,
 }
@@ -264,16 +269,18 @@ impl Guest {
         match self {
             Self::Linux => "Linux",
             Self::Windows => "Windows",
+            Self::WindowsXp => "Windows XP",
             Self::Other => "Own choice",
         }
         .into()
     }
 }
 
-const NETWORK_CARDS: [(NetworkCard, &str); 3] = [
+const NETWORK_CARDS: [(NetworkCard, &str); 4] = [
     (NetworkCard::Virtio, "Virtio (fastest)"),
     (NetworkCard::Intel82574, "Intel 82574L"),
     (NetworkCard::Intel82540, "Intel 82540EM (older)"),
+    (NetworkCard::Pcnet, "AMD PCnet (oldest)"),
 ];
 
 pub fn boot_order_text(order: &[BootDevice]) -> String {
@@ -324,9 +331,11 @@ pub fn network_text(config: &Config) -> String {
         Some(name) if first.connection == Connection::Bridged => format!("Bridged to {name}"),
         _ => connection_text(first.connection),
     };
-    if first.card != NetworkCard::Virtio {
-        text += ", Intel card";
-    }
+    text += match first.card {
+        NetworkCard::Virtio => "",
+        NetworkCard::Pcnet => ", AMD card",
+        _ => ", Intel card",
+    };
     match there.count() {
         0 => text,
         others => format!("{text}, and {others} more"),
@@ -395,11 +404,20 @@ impl Page {
         let adapters = self.config.adapters.iter().enumerate();
         let mut cards = adapters.filter(|(i, it)| *i == 0 || it.is_there()).map(|(_, it)| it.card);
         let has_virtio = cards.clone().any(|card| card == NetworkCard::Virtio);
+        let has_old = cards.clone().any(|card| card == NetworkCard::Pcnet);
         let has_intel = cards.any(|card| card != NetworkCard::Virtio);
+        if start == Start::Bios {
+            let fits = disk_type == DiskType::Ide
+                && graphics != Graphics::Virtio
+                && !has_virtio
+                && sound != SoundCard::Virtio;
+            return if fits { Guest::WindowsXp } else { Guest::Other };
+        }
         match (disk_type, graphics) {
             (DiskType::Virtio, Graphics::Virtio) if !has_intel => Guest::Linux,
             (DiskType::Sata, Graphics::Basic | Graphics::VmWare)
                 if !has_virtio
+                    && !has_old // New Windows has no driver for it anymore.
                     && start != Start::Fast && sound != SoundCard::Virtio =>
             {
                 Guest::Windows
@@ -409,7 +427,7 @@ impl Page {
     }
 
     fn guests(&self) -> Vec<Guest> {
-        with_current(&[Guest::Linux, Guest::Windows], self.guest())
+        with_current(&[Guest::Linux, Guest::Windows, Guest::WindowsXp], self.guest())
     }
 
     /// Chooses the devices that a system has drivers for, and enough room for Windows.
@@ -438,8 +456,35 @@ impl Page {
                     config.disk_gb = config.disk_gb.max(60);
                 }
             }
+            Guest::WindowsXp => {
+                self.set_start(Start::Bios);
+                let config = &mut self.config;
+                config.adapters.iter_mut().for_each(|it| it.card = NetworkCard::Pcnet);
+                config.sound = SoundCard::Usb;
+            }
             Guest::Other => {}
         }
+    }
+
+    /// Chooses a way to start. The BIOS and the firmware each know only some disks, and older
+    /// systems have no driver for the Virtio graphics card.
+    fn set_start(&mut self, start: Start) {
+        let config = &mut self.config;
+        if start == Start::Bios && config.start != start {
+            config.disk_type = DiskType::Ide;
+            if config.graphics == Graphics::Virtio {
+                config.graphics = Graphics::Basic;
+            }
+        } else if start != Start::Bios && config.disk_type == DiskType::Ide {
+            config.disk_type = DiskType::Sata;
+        }
+        config.start = start;
+    }
+
+    fn disk_types(&self) -> Vec<DiskType> {
+        let has_bios = self.config.start == Start::Bios;
+        let odd = if has_bios { DiskType::Virtio } else { DiskType::Ide };
+        DISK_TYPES.map(|known| known.0).into_iter().filter(|&kind| kind != odd).collect()
     }
 
     fn core_counts(&self) -> Vec<u32> {
@@ -527,7 +572,7 @@ impl Page {
                 list(GRAPHICS.map(|known| known.0).to_vec(), config.graphics, graphics_text)
             }
             Control::DiskType => {
-                list(DISK_TYPES.map(|known| known.0).to_vec(), config.disk_type, disk_type_text)
+                list(self.disk_types(), config.disk_type, disk_type_text)
             }
             Control::NetworkCard => {
                 let cards = NETWORK_CARDS.map(|known| known.0).to_vec();
@@ -573,11 +618,11 @@ impl Page {
         match control {
             Control::Memory => self.config.memory_mb = self.memory_sizes()[line],
             Control::Cores => self.config.cores = self.core_counts()[line],
-            Control::Start => self.config.start = STARTS[line].0,
+            Control::Start => self.set_start(STARTS[line].0),
             Control::BootOrder => self.config.boot_order = self.boot_orders().swap_remove(line),
             Control::Guest => self.set_guest(self.guests()[line]),
             Control::Graphics => self.config.graphics = GRAPHICS[line].0,
-            Control::DiskType => self.config.disk_type = DISK_TYPES[line].0,
+            Control::DiskType => self.config.disk_type = self.disk_types()[line],
             Control::NetworkCard => {
                 self.config.adapters[self.adapter].card = NETWORK_CARDS[line].0;
             }
@@ -633,7 +678,11 @@ impl Page {
 
     /// Only the fast start can tell Linux to do that.
     fn can_use_opengl(&self) -> bool {
-        self.has_virtio_graphics() && self.config.gpu && self.config.start != Start::Firmware
+        self.has_virtio_graphics() && self.config.gpu && self.can_start_fast()
+    }
+
+    fn can_start_fast(&self) -> bool {
+        matches!(self.config.start, Start::Automatic | Start::Fast)
     }
 
     fn is_enabled(&self, control: Control) -> bool {
@@ -830,6 +879,18 @@ impl Page {
         canvas.text(text, title, Font::Title, Align::Left, theme.text);
         for (card, control, icon, title, mut explanation) in self.cards() {
             match control {
+                Control::Start if self.config.start != Start::Fast => {
+                    explanation = "32-bit systems need the BIOS";
+                }
+                Control::Graphics if self.config.start == Start::Bios => {
+                    explanation = "Windows XP has no driver for Virtio";
+                }
+                Control::DiskType if self.config.start == Start::Bios => {
+                    explanation = "Windows XP needs IDE";
+                }
+                Control::NetworkCard if self.config.start == Start::Bios => {
+                    explanation = "Windows XP needs the AMD one";
+                }
                 Control::Follow | Control::OpenGl if !self.has_virtio_graphics() => {
                     explanation = "Needs the Virtio graphics card";
                 }
@@ -854,7 +915,7 @@ impl Page {
                 Control::Network => {
                     explanation = about_network(self.adapter().connection, self.can_bridge);
                 }
-                Control::OpenGl if self.config.start == Start::Firmware => {
+                Control::OpenGl if !self.can_start_fast() => {
                     explanation = "Only works with the fast start";
                 }
                 _ => {}
@@ -1386,7 +1447,7 @@ mod tests {
     #[test]
     fn one_choice_fits_everything_to_windows() {
         let mut page = page();
-        assert_eq!(page.lines(Control::Guest), (vec!["Linux".into(), "Windows".into()], 0));
+        assert_eq!(page.lines(Control::Guest), (vec!["Linux".into(), "Windows".into(), "Windows XP".into()], 0));
         pick(&mut page, Control::Guest, "Windows");
         let config = &page.config;
         assert_eq!((config.start, config.disk_type), (Start::Firmware, DiskType::Sata));
@@ -1402,9 +1463,25 @@ mod tests {
         pick(&mut page, Control::Graphics, "VMware (new)");
         assert_eq!(page.guest(), Guest::Windows);
         pick(&mut page, Control::Start, "Fast start");
-        assert_eq!(page.lines(Control::Guest).0, ["Linux", "Windows", "Own choice"]);
+        assert_eq!(page.lines(Control::Guest).0, ["Linux", "Windows", "Windows XP", "Own choice"]);
         pick(&mut page, Control::Guest, "Linux");
         assert_eq!((page.guest(), page.config.start), (Guest::Linux, Start::Automatic));
+
+        pick(&mut page, Control::Guest, "Windows XP");
+        let config = &page.config;
+        assert_eq!((config.start, config.disk_type), (Start::Bios, DiskType::Ide));
+        assert_eq!((config.graphics, config.sound), (Graphics::Basic, SoundCard::Usb));
+        assert_eq!(page.guest(), Guest::WindowsXp);
+        assert!(!page.is_enabled(Control::OpenGl));
+        assert_eq!(page.config.graphics, Graphics::Basic);
+        assert_eq!(page.lines(Control::DiskType).0, ["SATA", "IDE (older)"]);
+        assert_eq!(page.config.adapters[0].card, NetworkCard::Pcnet);
+        // The firmware knows no IDE disks.
+        pick(&mut page, Control::Start, "Firmware");
+        assert_eq!(page.config.disk_type, DiskType::Sata);
+        assert_eq!(page.guest(), Guest::Other);
+        pick(&mut page, Control::NetworkCard, "Intel 82574L");
+        assert_eq!(page.guest(), Guest::Windows);
     }
 
     #[test]

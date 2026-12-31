@@ -1,6 +1,6 @@
 use crate::devices::fw_cfg::TableLoader;
 use crate::devices::pci;
-use crate::memory::GuestMemory;
+use crate::memory::{GuestMemory, OLD_SCREEN};
 
 const TABLES_ADDR: usize = 0x000E_0000;
 // Relative to the first table
@@ -10,6 +10,17 @@ const MADT: usize = 0x200;
 const FADT: usize = 0x300;
 const FACS: usize = 0x400;
 const DSDT: usize = 0x440;
+
+/// Who reads the tables.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Reader {
+    /// Linux, right at its start. It gets the minimum that it needs.
+    Linux,
+    /// Any system that UEFI firmware starts
+    Uefi,
+    /// Any system that a BIOS starts, which may be old
+    Bios,
+}
 
 /// Where PCI devices may be placed in memory: from the first up to, not including, the second address.
 struct Windows {
@@ -46,16 +57,22 @@ fn aml_package(body: &[u8]) -> Vec<u8> {
 /// }
 /// Scope (\_PR) { Processor (CP00, 0, 0, 0) {}... }
 /// ```
-fn windows_aml(cpu_count: u32) -> Vec<u8> {
-    let resources = [
-        0x47, 0x01, 0x60, 0, 0x60, 0, 1, 1, 0x47, 0x01, 0x64, 0, 0x64, 0, 1, 1, 0x22, 0x02, 0, 0x79, 0,
-    ];
-    let mut buffer = vec![0x0A, resources.len() as u8];
-    buffer.extend(resources);
-    let mut keyboard = b"KBD0\x08_HID\x0C\x41\xD0\x03\x03\x08_CRS\x11".to_vec();
-    keyboard.extend(aml_package(&buffer));
-    let mut system = b"\\_SB_\x5B\x82".to_vec();
-    system.extend(aml_package(&keyboard));
+fn windows_aml(cpu_count: u32, reader: Reader) -> Vec<u8> {
+    let keyboard = old_device_aml("KBD0", 0x0303, &[(0x60, 1), (0x64, 1)], Some(1));
+    let system = if reader == Reader::Bios {
+        // Windows XP's ACPI driver crashes if a device with an interrupt starts before the PCI bus.
+        // So they are where they really are, behind the board's part for old devices:
+        //     Scope (\_SB.PCI0) { Device (ISA0) { Name (_ADR, 0x00010000) ... } }
+        let mut old = b"ISA0\x08_ADR\x0C\0\0\x01\0".to_vec();
+        old.extend(keyboard);
+        old.extend(old_device_aml("RTC0", 0x0B00, &[(0x70, 2)], Some(8)));
+        // Not to be used for anything else
+        let taken = [(PM1_STATUS, 64), (0x510, 12), (0x4D0, 2)];
+        old.extend(old_device_aml("RES0", 0x0C02, &taken, None));
+        [b"\\\x2E_SB_PCI0\x5B\x82", &aml_package(&old)[..]].concat()
+    } else {
+        [b"\\_SB_", &keyboard[..]].concat()
+    };
 
     let mut processors = b"\\_PR_".to_vec();
     for id in 0..cpu_count {
@@ -66,6 +83,28 @@ fn windows_aml(cpu_count: u32) -> Vec<u8> {
     }
     let scope = |body: &[u8]| [&[0x10], &aml_package(body)[..]].concat();
     [scope(&system), scope(&processors)].concat()
+}
+
+/// AML for a device from the time before PCI, with its PNP number, its ports and its interrupt.
+fn old_device_aml(name: &str, number: u16, ports: &[(u16, u8)], line: Option<u8>) -> Vec<u8> {
+    let mut resources = Vec::new();
+    for &(port, count) in ports {
+        let [low, high] = port.to_le_bytes();
+        resources.extend([0x47, 0x01, low, high, low, high, 1, count]);
+    }
+    if let Some(line) = line {
+        let [low, high] = (1u16 << line).to_le_bytes();
+        resources.extend([0x22, low, high]);
+    }
+    resources.extend([0x79, 0]);
+    let mut buffer = vec![0x0A, resources.len() as u8];
+    buffer.extend(resources);
+    let mut device = name.as_bytes().to_vec();
+    device.extend(b"\x08_HID\x0C\x41\xD0");
+    device.extend(number.to_be_bytes());
+    device.extend(b"\x08_CRS\x11");
+    device.extend(aml_package(&buffer));
+    [&[0x5B, 0x82], &aml_package(&device)[..]].concat()
 }
 
 /// AML for the PCI root bus, equivalent to:
@@ -80,7 +119,8 @@ fn windows_aml(cpu_count: u32) -> Vec<u8> {
 ///     Name (_PRT, Package () { Package () { slot, INTA, 0, I/O APIC input }... })
 /// } }
 /// ```
-fn pci_root_aml(windows: &Windows) -> Vec<u8> {
+fn pci_root_aml(windows: &Windows, reader: Reader) -> Vec<u8> {
+    let is_old = reader == Reader::Bios;
     let mut crs = vec![0x88, 0x0D, 0x00, 2, 0x0C, 0x00]; // Word address space: bus numbers
     for word in [0u16, 0, 0, 0, 1] {
         crs.extend(word.to_le_bytes()); // Granularity, min, max, translation, length
@@ -91,15 +131,27 @@ fn pci_root_aml(windows: &Windows) -> Vec<u8> {
     for dword in [0, start, end - 1, 0, end - start] {
         crs.extend(dword.to_le_bytes());
     }
-    crs.extend([0x8A, 0x2B, 0x00, 0, 0x0C, 0x07]); // QWord: prefetchable read/write memory
-    let (start, end) = windows.high;
-    for qword in [0, start, end - 1, 0, end - start] {
-        crs.extend(qword.to_le_bytes());
+    if is_old {
+        // The old graphics card. Windows XP does not understand the next kind.
+        crs.extend([0x87, 0x17, 0x00, 0, 0x0C, 0x01]);
+        let (start, end) = (OLD_SCREEN.start as u32, OLD_SCREEN.end as u32);
+        for dword in [0, start, end - 1, 0, end - start] {
+            crs.extend(dword.to_le_bytes());
+        }
+    } else {
+        crs.extend([0x8A, 0x2B, 0x00, 0, 0x0C, 0x07]); // QWord: prefetchable read/write memory
+        let (start, end) = windows.high;
+        for qword in [0, start, end - 1, 0, end - start] {
+            crs.extend(qword.to_le_bytes());
+        }
     }
-    crs.extend([0x88, 0x0D, 0x00, 1, 0x0C, 0x03]); // Word address space: ports
-    let (start, end) = pci::PORTS;
-    for word in [0, start, end - 1, 0, end - start] {
-        crs.extend((word as u16).to_le_bytes());
+    // Devices like disk controllers and graphics cards also use the ports from before PCI.
+    let ports = if is_old { vec![(0, 0xCF8), (0xD00, 0x1_0000)] } else { vec![pci::PORTS] };
+    for (start, end) in ports {
+        crs.extend([0x88, 0x0D, 0x00, 1, 0x0C, 0x03]); // Word address space: ports
+        for word in [0, start, end - 1, 0, end - start] {
+            crs.extend((word as u16).to_le_bytes());
+        }
     }
     crs.extend([0x79, 0x00]); // End tag
 
@@ -152,22 +204,32 @@ pub fn write_acpi_tables(mem: &GuestMemory, cpu_count: u32) {
         low: (pci::MMIO_BASE, pci::MMIO_BASE + pci::MMIO_SIZE),
         high: (pci::SHARED_MEMORY_BASE, pci::SHARED_MEMORY_BASE + pci::SHARED_MEMORY_SIZE),
     };
-    mem.write_bytes(TABLES_ADDR, &build_tables(TABLES_ADDR as u32, cpu_count, &windows, false));
+    mem.write_bytes(TABLES_ADDR, &build_tables(TABLES_ADDR as u32, cpu_count, &windows, Reader::Linux));
 }
 
 /// The files with which the firmware makes the tables. It places the devices itself, and the tables
 /// too: `loader` tells it which places in them depend on that.
-pub fn firmware_files(mem: &GuestMemory, cpu_count: u32) -> Vec<(&'static str, Vec<u8>)> {
+pub fn firmware_files(
+    mem: &GuestMemory,
+    cpu_count: u32,
+    reader: Reader,
+) -> Vec<(&'static str, Vec<u8>)> {
     const FIRST: &str = "etc/acpi/rsdp";
     const TABLES: &str = "etc/acpi/tables";
     let low_end = mem.regions().next().map_or(0, |(start, size)| start + size) as u32;
     // OVMF uses the end of what the processor can address, but at most 46 bits.
     let address_bits = std::arch::x86_64::__cpuid(0x8000_0008).eax & 0xFF;
+    // The BIOS begins at the end of the space, below the I/O APIC.
+    const BIOS_WINDOW_END: u32 = 0xFEC0_0000;
+    let end = match reader {
+        Reader::Bios => BIOS_WINDOW_END,
+        _ => pci::MMIO_BASE + pci::MMIO_SIZE,
+    };
     let windows = Windows {
-        low: (low_end, pci::MMIO_BASE + pci::MMIO_SIZE),
+        low: (low_end, end),
         high: (pci::SHARED_MEMORY_BASE, 1 << address_bits.clamp(36, 46)),
     };
-    let mut tables = build_tables(0, cpu_count, &windows, true);
+    let mut tables = build_tables(0, cpu_count, &windows, reader);
     let first = tables[RSDP..RSDP + RSDP_SIZE].to_vec();
     let mut loader = TableLoader::default().load(FIRST, 16, true).load(TABLES, 64, false);
     let pointers = [(FADT + 36, FACS), (FADT + 40, DSDT), (RSDT + 36, MADT), (RSDT + 40, FADT)];
@@ -189,9 +251,11 @@ pub fn firmware_files(mem: &GuestMemory, cpu_count: u32) -> Vec<(&'static str, V
 const RSDP_SIZE: usize = 20;
 
 /// Makes ACPI tables (RSDP -> RSDT -> MADT + FADT -> DSDT) for the address `base`, including ISA
-/// Interrupt Source Overrides so Linux maps IRQ 4 (COM1) -> GSI 4 on the I/O APIC. They are the
-/// minimum that Linux needs, unless they should be `complete` as for Windows.
-fn build_tables(base: u32, cpu_count: u32, windows: &Windows, complete: bool) -> Vec<u8> {
+/// Interrupt Source Overrides so Linux maps IRQ 4 (COM1) -> GSI 4 on the I/O APIC.
+fn build_tables(base: u32, cpu_count: u32, windows: &Windows, reader: Reader) -> Vec<u8> {
+    let complete = reader != Reader::Linux;
+    // Windows XP knows version 3 too, but older ones only the first.
+    let is_long = reader == Reader::Uefi;
     let mut tables = Vec::new();
     let mut place = |at: usize, table: &[u8]| {
         if tables.len() < at + table.len() {
@@ -216,9 +280,9 @@ fn build_tables(base: u32, cpu_count: u32, windows: &Windows, complete: bool) ->
     madt[16..24].copy_from_slice(b"AETHERVM");
     madt[24..28].copy_from_slice(&1u32.to_le_bytes());
 
-    // Local APIC address = 0xFEE00000, Flags = 0 (no dual-8259 legacy PIC)
+    // Local APIC address = 0xFEE00000, Flags = whether there is a dual-8259 legacy PIC
     madt[36..40].copy_from_slice(&0xFEE0_0000u32.to_le_bytes());
-    madt[40..44].copy_from_slice(&0u32.to_le_bytes());
+    madt[40..44].copy_from_slice(&u32::from(reader == Reader::Bios).to_le_bytes());
 
     // Subtable 0: I/O APIC (Type 1, Len 12, I/O APIC ID 0, Reserved 0, Addr 0xFEC00000, GSI Base 0)
     madt[44] = 1;
@@ -249,10 +313,10 @@ fn build_tables(base: u32, cpu_count: u32, windows: &Windows, complete: bool) ->
 
     // 2. DSDT: 36-byte header, then AML describing the PCI root bus
     let mut dsdt = vec![0u8; 36];
-    dsdt.extend(pci_root_aml(windows));
+    dsdt.extend(pci_root_aml(windows, reader));
     dsdt.extend(POWER_OFF_AML);
     if complete {
-        dsdt.extend(windows_aml(cpu_count));
+        dsdt.extend(windows_aml(cpu_count, reader));
     }
     let dsdt_len = dsdt.len() as u32;
     dsdt[0..4].copy_from_slice(b"DSDT");
@@ -271,11 +335,11 @@ fn build_tables(base: u32, cpu_count: u32, windows: &Windows, complete: bool) ->
     place(FACS, &facs);
 
     // 4. FADT ("FACP") (length 116 bytes in ACPI 1.0 and 244 in ACPI 2.0)
-    let mut fadt = vec![0u8; if complete { 244 } else { 116 }];
+    let mut fadt = vec![0u8; if is_long { 244 } else { 116 }];
     let fadt_len = fadt.len() as u32;
     fadt[0..4].copy_from_slice(b"FACP");
     fadt[4..8].copy_from_slice(&fadt_len.to_le_bytes());
-    fadt[8] = if complete { 3 } else { 1 }; // Revision
+    fadt[8] = if is_long { 3 } else { 1 }; // Revision
     fadt[10..16].copy_from_slice(b"AETHER");
     fadt[16..24].copy_from_slice(b"AETHERVM");
     fadt[24..28].copy_from_slice(&1u32.to_le_bytes());
@@ -297,8 +361,10 @@ fn build_tables(base: u32, cpu_count: u32, windows: &Windows, complete: bool) ->
         fadt[98..100].copy_from_slice(&0x0FFFu16.to_le_bytes());
         fadt[108] = 0x32; // Where the clock keeps the century
         fadt[109] = 0x03; // There are old devices such as a PS/2 keyboard
-        // Processors can halt, there are no buttons, and there is a register to restart
-        flags |= 1 << 2 | 1 << 4 | 1 << 5 | 1 << 10;
+        flags |= 1 << 2 | 1 << 4 | 1 << 5; // Processors can halt, and there are no buttons.
+    }
+    if is_long {
+        flags |= 1 << 10; // There is a register to restart.
         const RESET_PORT: u16 = 0xCF9;
         const RESET: u8 = 6;
         let mut port = |at: usize, port: u16, bits: u8, access: u8| {

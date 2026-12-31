@@ -17,17 +17,22 @@ use cpu::Vcpu;
 use devices::flash::Flash;
 use devices::fw_cfg::FwCfg;
 use devices::hard_disk::HardDisk;
-use devices::pci::PciBus;
+use devices::ioapic::OldController;
+use devices::pci::{I440FX_IDE, I440FX_USB, PciBus};
+use devices::pcnet::Pcnet;
 use devices::ahci::{Ahci, Unit};
+use devices::ide::{self, Ide};
 use devices::basic_display::BasicDisplay;
 use devices::cd_drive::CdDrive;
 use devices::e1000e::{E1000e, Model};
 use devices::ps2::Ps2Keyboard;
 use devices::svga::Svga;
+use devices::vga::Vga;
 pub use devices::svga::Level as SvgaLevel;
 use devices::svga3d;
 pub use devices::svga3d::record::record_to as record_graphics_to;
 use devices::usb_sound::UsbSound;
+use devices::uhci::Uhci;
 use devices::xhci::Xhci;
 use devices::virtio_blk::VirtioBlk;
 use devices::virtio_console::{ConsoleInput, VirtioConsole};
@@ -38,12 +43,13 @@ use devices::virtio_input::{Keyboard, Mouse, Pointer, Touchscreen, VirtioInput};
 use devices::virtio_net::{Cable, Network, VirtioNet};
 use devices::virtio_pci::{VirtioDevice, VirtioPci};
 use devices::virtio_rng::VirtioRng;
+use devices::virtio_vga::{self, SharedDisplay, VirtioVga};
 use devices::virtio_snd::{Playback, VirtioSnd};
 use devices::vmware::HostClocks;
 use devices::vmware_messages::Messages;
 use machine::{FirmwareDevices, Machine};
 pub use machine::Exit;
-use memory::GuestMemory;
+use memory::{GuestMemory, HostMemory};
 pub use network::bridge::{adapters as network_adapters, is_available as can_bridge};
 pub use network::GuestNetwork;
 use std::io::Write;
@@ -80,6 +86,8 @@ pub enum NetworkCard {
     Intel82574,
     /// An Intel 82540EM, which older systems know too
     Intel82540,
+    /// An AMD PCnet-PCI II, which systems from Windows 95 to XP know
+    Pcnet,
 }
 
 /// What the cable of a network card leads to.
@@ -133,8 +141,14 @@ fn start_network(
 
 /// What starts the machine if it is not started inside a kernel
 struct Firmware {
-    flash: Mutex<Flash>,
+    kind: FirmwareKind,
     keyboard: Ps2Keyboard,
+}
+
+enum FirmwareKind {
+    Uefi(Mutex<Flash>),
+    /// It is in memory, and has a part for the graphics card.
+    Bios { _rom: HostMemory, screen: Vec<u8> },
 }
 
 pub struct VirtualMachine {
@@ -148,8 +162,10 @@ pub struct VirtualMachine {
     boot_order: Vec<BootDevice>,
     /// The machine's number (UUID), which systems and network servers may ask for
     id: [u8; 16],
-    /// The driver with which the firmware can use an Intel network card
-    intel_rom: Option<Vec<u8>>,
+    /// The driver with which the firmware can use an Intel or AMD network card
+    network_rom: Option<Vec<u8>>,
+    /// The name of the part of the BIOS for the graphics card
+    screen_file: &'static str,
     usb_sound: bool,
     /// The devices it can start from, by their place
     boot_places: Vec<(BootDevice, String)>,
@@ -286,7 +302,8 @@ impl VirtualMachine {
                 firmware: None,
                 boot_order: vec![BootDevice::Disc, BootDevice::Disk],
                 id: [0; 16],
-                intel_rom: None,
+                network_rom: None,
+                screen_file: Vga::ROM_FILE,
                 usb_sound: false,
                 boot_places: Vec::new(),
                 bridged_count: 0,
@@ -304,7 +321,55 @@ impl VirtualMachine {
         self.pci.become_q35();
         let flash = Mutex::new(Flash::new(&self.memory, code, settings)?);
         let keyboard = Ps2Keyboard::new(Waker::new(&self.wake_queue, machine::LEGACY_SOURCE));
-        self.firmware = Some(Firmware { flash, keyboard });
+        self.firmware = Some(Firmware { kind: FirmwareKind::Uefi(flash), keyboard });
+        Ok(())
+    }
+
+    /// Makes the machine start like an older PC, with a BIOS (SeaBIOS): `code` is its program, and
+    /// `screen` the part for the graphics card, of which each needs another one. Call this before attaching devices.
+    pub fn install_bios(&mut self, code: &[u8], screen: Vec<u8>) -> Result<()> {
+        const END: u64 = 1 << 32;
+        /// The last part is also at the end of the first megabyte.
+        const OLD_SIZE: usize = 0x2_0000;
+        const OLD_END: usize = 0x10_0000;
+        assert_eq!(self.pci.device_count(), 0);
+        assert!(code.len() >= OLD_SIZE && code.len() % 0x1000 == 0, "not a BIOS");
+        self.memory.make_room_for_old_screen()?;
+        let rom = HostMemory::new(code.len())?;
+        rom.write(0, code);
+        self.memory.mapper().map_rom(END - code.len() as u64, &rom)?;
+        self.memory.write_bytes(OLD_END - OLD_SIZE, &code[code.len() - OLD_SIZE..]);
+        self.pci.become_i440fx();
+        let partition = self.partition;
+        let notify = move || {
+            // It looks at the interrupt controller before it goes on.
+            let _ = unsafe { WHvCancelRunVirtualProcessor(partition, 0, 0) };
+        };
+        self.pci.io_apic().lock().unwrap().old = Some(OldController::new(Box::new(notify)));
+        let keyboard = Ps2Keyboard::new(Waker::new(&self.wake_queue, machine::LEGACY_SOURCE));
+        self.firmware = Some(Firmware { kind: FirmwareKind::Bios { _rom: rom, screen }, keyboard });
+        Ok(())
+    }
+
+    fn has_bios(&self) -> bool {
+        matches!(&self.firmware, Some(Firmware { kind: FirmwareKind::Bios { .. }, .. }))
+    }
+
+    /// Attaches a CD/DVD drive, a raw disk image or both to the disk controller of old boards. Only
+    /// a machine with a BIOS has it.
+    pub fn attach_ide(&mut self, drive: Option<CdDrive>, disk: Option<&Path>) -> std::io::Result<()> {
+        assert!(self.has_bios());
+        let disk = disk.map(HardDisk::open).transpose()?;
+        // Each has a cable of its own, as usual.
+        let place = |channel: u32| format!("/pci@i0cf8/ide@1,1/drive@{channel}/disk@0");
+        if disk.is_some() {
+            self.boot_places.push((BootDevice::Disk, place(0)));
+        }
+        if drive.is_some() {
+            self.boot_places.push((BootDevice::Disc, place(1)));
+        }
+        let controller = Ide::new([disk.map(ide::Unit::Disk), drive.map(ide::Unit::Drive)]);
+        self.pci.attach_to_i440fx(I440FX_IDE, controller);
         Ok(())
     }
 
@@ -337,6 +402,13 @@ impl VirtualMachine {
             self.pci.attach(controller, None);
             return Ok(());
         }
+        if self.has_bios() {
+            let slot = self.pci.attach(controller, None);
+            for (port, kind) in kinds.into_iter().enumerate() {
+                self.boot_places.push((kind, format!("/pci@i0cf8/*@{slot:x}/drive@{port}/disk@0")));
+            }
+            return Ok(());
+        }
         self.pci.attach_to_board(FUNCTION, controller);
         for (port, kind) in kinds.into_iter().enumerate() {
             let place = format!("/pci@i0cf8/pci8086,2922@1f,{FUNCTION}/drive@{port}/disk@0");
@@ -345,11 +417,11 @@ impl VirtualMachine {
         Ok(())
     }
 
-    /// Gives Intel network cards that are attached from now on a driver for the firmware, which has
+    /// Gives Intel and AMD network cards that are attached from now on a driver for the firmware, which has
     /// none of its own. Each model needs another one. Without it, the firmware cannot start from
     /// the network with them.
-    pub fn set_intel_rom(&mut self, rom: Vec<u8>) {
-        self.intel_rom = Some(rom);
+    pub fn set_network_rom(&mut self, rom: Vec<u8>) {
+        self.network_rom = Some(rom);
     }
 
     /// Gives the machine its number (UUID). It should stay the same, and differ from others.
@@ -377,20 +449,51 @@ impl VirtualMachine {
             Err(e) => return Err((display, e)),
         };
         let mut display = display;
-        let resized = waker();
+        let (resized, doorbell) = (waker(), waker());
         display.on_resize(Box::new(move || resized.wake()));
-        let device = VirtioPci::new(Box::new(VirtioGpu3d::new(display, renderer)));
-        let doorbell = waker();
-        self.pci.attach(device, Some(doorbell));
+        if self.has_bios() {
+            let display = SharedDisplay::new(display);
+            let card = VirtioGpu3d::new(Box::new(display.clone()), renderer);
+            let attached = self.attach_virtio_vga(card, display.clone(), waker(), Some(doorbell));
+            attached.map_err(|e| (Box::new(display) as Box<dyn Display>, e))?;
+        } else {
+            let device = VirtioPci::new(Box::new(VirtioGpu3d::new(display, renderer)));
+            self.pci.attach(device, Some(doorbell));
+        }
         self.device_queues.push(queue);
         Ok(())
     }
 
     /// Attaches a screen (`/dev/dri/card0` in the guest).
-    pub fn attach_display(&mut self, mut display: Box<dyn Display>) {
+    pub fn attach_display(&mut self, mut display: Box<dyn Display>) -> Result<()> {
         let resized = self.next_waker();
         display.on_resize(Box::new(move || resized.wake()));
-        self.attach(VirtioGpu::new(display));
+        if !self.has_bios() {
+            self.attach(VirtioGpu::new(display));
+            return Ok(());
+        }
+        let queue = Arc::new(WakeQueue::default());
+        let waker = Waker::new(&queue, self.pci.device_count());
+        let display = SharedDisplay::new(display);
+        let card = VirtioGpu::new(Box::new(display.clone()));
+        self.attach_virtio_vga(card, display, waker, None)?;
+        self.device_queues.push(queue);
+        Ok(())
+    }
+
+    /// Attaches a Virtio graphics card that a BIOS can use too.
+    fn attach_virtio_vga(
+        &mut self,
+        card: impl VirtioDevice + 'static,
+        display: SharedDisplay,
+        waker: Waker,
+        doorbell: Option<Waker>,
+    ) -> Result<()> {
+        let virtio = VirtioPci::new_at(Box::new(card), virtio_vga::WINDOW_BAR);
+        let card = VirtioVga::new(virtio, display, self.memory.mapper(), waker)?;
+        self.pci.attach(card, doorbell);
+        self.screen_file = VirtioVga::ROM_FILE;
+        Ok(())
     }
 
     /// Attaches a screen with a simple graphics card, which works with systems that have no driver
@@ -398,8 +501,11 @@ impl VirtualMachine {
     pub fn attach_basic_display(&mut self, display: Box<dyn Display>) -> Result<()> {
         let queue = Arc::new(WakeQueue::default());
         let waker = Waker::new(&queue, self.pci.device_count());
-        let device = BasicDisplay::new(display, self.memory.mapper(), waker)?;
-        self.pci.attach(device, None);
+        if self.has_bios() {
+            self.pci.attach(Vga::new(display, self.memory.mapper(), waker)?, None);
+        } else {
+            self.pci.attach(BasicDisplay::new(display, self.memory.mapper(), waker)?, None);
+        }
         self.device_queues.push(queue);
         Ok(())
     }
@@ -431,7 +537,11 @@ impl VirtualMachine {
         let queue = Arc::new(WakeQueue::default());
         let waker = Waker::new(&queue, self.pci.device_count());
         let mappers = [self.memory.mapper(), self.memory.mapper()];
-        let card = Svga::new(display, mappers, waker, abilities, more, level)?;
+        let mut card = Svga::new(display, mappers, waker, abilities, more, level)?;
+        if self.has_bios() {
+            card.become_old();
+            self.screen_file = Svga::ROM_FILE;
+        }
         self.clocks.graphics = Some(card.abilities());
         self.clocks.messages = Some(Messages::default());
         if let Err(e) = self.catch_questions() {
@@ -459,7 +569,10 @@ impl VirtualMachine {
     pub fn attach_keyboard(&mut self) -> Keyboard {
         let old = self.firmware.as_ref().map(|firmware| firmware.keyboard.clone());
         let (device, keyboard) = VirtioInput::keyboard(self.next_waker(), old);
-        self.attach(device);
+        // Old systems know only the other one, and would ask for a driver.
+        if !self.has_bios() {
+            self.attach(device);
+        }
         keyboard
     }
 
@@ -491,13 +604,22 @@ impl VirtualMachine {
                     None
                 }
             });
-            let (controller, mouse) = Xhci::new(waker, sound);
-            self.pci.attach(controller, None);
+            let mouse = if self.has_bios() {
+                let (controller, mouse) = Uhci::new(waker, sound);
+                self.pci.attach_to_i440fx(I440FX_USB, controller);
+                mouse
+            } else {
+                let (controller, mouse) = Xhci::new(waker, sound);
+                self.pci.attach(controller, None);
+                mouse
+            };
             self.device_queues.push(queue);
             usb = Some(mouse);
         }
         let (device, mouse) = VirtioInput::mouse(self.next_waker(), usb);
-        self.attach(device);
+        if !self.has_bios() {
+            self.attach(device);
+        }
         mouse
     }
 
@@ -559,12 +681,15 @@ impl VirtualMachine {
                 let device = VirtioPci::new(Box::new(VirtioNet::new(mac, cable)));
                 self.pci.attach(device, Some(waker))
             }
-            NetworkCard::Intel82574 | NetworkCard::Intel82540 => {
-                let is_old = kind == NetworkCard::Intel82540;
-                let model = if is_old { Model::I82540 } else { Model::I82574 };
-                let device = E1000e::new(model, mac, cable, waker);
-                let slot = self.pci.attach(device, None);
-                if let Some(rom) = self.intel_rom.clone() {
+            _ => {
+                let slot = if kind == NetworkCard::Pcnet {
+                    self.pci.attach(Pcnet::new(mac, cable, waker), None)
+                } else {
+                    let is_old = kind == NetworkCard::Intel82540;
+                    let model = if is_old { Model::I82540 } else { Model::I82574 };
+                    self.pci.attach(E1000e::new(model, mac, cable, waker), None)
+                };
+                if let Some(rom) = self.network_rom.clone() {
                     self.pci.add_rom(rom);
                 }
                 slot
@@ -660,7 +785,11 @@ impl VirtualMachine {
             ("bootorder", (places.join("\n") + "\0").into_bytes()),
             ("etc/boot-menu-wait", FIRMWARE_WAIT.to_le_bytes().to_vec()),
         ];
-        files.extend(acpi::firmware_files(&self.memory, cpu_count));
+        let reader = if self.has_bios() { acpi::Reader::Bios } else { acpi::Reader::Uefi };
+        files.extend(acpi::firmware_files(&self.memory, cpu_count, reader));
+        if let Some(Firmware { kind: FirmwareKind::Bios { screen, .. }, .. }) = &self.firmware {
+            files.push((self.screen_file, screen.clone()));
+        }
         files.extend(smbios::firmware_files(&self.memory, cpu_count, self.id));
         FwCfg::new(cpu_count as u16, files)
     }
@@ -671,7 +800,10 @@ impl VirtualMachine {
             self.vcpus[0].setup_reset()?;
         }
         let firmware = self.firmware.as_ref().map(|firmware| FirmwareDevices {
-            flash: &firmware.flash,
+            flash: match &firmware.kind {
+                FirmwareKind::Uefi(flash) => Some(flash),
+                FirmwareKind::Bios { .. } => None,
+            },
             config: Mutex::new(self.describe_to_firmware()),
             keyboard: &firmware.keyboard,
         });

@@ -374,7 +374,7 @@ fn read_command(
 }
 
 /// Returns how much of the data had a place.
-fn write_parts(parts: &Parts, data: &[u8], mem: &GuestMemory) -> u32 {
+pub(super) fn write_parts(parts: &Parts, data: &[u8], mem: &GuestMemory) -> u32 {
     let mut rest = data;
     for &(address, size) in parts {
         let (part, after) = rest.split_at(rest.len().min(size as usize));
@@ -388,7 +388,7 @@ fn write_parts(parts: &Parts, data: &[u8], mem: &GuestMemory) -> u32 {
 }
 
 /// What the disc drive says about itself.
-fn identity() -> Vec<u8> {
+pub(super) fn identity() -> Vec<u8> {
     let mut words = [0u16; 256];
     write_text(&mut words[10..20], "1");
     write_text(&mut words[23..27], "1.0");

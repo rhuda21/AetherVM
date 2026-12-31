@@ -155,8 +155,12 @@ impl Machine {
                 let mut disk = machine_settings::disk_text(config.disk_gb, self.disk);
                 if !config.has_disk {
                     disk = machine_settings::NO_DISK.into();
-                } else if config.disk_type == DiskType::Sata {
-                    disk += ", SATA";
+                } else {
+                    disk += match config.disk_type {
+                        DiskType::Virtio => "",
+                        DiskType::Sata => ", SATA",
+                        DiskType::Ide => ", IDE",
+                    };
                 }
                 vec![
                     ("Disc", machine_settings::disc_text(config.disc.as_deref())),

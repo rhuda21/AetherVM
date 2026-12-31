@@ -1,4 +1,5 @@
-//! A SATA hard disk in an image file. Every system has a driver for one, unlike for virtio-blk.
+//! A SATA or IDE hard disk in an image file. Every system has a driver for one, unlike for
+//! virtio-blk.
 
 use crate::memory::GuestMemory;
 use std::fs::{File, OpenOptions};
@@ -41,8 +42,33 @@ impl HardDisk {
         if sectors == 0 {
             return Err(io::Error::new(ErrorKind::InvalidData, "the disk image is empty"));
         }
-        println!("[AetherVM] Attached SATA disk: {} ({} MB)", path.display(), size >> 20);
+        println!("[AetherVM] Attached disk: {} ({} MB)", path.display(), size >> 20);
         Ok(Self { file, sectors })
+    }
+
+    /// The largest geometry that old systems understand: cylinders, heads, and sectors of a track.
+    pub fn geometry(&self) -> (u16, u16, u16) {
+        ((self.sectors / (16 * 63)).clamp(1, 16383) as u16, 16, 63)
+    }
+
+    /// Reads sectors into `data`. Fails with the value for the error register.
+    pub fn read(&mut self, first: u64, data: &mut [u8]) -> Result<(), u8> {
+        self.check(first, data.len() as u64 / SECTOR_SIZE)?;
+        let result = self.file.seek(SeekFrom::Start(first * SECTOR_SIZE));
+        result.and_then(|_| self.file.read_exact(data)).map_err(|e| {
+            eprintln!("[AetherVM] Reading the disk at sector {first} failed: {e}");
+            ERROR_DATA
+        })
+    }
+
+    /// Writes `data` to sectors. Fails with the value for the error register.
+    pub fn write(&mut self, first: u64, data: &[u8]) -> Result<(), u8> {
+        self.check(first, data.len() as u64 / SECTOR_SIZE)?;
+        let result = self.file.seek(SeekFrom::Start(first * SECTOR_SIZE));
+        result.and_then(|_| self.file.write_all(data)).map_err(|e| {
+            eprintln!("[AetherVM] Writing the disk at sector {first} failed: {e}");
+            ERROR_DATA
+        })
     }
 
     /// Carries out a command from its frame. Fails with the value for the error register.

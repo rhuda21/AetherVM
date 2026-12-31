@@ -33,6 +33,13 @@ const COMMAND_MEMORY: u16 = 1 << 1;
 const ROM_ADDRESS: usize = 0x30;
 const ROM_ENABLE: u32 = 1;
 const INTERRUPT_PIN: usize = 0x3D;
+/// The devices that belong to an Intel 440FX board: old devices, disks, and power management
+const I440FX_ISA: u32 = 1 << 3;
+pub const I440FX_IDE: u32 = 1 << 3 | 1;
+pub const I440FX_USB: u32 = 1 << 3 | 2;
+const I440FX_POWER: u32 = 1 << 3 | 3;
+/// Which interrupts of old PCs the four lines of the PCI slots lead to there
+const I440FX_ROUTES: usize = 0x60;
 /// Where a PC with Intel's Q35 board keeps the settings of all PCI devices in memory, and how much
 /// that is.
 const Q35_CONFIG_BASE: u64 = 0xE000_0000;
@@ -137,18 +144,55 @@ pub trait PciDevice: Send {
     fn set_ports(&mut self, _first: u16) {}
     /// Ports that never move, for something from the time before PCI. Reading and writing count
     /// them from `FIXED_PORTS` on.
-    fn fixed_ports(&self) -> Range<u16> {
+    fn fixed_ports(&self) -> &'static [Range<u16>] {
+        &[]
+    }
+    fn port_count(&self) -> u32 {
+        PORT_COUNT
+    }
+    /// The same for memory in the first megabyte, where offsets start at 0
+    fn fixed_memory(&self) -> Range<u64> {
         0..0
+    }
+    fn read_fixed_memory(&mut self, _offset: u32, _size: u8) -> u64 {
+        u64::MAX
+    }
+    fn write_fixed_memory(&mut self, _offset: u32, _size: u8, _val: u64) {}
+    /// The interrupts from the time before PCI that it has, and whether each line is high
+    fn old_lines(&self) -> &[(usize, bool)] {
+        &[]
     }
     fn read_port(&mut self, _offset: u32, _size: u8) -> u32 {
         u32::MAX
     }
     fn write_port(&mut self, _offset: u32, _size: u8, _val: u32, _mem: &GuestMemory) {}
+    /// Reads the same port again and again, until `data` is full.
+    fn read_port_often(&mut self, offset: u32, size: u8, data: &mut [u8]) {
+        for part in data.chunks_mut(size as usize) {
+            part.copy_from_slice(&self.read_port(offset, size).to_le_bytes()[..part.len()]);
+        }
+    }
+    fn write_port_often(&mut self, offset: u32, size: u8, data: &[u8], mem: &GuestMemory) {
+        for part in data.chunks(size as usize) {
+            let mut val = [0; 4];
+            val[..part.len()].copy_from_slice(part);
+            self.write_port(offset, size, u32::from_le_bytes(val), mem);
+        }
+    }
 }
 
 /// The input of the I/O APIC that the interrupt line of a slot leads to. ACPI tells the guest.
 pub fn interrupt_input(slot: usize) -> usize {
     16 + slot % 8
+}
+
+/// The kinds of boards.
+#[derive(Clone, Copy, PartialEq)]
+enum Board {
+    /// Only what Linux needs
+    Simple,
+    Q35,
+    I440fx,
 }
 
 /// PCI bus 0, reached through configuration mechanism #1 (ports 0xCF8/0xCFC).
@@ -157,8 +201,9 @@ pub fn interrupt_input(slot: usize) -> usize {
 pub struct PciBus {
     address: AtomicU32,
     host_bridge: Mutex<ConfigSpace>,
-    /// The part of a Q35 board that connects old devices, if this is one
-    isa_bridge: Option<Mutex<ConfigSpace>>,
+    board: Board,
+    /// The board's own functions that only have settings, with their location
+    parts: Vec<(u32, Mutex<ConfigSpace>)>,
     slots: Vec<Slot>,
     /// Where the next device's window can be
     next_window: u32,
@@ -175,7 +220,10 @@ struct Slot {
     bar: AtomicU32,
     /// The same for its ports
     ports: AtomicU32,
-    fixed_ports: Range<u16>,
+    port_count: u32,
+    fixed_ports: &'static [Range<u16>],
+    fixed_memory: Range<u64>,
+    has_old_lines: bool,
     /// Whether it has an interrupt line, and whether it pulls it
     has_line: bool,
     line: AtomicBool,
@@ -202,6 +250,12 @@ impl Slot {
         if self.has_line {
             bus.set_line(self, device.pulls_line());
         }
+        if self.has_old_lines {
+            let mut io_apic = bus.io_apic.lock().unwrap();
+            for &(line, high) in device.old_lines() {
+                io_apic.set_old_line(line, high);
+            }
+        }
         result
     }
 }
@@ -211,7 +265,8 @@ impl PciBus {
         Self {
             address: AtomicU32::new(0),
             host_bridge: Mutex::new(ConfigSpace::new(0x1B36, 0x0008, 0x06_0000)),
-            isa_bridge: None,
+            board: Board::Simple,
+            parts: Vec::new(),
             slots: Vec::new(),
             next_window: MMIO_BASE,
             io_apic: Arc::new(Mutex::new(IoApic::new(Arc::clone(&sink)))),
@@ -233,6 +288,43 @@ impl PciBus {
         slot.line.store(pulled, Ordering::Relaxed);
         let mut sharing = self.slots.iter().filter(|other| input(other) == input(slot));
         io_apic.set_line(input(slot), sharing.any(|other| other.line.load(Ordering::Relaxed)));
+        if let (Board::I440fx, Some(old)) = (self.board, &mut io_apic.old) {
+            const OFF: u8 = 0x80;
+            let routes = self.parts[0].1.lock().unwrap().read_u32(I440FX_ROUTES).to_le_bytes();
+            let route = |slot: &Slot| routes[((slot.location >> 3) as usize + 3) % 4];
+            let line = route(slot);
+            if line & OFF == 0 {
+                let mut sharing = self.slots.iter().filter(|other| route(other) == line);
+                let high = sharing.any(|other| other.line.load(Ordering::Relaxed));
+                old.use_pic(|pic| pic.set_line(line as usize % 16, high));
+            }
+        }
+    }
+
+    /// Makes this the bus of an Intel 440FX board, for the BIOS and old systems.
+    pub fn become_i440fx(&mut self) {
+        const QEMU: [u8; 4] = [0xF4, 0x1A, 0x00, 0x11]; // Tells the BIOS that it can use `fw_cfg`.
+        let mut host_bridge = ConfigSpace::new(0x8086, 0x1237, 0x06_0000);
+        host_bridge.set(0x2C, &QEMU);
+        // Write protection of the BIOS area, which is kept but changes nothing, like the others
+        host_bridge.set_writable(0x59, &[0xFF; 7]);
+        let mut isa_bridge = ConfigSpace::new(0x8086, 0x7000, 0x06_0100);
+        isa_bridge.set(0x0E, &[0x80]); // The slot has several functions
+        isa_bridge.set_writable(COMMAND, &[0x07]);
+        isa_bridge.set(I440FX_ROUTES, &[0x80; 4]);
+        isa_bridge.set_writable(I440FX_ROUTES, &[0x8F; 4]);
+        let mut power = ConfigSpace::new(0x8086, 0x7113, 0x06_8000);
+        power.set_writable(COMMAND, &[0x03]);
+        power.set(0x40, &[1]); // Its ports: see acpi.rs
+        power.set_writable(0x40, &[0xC0, 0xFF]);
+        power.set(0x5B, &[0x02]); // The BIOS need not prepare the system management mode.
+        power.set_writable(0x80, &[1]);
+        power.set(0x90, &[1]);
+        power.set_writable(0x90, &[0xF0, 0xFF]);
+        power.set_writable(0xD2, &[0xFF]);
+        self.host_bridge = Mutex::new(host_bridge);
+        self.parts = vec![(I440FX_ISA, Mutex::new(isa_bridge)), (I440FX_POWER, Mutex::new(power))];
+        self.board = Board::I440fx;
     }
 
     /// Makes this the bus of a Q35 board, the kind of PC that the firmware knows.
@@ -251,7 +343,8 @@ impl PciBus {
             isa_bridge.set_writable(start, &[0xFF; 16][..len]);
         }
         self.host_bridge = Mutex::new(host_bridge);
-        self.isa_bridge = Some(Mutex::new(isa_bridge));
+        self.parts = vec![((Q35_SLOT << 3) as u32, Mutex::new(isa_bridge))];
+        self.board = Board::Q35;
     }
 
     /// Plugs `device` into the next free slot, whose number it returns, and assigns its BAR.
@@ -262,7 +355,7 @@ impl PciBus {
         doorbell: Option<Waker>,
     ) -> usize {
         let slot = FIRST_DEVICE_SLOT + self.slots.len();
-        let end = if self.isa_bridge.is_some() { Q35_SLOT } else { SLOT_COUNT };
+        let end = if self.board == Board::Q35 { Q35_SLOT } else { SLOT_COUNT };
         assert!(slot < end, "PCI bus is full");
         self.attach_at((slot << 3) as u32, device, doorbell);
         slot
@@ -270,8 +363,14 @@ impl PciBus {
 
     /// Adds a device that belongs to the Q35 board, as `function` of its slot.
     pub fn attach_to_board(&mut self, function: u32, device: impl PciDevice + 'static) {
-        assert!(self.isa_bridge.is_some());
+        assert!(self.board == Board::Q35);
         self.attach_at((Q35_SLOT << 3) as u32 | function, device, None);
+    }
+
+    /// Adds a device that belongs to the 440FX board, such as `I440FX_IDE`.
+    pub fn attach_to_i440fx(&mut self, location: u32, device: impl PciDevice + 'static) {
+        assert!(self.board == Board::I440fx);
+        self.attach_at(location, device, None);
     }
 
     fn attach_at(
@@ -281,9 +380,11 @@ impl PciBus {
         doorbell: Option<Waker>,
     ) {
         let window_size = device.window_size();
-        let window = self.next_window.next_multiple_of(window_size);
-        self.next_window = window + window_size;
-        device.set_window(window);
+        if window_size > 0 {
+            let window = self.next_window.next_multiple_of(window_size);
+            self.next_window = window + window_size;
+            device.set_window(window);
+        }
         if device.memory_size() > 0 {
             let memory = self.next_window.next_multiple_of(device.memory_size());
             self.next_window = memory + device.memory_size();
@@ -291,7 +392,8 @@ impl PciBus {
         }
         device.set_ports(FIRST_PORT + (self.slots.len() as u32 * PORT_COUNT) as u16);
         let has_line = device.config().read_byte(INTERRUPT_PIN) != 0;
-        let fixed_ports = device.fixed_ports();
+        let (port_count, fixed_ports) = (device.port_count(), device.fixed_ports());
+        let (fixed_memory, has_old_lines) = (device.fixed_memory(), !device.old_lines().is_empty());
         let device: Mutex<Box<dyn PciDevice>> = Mutex::new(Box::new(device));
         let bar = AtomicU32::new(UNMAPPED);
         let (rom, rom_address) = (Vec::new(), AtomicU32::new(UNMAPPED));
@@ -300,7 +402,10 @@ impl PciBus {
             window_size,
             bar,
             ports: AtomicU32::new(UNMAPPED),
+            port_count,
             fixed_ports,
+            fixed_memory,
+            has_old_lines,
             has_line,
             line: AtomicBool::new(false),
             device,
@@ -352,8 +457,8 @@ impl PciBus {
         if location == 0 {
             return Some(access(&mut self.host_bridge.lock().unwrap()));
         }
-        if let (Some(bridge), true) = (&self.isa_bridge, location == (Q35_SLOT << 3) as u32) {
-            return Some(access(&mut bridge.lock().unwrap()));
+        if let Some((_, part)) = self.parts.iter().find(|part| part.0 == location) {
+            return Some(access(&mut part.lock().unwrap()));
         }
         let slot = self.slots.iter().find(|slot| slot.location == location)?;
         Some(slot.with_device(self, |device| {
@@ -376,7 +481,7 @@ impl PciBus {
     /// Splits an address in the memory window of all settings into the device and the offset.
     fn q35_config(&self, gpa: u64) -> Option<(u32, usize)> {
         let offset = gpa.checked_sub(Q35_CONFIG_BASE).filter(|&offset| offset < Q35_CONFIG_SIZE)?;
-        self.isa_bridge.is_some().then_some(((offset >> 12) as u32, offset as usize & 0xFFF))
+        (self.board == Board::Q35).then_some(((offset >> 12) as u32, offset as usize & 0xFFF))
     }
 
     pub fn io_read(&self, port: u16, size: u8) -> u32 {
@@ -427,11 +532,15 @@ impl PciBus {
 
     fn slot_with_port(&self, port: u16) -> Option<(&Slot, u32)> {
         self.slots.iter().find_map(|slot| {
-            if slot.fixed_ports.contains(&port) {
-                return Some((slot, FIXED_PORTS + (port - slot.fixed_ports.start) as u32));
+            let mut before = 0;
+            for ports in slot.fixed_ports {
+                if ports.contains(&port) {
+                    return Some((slot, FIXED_PORTS + (before + port - ports.start) as u32));
+                }
+                before += ports.end - ports.start;
             }
             let offset = (port as u32).checked_sub(slot.ports.load(Ordering::Acquire))?;
-            (offset < PORT_COUNT).then_some((slot, offset))
+            (offset < slot.port_count).then_some((slot, offset))
         })
     }
 
@@ -446,6 +555,24 @@ impl PciBus {
         let Some((slot, offset)) = self.slot_with_port(port) else { return false };
         slot.with_device(self, |device| device.write_port(offset, size, val, mem));
         true
+    }
+
+    /// Like `read_port`, until `data` is full. Returns whether a device has this port.
+    pub fn read_port_often(&self, port: u16, size: u8, data: &mut [u8]) -> bool {
+        let Some((slot, offset)) = self.slot_with_port(port) else { return false };
+        slot.with_device(self, |device| device.read_port_often(offset, size, data));
+        true
+    }
+
+    pub fn write_port_often(&self, port: u16, size: u8, data: &[u8], mem: &GuestMemory) -> bool {
+        let Some((slot, offset)) = self.slot_with_port(port) else { return false };
+        slot.with_device(self, |device| device.write_port_often(offset, size, data, mem));
+        true
+    }
+
+    fn slot_with_fixed_memory(&self, gpa: u64) -> Option<(&Slot, u32)> {
+        let slot = self.slots.iter().find(|slot| slot.fixed_memory.contains(&gpa))?;
+        Some((slot, (gpa - slot.fixed_memory.start) as u32))
     }
 
     /// Reads from a device's program for the firmware.
@@ -467,6 +594,9 @@ impl PciBus {
                 bytes.fold(0, |val, i| val << 8 | config.data.get(i).copied().unwrap_or(0) as u64)
             });
         }
+        if let Some((slot, offset)) = self.slot_with_fixed_memory(gpa) {
+            return Some(slot.with_device(self, |device| device.read_fixed_memory(offset, size)));
+        }
         let Some((slot, offset)) = self.slot_at(gpa) else { return self.read_rom(gpa, size) };
         Some(slot.with_device(self, |device| device.read(offset, size)))
     }
@@ -481,6 +611,8 @@ impl PciBus {
                     }
                 }
             });
+        } else if let Some((slot, offset)) = self.slot_with_fixed_memory(gpa) {
+            slot.with_device(self, |device| device.write_fixed_memory(offset, size, val));
         } else if let Some((slot, offset)) = self.slot_at(gpa) {
             match &slot.doorbell {
                 Some(doorbell) if VirtioPci::is_notification(offset) => return doorbell.wake(),

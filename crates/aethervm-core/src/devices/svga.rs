@@ -2,7 +2,8 @@
 //! puts commands into a ring in the card's memory, and the card copies pictures from its own memory
 //! or the guest's to the screen. `svga3d` runs the commands for 3D.
 //!
-//! Until the driver takes over, the firmware uses the registers of `basic_display`.
+//! Until the driver takes over, the firmware uses the registers of `basic_display`. For a BIOS, it
+//! can also do what old VGA cards do.
 
 use super::basic_display::{Clock, Layout, MappedBar, Picture, SizeRegisters};
 use super::svga_buffers::{HEADER_SIZE, Header, Queue, Status};
@@ -10,8 +11,9 @@ use super::svga_memory::{self, PAGE, SharedMemory};
 use super::svga3d::{Engine, Home, Regions, Renderer, Shown, dx, record};
 use super::svga_trace::{Kind, Trace};
 use super::pci::{ConfigSpace, FIXED_PORTS, Msi, PORT_COUNT, PciDevice};
+use super::vga::{self, OldCard};
 use super::virtio_gpu::Display;
-use crate::memory::{GuestMemory, Mapper};
+use crate::memory::{GuestMemory, Mapper, OLD_SCREEN};
 use crate::wake::Waker;
 use std::collections::HashMap;
 use std::ops::Range;
@@ -200,6 +202,8 @@ pub struct Svga {
     picture: Picture,
     memory: MappedBar,
     ring: MappedBar,
+    /// The part that a BIOS needs, if there is one
+    old: Option<OldCard>,
     size_registers: SizeRegisters,
     size_index: usize,
     index: usize,
@@ -287,6 +291,14 @@ impl Abilities {
 }
 
 impl Svga {
+    /// The name under which the BIOS looks for this card's program
+    pub const ROM_FILE: &'static str = "pci15ad,0405.rom";
+
+    /// Makes it work with a BIOS too. Call this before attaching it.
+    pub fn become_old(&mut self) {
+        self.old = Some(OldCard::new());
+    }
+
     /// `waker` has the device handle commands and look at the picture. `abilities_3d` comes from
     /// `svga3d::abilities`, and is empty for a card without 3D. `more_abilities` comes from
     /// `svga3d::dx::abilities`. The level only matters for a card with 3D.
@@ -304,7 +316,7 @@ impl Svga {
         config.set(0x08, &[0]); // The revision that VMware's drivers are made for
         config.set(0x2C, &0x0405_15ADu32.to_le_bytes());
         config.set(PORT_BAR, &[0x01]);
-        config.set_writable(PORT_BAR, &((!(PORT_COUNT - 1)) & 0xFFFF).to_le_bytes());
+        config.set_writable(PORT_BAR, &(!(PORT_COUNT - 1)).to_le_bytes());
         const HARMLESS_TO_READ: u8 = 0x08;
         let memory = MappedBar::new(
             &mut config,
@@ -323,6 +335,7 @@ impl Svga {
             picture: Picture::new(display),
             memory,
             ring,
+            old: None,
             size_registers: SizeRegisters::new(PICTURE_SIZE as usize),
             size_index: 0,
             index: 0,
@@ -468,6 +481,9 @@ impl Svga {
                 self.has_screen = false;
                 (self.buffers, self.target) = (Queue::default(), NO_SURFACE);
                 self.shared.clear();
+                if let Some(old) = &mut self.old {
+                    old.redraw();
+                }
             }
             _ => {}
         }
@@ -1113,11 +1129,29 @@ impl PciDevice for Svga {
         self.config.set(PORT_BAR, &(first as u32 | 1).to_le_bytes());
     }
 
-    fn fixed_ports(&self) -> Range<u16> {
-        SIZE_PORTS
+    fn fixed_ports(&self) -> &'static [Range<u16>] {
+        if self.old.is_some() { &vga::PORTS } else { &[SIZE_PORTS] }
     }
 
-    fn read_port(&mut self, offset: u32, _size: u8) -> u32 {
+    fn fixed_memory(&self) -> Range<u64> {
+        if self.old.is_some() { OLD_SCREEN } else { 0..0 }
+    }
+
+    fn read_fixed_memory(&mut self, offset: u32, size: u8) -> u64 {
+        let memory = &self.memory.memory;
+        self.old.as_mut().map_or(u64::MAX, |old| old.read_window(offset, size, memory))
+    }
+
+    fn write_fixed_memory(&mut self, offset: u32, size: u8, val: u64) {
+        if let Some(old) = &mut self.old {
+            old.write_window(offset, size, val, &self.memory.memory);
+        }
+    }
+
+    fn read_port(&mut self, offset: u32, size: u8) -> u32 {
+        if let Some(old) = self.old.as_mut().filter(|_| offset >= FIXED_PORTS) {
+            return old.read_port(offset, size);
+        }
         match offset {
             INDEX => self.index as u32,
             VALUE => {
@@ -1132,7 +1166,10 @@ impl PciDevice for Svga {
         }
     }
 
-    fn write_port(&mut self, offset: u32, _size: u8, val: u32, mem: &GuestMemory) {
+    fn write_port(&mut self, offset: u32, size: u8, val: u32, mem: &GuestMemory) {
+        if let Some(old) = self.old.as_mut().filter(|_| offset >= FIXED_PORTS) {
+            return old.write_port(offset, size, val, &self.memory.memory);
+        }
         match offset {
             INDEX => self.index = val as usize,
             VALUE => self.write_register(self.index, val, mem),
@@ -1153,7 +1190,11 @@ impl PciDevice for Svga {
         self.run_commands(mem);
         self.run_buffers(mem);
         self.answer_queries(mem);
-        let shown = if self.registers[ENABLE] & ENABLED == 0 {
+        let is_enabled = self.registers[ENABLE] & ENABLED != 0;
+        if let Some(old) = self.old.as_mut().filter(|_| !is_enabled) {
+            old.draw(&self.memory.memory, &mut self.picture);
+        }
+        let shown = if !is_enabled {
             self.size_registers.layout()
         } else {
             self.own_layout().filter(|_| self.registers[TRACES] != 0)
@@ -1267,6 +1308,33 @@ mod tests {
         assert_eq!(card.picture.line(10, 7, 1), [1, 2, 3, 0]);
         let expected = [((640, 480), 0..480), ((800, 600), 0..600), ((800, 600), 5..8)];
         assert_eq!(*seen.lock().unwrap(), expected);
+    }
+
+    #[test]
+    fn a_bios_can_use_it_until_the_driver_does() {
+        let (mut card, seen) = card();
+        let mem = GuestMemory::for_tests(0x1000);
+        card.become_old();
+        set(&mut card, ENABLE, 0, &mem);
+        let size = |card: &mut Svga, values: &[(u32, u32)]| {
+            for &(register, val) in values {
+                card.write_port(FIXED_PORTS + 0x30, 2, register, &mem);
+                card.write_port(FIXED_PORTS + 0x31, 2, val, &mem);
+            }
+        };
+        size(&mut card, &[(1, 640), (2, 480), (3, 32), (4, 0x41)]);
+        card.memory.memory.write(4, &[1, 2, 3, 0]);
+        card.poll(&mem);
+        assert_eq!(card.picture.line(1, 0, 1), [1, 2, 3, 0]);
+        for (register, val) in [(WIDTH, 800), (HEIGHT, 600), (ENABLE, ENABLED)] {
+            set(&mut card, register, val, &mem);
+        }
+        card.poll(&mem);
+        set(&mut card, ENABLE, 0, &mem);
+        card.poll(&mem);
+        let sizes: Vec<_> = seen.lock().unwrap().iter().map(|seen| seen.0).collect();
+        assert_eq!(sizes, [(640, 480), (800, 600), (640, 480)]);
+        assert_eq!(card.fixed_memory(), OLD_SCREEN);
     }
 
     #[test]

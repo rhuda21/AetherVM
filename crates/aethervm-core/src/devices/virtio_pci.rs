@@ -17,7 +17,7 @@ const MSIX_ENABLE: u16 = 0x8000;
 const MSIX_FUNCTION_MASK: u16 = 0x4000;
 const MSIX_ENTRY_MASKED: u32 = 1;
 
-// BAR 0 layout. Each structure has its own page.
+// The layout of the window. Each structure has its own page.
 const PAGE: u32 = 0x1000;
 const COMMON_CFG: u32 = 0x0000;
 const ISR_CFG: u32 = 0x1000;
@@ -95,6 +95,8 @@ impl Queue {
 /// Modern (virtio 1.x) virtio-pci function with MSI-X interrupts. There is no INTx fallback.
 pub struct VirtioPci {
     config: ConfigSpace,
+    /// Where the address of the window is
+    window_at: usize,
     device: Box<dyn VirtioDevice>,
     device_features_sel: u32,
     driver_features_sel: u32,
@@ -113,6 +115,12 @@ impl VirtioPci {
     pub const BAR_SIZE: u32 = 0x8000;
 
     pub fn new(device: Box<dyn VirtioDevice>) -> Self {
+        Self::new_at(device, 0)
+    }
+
+    /// Has the window at the BAR with this number, for a card that needs the first for more.
+    pub fn new_at(device: Box<dyn VirtioDevice>, window_bar: u8) -> Self {
+        let window_at = 0x10 + window_bar as usize * 4;
         let queue_count = device.queue_count();
         let vectors = queue_count + 1; // One per queue plus configuration changes
         let device_id = 0x1040 + device.device_type();
@@ -120,7 +128,7 @@ impl VirtioPci {
         let mut config = ConfigSpace::new(0x1AF4, device_id, device.pci_class());
         config.set_writable(0x04, &0x0406u16.to_le_bytes()); // Memory, bus master, INTx disable
         config.set(0x06, &0x0010u16.to_le_bytes()); // Status: has capability list
-        config.set_writable(0x10, &(!(Self::BAR_SIZE - 1)).to_le_bytes());
+        config.set_writable(window_at, &(!(Self::BAR_SIZE - 1)).to_le_bytes());
         config.set(0x2C, &0x1AF4u16.to_le_bytes());
         config.set(0x2E, &device_id.to_le_bytes());
         config.set(0x34, &[MSIX_CAP]);
@@ -132,11 +140,11 @@ impl VirtioPci {
             MSIX_CAP as usize + 2,
             &(MSIX_ENABLE | MSIX_FUNCTION_MASK).to_le_bytes(),
         );
-        config.set(MSIX_CAP as usize + 4, &MSIX_TABLE.to_le_bytes());
-        config.set(MSIX_CAP as usize + 8, &MSIX_PBA.to_le_bytes());
+        config.set(MSIX_CAP as usize + 4, &(MSIX_TABLE | window_bar as u32).to_le_bytes());
+        config.set(MSIX_CAP as usize + 8, &(MSIX_PBA | window_bar as u32).to_le_bytes());
 
         let mut virtio_cap = |at: usize, next: u8, len: u8, kind: u8, offset: u32, size: u32| {
-            config.set(at, &[0x09, next, len, kind]);
+            config.set(at, &[0x09, next, len, kind, window_bar]);
             config.set(at + 8, &offset.to_le_bytes());
             config.set(at + 12, &size.to_le_bytes());
         };
@@ -161,6 +169,7 @@ impl VirtioPci {
 
         Self {
             config,
+            window_at,
             device,
             device_features_sel: 0,
             driver_features_sel: 0,
@@ -173,6 +182,11 @@ impl VirtioPci {
             msix_table: vec![[0, 0, 0, MSIX_ENTRY_MASKED]; vectors],
             msix_pending: vec![false; vectors],
         }
+    }
+
+    /// Whether a driver uses the device.
+    pub fn has_driver(&self) -> bool {
+        self.status & STATUS_DRIVER_OK != 0
     }
 
     /// Resets the virtio state; MSI-X setup belongs to PCI and survives.
@@ -352,11 +366,11 @@ impl PciDevice for VirtioPci {
     }
 
     fn set_window(&mut self, address: u32) {
-        self.config.set(0x10, &address.to_le_bytes());
+        self.config.set(self.window_at, &address.to_le_bytes());
     }
 
     fn window(&self) -> Option<u32> {
-        ((self.config.read_u16(0x04) & 2) != 0).then(|| self.config.read_u32(0x10))
+        ((self.config.read_u16(0x04) & 2) != 0).then(|| self.config.read_u32(self.window_at))
     }
 
     fn read(&mut self, offset: u32, size: u8) -> u64 {

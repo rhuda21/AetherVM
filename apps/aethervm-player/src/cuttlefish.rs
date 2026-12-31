@@ -203,7 +203,8 @@ fn lock(data_dir: &Path) -> Result<File, String> {
 /// Attaches the window as the screen. Returns whether the host's GPU draws its contents.
 fn attach_display(vm: &mut VirtualMachine, window: Window, use_gpu: bool) -> bool {
     let draw_on_cpu = |vm: &mut VirtualMachine, display: Box<dyn Display>| {
-        vm.attach_display(Box::new(SwappedColors { display, pixels: Vec::new() }));
+        vm.attach_display(Box::new(SwappedColors { display, pixels: Vec::new() }))
+            .expect("cannot attach the screen");
     };
     if !use_gpu {
         draw_on_cpu(vm, Box::new(window));

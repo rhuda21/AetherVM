@@ -7,6 +7,9 @@ use windows::Win32::System::Memory::*;
 const LOW_SIZE: usize = 3 << 30;
 const HIGH_START: usize = 4 << 30;
 
+/// Where old graphics cards are in the first megabyte
+pub const OLD_SCREEN: std::ops::Range<u64> = 0xA_0000..0xC_0000;
+
 /// Page-aligned memory of the host, which a guest can see too.
 pub struct HostMemory {
     ptr: NonNull<u8>,
@@ -66,6 +69,13 @@ impl Mapper {
         unsafe { WHvMapGpaRange(self.0, address, gpa, memory.size as u64, access) }
     }
 
+    /// The same, but the guest can only read and run it.
+    pub fn map_rom(&self, gpa: u64, memory: &HostMemory) -> windows::core::Result<()> {
+        let access = WHvMapGpaRangeFlagRead | WHvMapGpaRangeFlagExecute;
+        let address = memory.ptr.as_ptr().cast();
+        unsafe { WHvMapGpaRange(self.0, address, gpa, memory.size as u64, access) }
+    }
+
     pub fn unmap(&self, gpa: u64, size: u64) {
         if let Err(e) = unsafe { WHvUnmapGpaRange(self.0, gpa, size) } {
             eprintln!("[AetherVM] Cannot unmap host memory at {gpa:#x}: {e}");
@@ -79,6 +89,8 @@ pub struct GuestMemory {
     ptr: NonNull<u8>,
     low_size: usize,
     high_size: usize,
+    /// Whether `OLD_SCREEN` belongs to a graphics card
+    has_old_screen: bool,
 }
 
 // The guest changes this memory behind Rust's back anyway, so access is only ever by copying
@@ -93,7 +105,7 @@ impl GuestMemory {
         let span = if high_size > 0 { HIGH_START + high_size } else { low_size };
         let start = unsafe { VirtualAlloc(None, span, MEM_RESERVE, PAGE_READWRITE) };
         let ptr = NonNull::new(start.cast()).ok_or_else(windows::core::Error::from_win32)?;
-        let memory = Self { partition, ptr, low_size, high_size };
+        let memory = Self { partition, ptr, low_size, high_size, has_old_screen: false };
         let access =
             WHvMapGpaRangeFlagRead | WHvMapGpaRangeFlagWrite | WHvMapGpaRangeFlagExecute;
         for (gpa, size) in memory.regions() {
@@ -113,7 +125,7 @@ impl GuestMemory {
     pub fn for_tests(size: usize) -> Self {
         let start = unsafe { VirtualAlloc(None, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
         let ptr = NonNull::new(start.cast()).unwrap();
-        Self { partition: WHV_PARTITION_HANDLE::default(), ptr, low_size: size, high_size: 0 }
+        Self { partition: WHV_PARTITION_HANDLE::default(), ptr, low_size: size, high_size: 0, has_old_screen: false }
     }
 
     pub fn mapper(&self) -> Mapper {
@@ -127,9 +139,20 @@ impl GuestMemory {
             .filter(|&(_, size)| size > 0)
     }
 
+    /// Takes the RAM away from where an old graphics card is.
+    pub fn make_room_for_old_screen(&mut self) -> windows::core::Result<()> {
+        let size = OLD_SCREEN.end - OLD_SCREEN.start;
+        unsafe { WHvUnmapGpaRange(self.partition, OLD_SCREEN.start, size)? };
+        self.has_old_screen = true;
+        Ok(())
+    }
+
     /// Returns true if `[gpa, gpa + len)` lies entirely within guest RAM.
     pub fn contains(&self, gpa: u64, len: u64) -> bool {
         gpa.checked_add(len).is_some_and(|end| {
+            if self.has_old_screen && gpa < OLD_SCREEN.end && end > OLD_SCREEN.start {
+                return false;
+            }
             self.regions().any(|(start, size)| start <= gpa && end <= start + size)
         })
     }
@@ -308,6 +331,11 @@ impl GuestMemory {
 impl Drop for GuestMemory {
     fn drop(&mut self) {
         unsafe {
+            if self.has_old_screen {
+                let end = self.low_size as u64 - OLD_SCREEN.end;
+                let _ = WHvUnmapGpaRange(self.partition, 0, OLD_SCREEN.start);
+                let _ = WHvUnmapGpaRange(self.partition, OLD_SCREEN.end, end);
+            }
             for (gpa, size) in self.regions() {
                 let _ = WHvUnmapGpaRange(self.partition, gpa, size);
             }

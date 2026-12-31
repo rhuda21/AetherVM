@@ -100,6 +100,8 @@ struct Shared {
     card_screen: Mutex<Option<CardScreen>>,
     /// Whether that one is shown now, instead of the pixels of `picture`
     shows_card: AtomicBool,
+    /// See `Display::cover_gpu_screen`
+    covers_gpu: AtomicBool,
     /// See `Display::crop_gpu_screen`
     crop: Mutex<((u32, u32), (u32, u32))>,
     input: OnceLock<(Keyboard, Mouse)>,
@@ -189,6 +191,7 @@ impl Screen {
             gpu_screen: Mutex::default(),
             card_screen: Mutex::default(),
             shows_card: AtomicBool::new(false),
+            covers_gpu: AtomicBool::new(false),
             crop: Mutex::new(((1, 1), (1, 1))),
             input: OnceLock::new(),
             plugs: OnceLock::new(),
@@ -276,6 +279,12 @@ impl Display for Screen {
         if before != visible {
             announce_size(window);
         }
+    }
+
+    fn cover_gpu_screen(&mut self, is_covered: bool) {
+        self.shared.covers_gpu.store(is_covered, Ordering::Release);
+        let window = HWND(self.window as *mut _);
+        let _ = unsafe { PostMessageW(window, WM_CROP, WPARAM(0), LPARAM(0)) };
     }
 
     fn is_described(&self) -> bool {
@@ -737,7 +746,8 @@ fn take_screenshot(
     shared: &Shared,
     folder: &Path,
 ) -> std::result::Result<String, String> {
-    let on_gpu = GPU_VIEW.with_borrow(Option::is_some);
+    let is_covered = shared.covers_gpu.load(Ordering::Acquire);
+    let on_gpu = GPU_VIEW.with_borrow(Option::is_some) && !is_covered;
     let on_card = shared.shows_card.load(Ordering::Acquire);
     let (size, pixels) = if on_card {
         let copy = CARD_VIEW.with_borrow(|view| view.as_ref().and_then(CardView::copy));
@@ -887,6 +897,10 @@ fn place_gpu_view(window: HWND, shared: &Shared) {
     let (picture, visible) = *shared.crop.lock().unwrap();
     GPU_VIEW.with_borrow_mut(|view| {
         if let Some(view) = view {
+            if shared.covers_gpu.load(Ordering::Acquire) {
+                let _ = view.hide();
+                return;
+            }
             view.crop(picture, visible);
             let _ = view.place(Area { x, y, width, height }, Rotation::None);
         }

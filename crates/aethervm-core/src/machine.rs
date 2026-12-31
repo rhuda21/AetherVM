@@ -6,27 +6,37 @@ use crate::devices::flash::Flash;
 use crate::devices::fw_cfg::FwCfg;
 use crate::devices::ioapic::{self, IoApic};
 use crate::devices::pci::{Msi, MsiSink, PciBus};
+use crate::devices::pic::Pic;
+use crate::devices::pit::Pit;
 use crate::devices::ps2::{Ps2Controller, Ps2Keyboard};
 use crate::devices::rtc::{Rtc, Ticker};
 use crate::devices::serial::SerialConsole;
 use crate::devices::vmware::HostClocks;
 use crate::memory::GuestMemory;
-use crate::wake::{WakeQueue, Waker};
+use crate::wake::{Alarm, WakeQueue, Waker};
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows::Win32::System::Hypervisor::*;
 
 /// `WakeQueue` source for keyboard input to the serial or PS/2 port. Lower ones are PCI devices.
 pub const LEGACY_SOURCE: usize = 31;
+/// The same for the timer of old PCs
+const TIMER_SOURCE: usize = 30;
 const SERIAL_PORTS: std::ops::RangeInclusive<u16> = 0x3F8..=0x3FF;
 const SERIAL_IRQ: usize = 4;
 const KEYBOARD_IRQ: usize = 1;
 const CLOCK_IRQ: usize = 8;
+const TIMER_IRQ: usize = 0;
+/// Switches between the memory of the first PCs and all of it, which is always there here
+const A20_PORT: u16 = 0x92;
 /// Port for the firmware's messages
 const DEBUG_PORT: u16 = 0x402;
 const PM_TIMER_HZ: u128 = 3_579_545;
+
+/// How long an interrupt may wait for a CPU that sleeps
+const SOON: Duration = Duration::from_millis(1);
 
 /// Why a VM stopped.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -51,11 +61,14 @@ pub struct Machine<'a> {
     pm1_enable: AtomicU16,
     stopping: AtomicBool,
     exit: OnceLock<Exit>,
+    /// Whether the old interrupt controller wants to interrupt the first CPU, if there is one
+    old_request: Option<Arc<AtomicBool>>,
 }
 
 /// What only a machine with firmware has.
 pub struct FirmwareDevices<'a> {
-    pub flash: &'a Mutex<Flash>,
+    /// The chip with UEFI firmware. A BIOS is in memory.
+    pub flash: Option<&'a Mutex<Flash>>,
     pub config: Mutex<FwCfg>,
     pub keyboard: &'a Ps2Keyboard,
 }
@@ -66,23 +79,47 @@ struct LegacyDevices {
     serial: SerialConsole,
     rtc: Rtc,
     keyboard: Option<Ps2Controller>,
+    timer: Option<OldTimer>,
+}
+
+struct OldTimer {
+    pit: Pit,
+    alarm: Alarm,
 }
 
 impl LegacyDevices {
     fn update_serial_irq(&mut self) {
-        self.ioapic.lock().unwrap().set_line(SERIAL_IRQ, self.serial.has_pending_irq());
+        self.ioapic.lock().unwrap().set_old_line(SERIAL_IRQ, self.serial.has_pending_irq());
     }
 
     fn update_clock_irq(&mut self) {
-        self.ioapic.lock().unwrap().set_line(CLOCK_IRQ, self.rtc.wants_interrupt());
+        self.ioapic.lock().unwrap().set_old_line(CLOCK_IRQ, self.rtc.wants_interrupt());
     }
 
     fn update_keyboard_irq(&mut self) {
         if let Some(keyboard) = &self.keyboard {
             // Each byte needs its own edge.
             let mut ioapic = self.ioapic.lock().unwrap();
-            ioapic.set_line(KEYBOARD_IRQ, false);
-            ioapic.set_line(KEYBOARD_IRQ, keyboard.wants_interrupt());
+            ioapic.set_old_line(KEYBOARD_IRQ, false);
+            ioapic.set_old_line(KEYBOARD_IRQ, keyboard.wants_interrupt());
+        }
+    }
+}
+
+impl LegacyDevices {
+    /// Interrupts if the old timer is due, and waits for the next time.
+    fn update_timer(&mut self) {
+        let Some(OldTimer { pit, alarm }) = &mut self.timer else { return };
+        if pit.is_due(Instant::now()) {
+            let mut ioapic = self.ioapic.lock().unwrap();
+            ioapic.set_old_line(TIMER_IRQ, true);
+            ioapic.set_old_line(TIMER_IRQ, false);
+        }
+        if let Some(next) = pit.next() {
+            alarm.set(next);
+        }
+        if self.ioapic.lock().unwrap().old.as_ref().is_some_and(|old| old.remind()) {
+            alarm.set(Instant::now() + SOON);
         }
     }
 }
@@ -135,7 +172,13 @@ impl<'a> Machine<'a> {
         device_queues: &'a [Arc<WakeQueue>],
         firmware: Option<FirmwareDevices<'a>>,
     ) -> Self {
+        let old_request = pci.io_apic().lock().unwrap().old.as_ref().map(|old| old.request());
+        let timer = old_request.as_ref().map(|_| OldTimer {
+            pit: Pit::new(),
+            alarm: Alarm::new(Waker::new(wake_queue, TIMER_SOURCE)),
+        });
         let legacy = LegacyDevices {
+            timer,
             ioapic: pci.io_apic(),
             serial: SerialConsole::new(Waker::new(wake_queue, LEGACY_SOURCE)),
             rtc: Rtc::default(),
@@ -154,7 +197,26 @@ impl<'a> Machine<'a> {
             pm1_enable: AtomicU16::new(0),
             stopping: AtomicBool::new(false),
             exit: OnceLock::new(),
+            old_request,
         }
+    }
+
+    /// Whether the old interrupt controller wants to interrupt the first CPU.
+    pub fn has_old_interrupt(&self) -> bool {
+        self.old_request.as_ref().is_some_and(|request| request.load(Ordering::Acquire))
+    }
+
+    /// Wakes the first CPU soon if it has not taken the interrupt by then. A CPU that goes to sleep
+    /// does not tell that it can be interrupted now.
+    pub fn look_again_soon(&self) {
+        if let Some(timer) = &self.legacy.lock().unwrap().timer {
+            timer.alarm.set(Instant::now() + SOON);
+        }
+    }
+
+    /// The first CPU takes that interrupt. Returns its vector.
+    pub fn take_old_interrupt(&self) -> Option<u8> {
+        self.pci.io_apic().lock().unwrap().old.as_mut().map(|old| old.use_pic(|pic| pic.take()))
     }
 
     /// Runs every CPU and every device queue on its own thread until the guest stops or a CPU
@@ -202,7 +264,9 @@ impl<'a> Machine<'a> {
     fn serve(&self, queue: &WakeQueue) {
         while let Some(sources) = queue.wait() {
             for source in (0..u32::BITS as usize).filter(|s| sources & (1 << s) != 0) {
-                if source == LEGACY_SOURCE {
+                if source == TIMER_SOURCE && self.old_request.is_some() {
+                    self.legacy.lock().unwrap().update_timer();
+                } else if source == LEGACY_SOURCE {
                     let mut legacy = self.legacy.lock().unwrap();
                     legacy.update_serial_irq();
                     legacy.update_keyboard_irq();
@@ -222,8 +286,8 @@ impl<'a> Machine<'a> {
         if let Some(offset) = ioapic_offset(gpa) {
             return self.pci.io_apic().lock().unwrap().read(offset) as u64;
         }
-        if let Some(firmware) = &self.firmware {
-            let flash = firmware.flash.lock().unwrap();
+        if let Some(flash) = self.firmware.as_ref().and_then(|firmware| firmware.flash) {
+            let flash = flash.lock().unwrap();
             if flash.offset(gpa).is_some() {
                 return flash.read();
             }
@@ -236,8 +300,8 @@ impl<'a> Machine<'a> {
         if let Some(offset) = ioapic_offset(gpa) {
             return self.pci.io_apic().lock().unwrap().write(offset, val as u32);
         }
-        if let Some(firmware) = &self.firmware {
-            let mut flash = firmware.flash.lock().unwrap();
+        if let Some(flash) = self.firmware.as_ref().and_then(|firmware| firmware.flash) {
+            let mut flash = flash.lock().unwrap();
             if let Some(offset) = flash.offset(gpa) {
                 return flash.write(self.memory, offset, val as u8);
             }
@@ -277,6 +341,11 @@ impl<'a> Machine<'a> {
             if port == DEBUG_PORT {
                 return 0xE9; // Somebody listens
             }
+            if self.old_request.is_some() {
+                if let Some(val) = self.old_read(port) {
+                    return val as u32;
+                }
+            }
         }
         match port {
             acpi::PM1_STATUS => {
@@ -315,8 +384,51 @@ impl<'a> Machine<'a> {
                 legacy.update_keyboard_irq();
             } else if port == DEBUG_PORT {
                 print!("{}", val as u8 as char);
+            } else if self.old_request.is_some() {
+                // Two 8-bit ports side by side can be written at once.
+                for (port, val) in (port..).zip(val.to_le_bytes()).take(size as usize) {
+                    self.old_write(port, val);
+                }
             }
         }
+    }
+
+    /// Reads a port that only old PCs have.
+    fn old_read(&self, port: u16) -> Option<u8> {
+        if Pic::claims_port(port) {
+            let ioapic = self.pci.io_apic();
+            let mut ioapic = ioapic.lock().unwrap();
+            return ioapic.old.as_mut().map(|old| old.use_pic(|pic| pic.io_read(port)));
+        }
+        if Pit::claims_port(port) {
+            let mut legacy = self.legacy.lock().unwrap();
+            return legacy.timer.as_mut().map(|timer| timer.pit.io_read(port, Instant::now()));
+        }
+        (port == A20_PORT).then_some(2)
+    }
+
+    fn old_write(&self, port: u16, val: u8) {
+        if Pic::claims_port(port) {
+            if let Some(old) = &mut self.pci.io_apic().lock().unwrap().old {
+                old.use_pic(|pic| pic.io_write(port, val));
+            }
+        } else if Pit::claims_port(port) {
+            let mut legacy = self.legacy.lock().unwrap();
+            if let Some(timer) = &mut legacy.timer {
+                timer.pit.io_write(port, val, Instant::now());
+            }
+            legacy.update_timer();
+        }
+    }
+
+    /// Reads one port until `data` is full, as fast as possible. Returns false if that is not
+    /// worth it for this port.
+    pub fn io_read_often(&self, port: u16, size: u8, data: &mut [u8]) -> bool {
+        self.pci.read_port_often(port, size, data)
+    }
+
+    pub fn io_write_often(&self, port: u16, size: u8, data: &[u8]) -> bool {
+        self.pci.write_port_often(port, size, data, self.memory)
     }
 }
 
