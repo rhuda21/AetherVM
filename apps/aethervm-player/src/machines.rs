@@ -7,6 +7,7 @@
 use crate::androids;
 use crate::controls;
 use crate::crash::{self, Guest};
+use crate::dialog;
 use crate::disk_image;
 use crate::gpu;
 use crate::linux_boot::{self, Linux};
@@ -14,13 +15,15 @@ use crate::machine_screen::Screen;
 use crate::manager::start_with_output;
 use aethervm_core::boot::load_linux_bzimage;
 use aethervm_core::devices::cd_drive::CdDrive;
-use aethervm_core::{BootDevice, Exit, Link, NetworkCard, SvgaLevel, UsbVersion, VirtualMachine};
+use aethervm_core::{BootDevice, Exit, Link, NetworkCard, SvgaLevel, UsbId, UsbVersion, VirtualMachine};
 use std::env;
 use std::error::Error;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::thread;
+use windows::Win32::Foundation::HWND;
 
 const MACHINES_FOLDER: &str = "machines";
 pub const CONFIG_FILE: &str = "machine.txt";
@@ -257,6 +260,8 @@ pub struct Config {
     pub sound: SoundCard,
     /// The USB controller, unless the one that fits the way to start is fine
     pub usb: Option<UsbVersion>,
+    /// A USB device of this computer that the machine gets. Only the file can choose it so far.
+    pub usb_device: Option<UsbId>,
     /// Whether Linux may draw on this computer's graphics card
     pub gpu: bool,
     /// Whether OpenGL and the desktop use the graphics card too, not only Vulkan. It needs `gpu`,
@@ -291,6 +296,7 @@ impl Default for Config {
             ],
             sound: SoundCard::Virtio,
             usb: None,
+            usb_device: None,
             gpu: false,
             opengl: false,
             newer_vmware: SvgaLevel::default(),
@@ -376,6 +382,7 @@ impl Config {
                 "disc" => config.disc = (!value.is_empty()).then(|| value.into()),
                 "sound" => sound = named(&SOUND_CARDS, value),
                 "usb" => config.usb = named(&USB_VERSIONS, value).unwrap_or(config.usb),
+                "usb_device" => config.usb_device = UsbId::parse(value),
                 "gpu" => config.gpu = value == "on",
                 "opengl" => config.opengl = value == "on",
                 "newer_vmware" => {
@@ -435,11 +442,12 @@ impl Config {
             SvgaLevel::SharedMemory => "newer_vmware = on\n",
             SvgaLevel::DirectX11 => "newer_vmware = directx\n",
         };
+        let usb_device = self.usb_device.map(|id| format!("usb_device = {id}\n")).unwrap_or_default();
         format!(
             "start = {start}\nboot_order = {order}\ncores = {cores}\nmemory_mb = {memory_mb}\n\
              disk = {has_disk}\ndisk_gb = {disk_gb}\ndisk_type = {disk_type}\ngraphics = {graphics}\n\
              screen = {width}x{height}\nfollow_window = {follow}\ncustom = {custom}\nstretch = {stretch}\ndisc = {disc}\n\
-             {adapters}sound = {sound}\nusb = {usb}\ngpu = {gpu}\nopengl = {opengl}\n{newer}"
+             {adapters}sound = {sound}\nusb = {usb}\ngpu = {gpu}\nopengl = {opengl}\n{usb_device}{newer}"
         )
     }
 }
@@ -610,6 +618,16 @@ pub fn run(folder: &Path) -> Result<(), Box<dyn Error>> {
     }
     if let Some(version) = config.usb {
         vm.use_usb_version(version);
+    }
+    if let Some(id) = config.usb_device
+        && let Err(e) = vm.use_real_usb_device(id)
+    {
+        eprintln!("[AetherVM] No USB device: {e}");
+        let text = format!("The machine runs without it: {e}.");
+        // The machine need not wait until this is read.
+        thread::spawn(move || {
+            dialog::show_info(HWND::default(), "The USB device cannot be connected", &text)
+        });
     }
     input.connect(vm.attach_keyboard(), vm.attach_mouse());
     if config.start != Start::Bios {
@@ -847,6 +865,7 @@ mod tests {
             ],
             sound: SoundCard::Off,
             usb: Some(UsbVersion::Usb1),
+            usb_device: UsbId::parse("0951:1666"),
             gpu: true,
             opengl: true,
             newer_vmware: SvgaLevel::DirectX11,

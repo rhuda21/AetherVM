@@ -33,6 +33,8 @@ use devices::vga::Vga;
 pub use devices::svga::Level as SvgaLevel;
 use devices::svga3d;
 pub use devices::svga3d::record::record_to as record_graphics_to;
+pub use devices::usb_ip::UsbId;
+use devices::usb_ip::{self, TakenDevice};
 use devices::usb_sound::UsbSound;
 use devices::sound_blaster::SoundBlaster;
 use devices::uhci::Uhci;
@@ -182,6 +184,7 @@ pub struct VirtualMachine {
     screen_file: &'static str,
     usb_sound: bool,
     usb_version: Option<UsbVersion>,
+    real_usb_device: Option<TakenDevice>,
     old_sound: Option<Mutex<SoundBlaster>>,
     /// The devices it can start from, by their place
     boot_places: Vec<(BootDevice, String)>,
@@ -324,6 +327,7 @@ impl VirtualMachine {
                 screen_file: Vga::ROM_FILE,
                 usb_sound: false,
                 usb_version: None,
+                real_usb_device: None,
                 old_sound: None,
                 boot_places: Vec::new(),
                 bridged_count: 0,
@@ -615,7 +619,8 @@ impl VirtualMachine {
     /// Attaches a mouse that points at places on the screen, given in units of `Mouse::RANGE`.
     pub fn attach_mouse(&mut self) -> Mouse {
         let mut usb = None;
-        if self.firmware.is_some() || self.usb_sound {
+        let real = self.real_usb_device.take();
+        if self.firmware.is_some() || self.usb_sound || real.is_some() {
             let queue = Arc::new(WakeQueue::default());
             let waker = Waker::new(&queue, self.pci.device_count());
             let sound = self.usb_sound.then(|| Playback::new(waker.clone()));
@@ -626,8 +631,7 @@ impl VirtualMachine {
                     None
                 }
             });
-            let usual = if self.has_bios() { UsbVersion::Usb1 } else { UsbVersion::Usb3 };
-            let mouse = match self.usb_version.unwrap_or(usual) {
+            let mouse = match self.usb_version() {
                 UsbVersion::Usb1 => {
                     let (controller, mouse) = Uhci::new(waker, sound);
                     if self.has_bios() {
@@ -638,7 +642,14 @@ impl VirtualMachine {
                     mouse
                 }
                 UsbVersion::Usb3 => {
-                    let (controller, mouse) = Xhci::new(waker, sound);
+                    let real = real.and_then(|device| match device.start(waker.clone()) {
+                        Ok(device) => Some(device),
+                        Err(e) => {
+                            eprintln!("[AetherVM] The USB device does not work: {e}");
+                            None
+                        }
+                    });
+                    let (controller, mouse) = Xhci::new(waker, sound, real);
                     self.pci.attach(controller, None);
                     mouse
                 }
@@ -735,6 +746,22 @@ impl VirtualMachine {
     /// be attached after this.
     pub fn use_usb_version(&mut self, version: UsbVersion) {
         self.usb_version = Some(version);
+    }
+
+    fn usb_version(&self) -> UsbVersion {
+        let usual = if self.has_bios() { UsbVersion::Usb1 } else { UsbVersion::Usb3 };
+        self.usb_version.unwrap_or(usual)
+    }
+
+    /// Takes a USB device of this computer away from Windows for as long as the machine runs. It is
+    /// on the controller that comes with the mouse, which must be attached after this. The program
+    /// usbipd-win must run and share the device.
+    pub fn use_real_usb_device(&mut self, id: UsbId) -> std::io::Result<()> {
+        if self.usb_version() != UsbVersion::Usb3 {
+            return Err(std::io::Error::other("USB devices need the USB version 3.0"));
+        }
+        self.real_usb_device = Some(TakenDevice::new(usb_ip::SERVER, id)?);
+        Ok(())
     }
 
     /// Adds a USB sound card to the controller that comes with the mouse, which must be attached

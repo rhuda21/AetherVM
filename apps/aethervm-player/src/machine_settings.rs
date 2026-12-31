@@ -1470,6 +1470,7 @@ mod tests {
             ],
             sound: SoundCard::Off,
             usb: Some(UsbVersion::Usb1),
+            usb_device: None,
             gpu: true,
             opengl: true,
             newer_vmware: SvgaLevel::default(),

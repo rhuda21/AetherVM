@@ -204,6 +204,14 @@ Every choice can also be made by hand.
 - **32-bit systems** need the BIOS, because the UEFI firmware is only for 64-bit ones.
 - **USB version:** Automatic means USB 1.1 with the BIOS and USB 3.0 otherwise. Windows 7 and Vista have
   no driver for USB 3.0, so choose USB 1.1 for them if they start with the firmware.
+- **Real USB devices (new):** a machine with USB 3.0 can have one USB device of your PC, such as a stick.
+  1. Install [usbipd-win](https://github.com/dorssel/usbipd-win) and plug the device in.
+  2. Find its number with `usbipd list`, for example `0951:1666`.
+  3. Allow it once, as administrator: `usbipd bind --hardware-id 0951:1666`.
+  4. Add the line `usb_device = 0951:1666` to the `machine.txt` of the machine, and start it.
+
+  Windows cannot use the device until the machine is closed. Webcams and headsets do not work yet, and a
+  device that is unplugged only comes back when the machine starts again.
 - **Older sound cards:** Intel AC'97 is for Windows 2000 and XP. Sound Blaster 16 is for even older
   systems and needs the BIOS (port 220, interrupt 5, DMA 1 and 5). It has no music synthesizer (FM).
 - **BIOS:** all graphics cards work with it. Windows XP has no driver of its own for the Virtio card, so
