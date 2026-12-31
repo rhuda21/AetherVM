@@ -165,7 +165,7 @@ const CARDS: [(Section, Control, char, &str, &str); 19] = [
         "Windows needs an Intel one",
     ),
     (Section::Network, Control::BridgeTo, '\u{E839}', "Bridge to", "The network card of this PC"),
-    (Section::Sound, Control::Sound, '\u{E767}', "Sound card", "Windows needs the USB one"),
+    (Section::Sound, Control::Sound, '\u{E767}', "Sound card", "USB works with Windows from XP on"),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -249,9 +249,11 @@ const GRAPHICS: [(Graphics, &str); 3] = [
     (Graphics::VmWare, "VMware (new)"),
 ];
 
-const SOUND_CARDS: [(SoundCard, &str); 3] = [
+const SOUND_CARDS: [(SoundCard, &str); 5] = [
     (SoundCard::Virtio, "Virtio (fastest)"),
     (SoundCard::Usb, "USB"),
+    (SoundCard::Ac97, "Intel AC'97 (older)"),
+    (SoundCard::SoundBlaster, "Sound Blaster 16 (oldest)"),
     (SoundCard::Off, "Off"),
 ];
 
@@ -424,7 +426,8 @@ impl Page {
             (DiskType::Sata, Graphics::Basic | Graphics::VmWare)
                 if !has_virtio
                     && !has_old // New Windows has no driver for it anymore.
-                    && start != Start::Fast && sound != SoundCard::Virtio =>
+                    && start != Start::Fast
+                    && matches!(sound, SoundCard::Off | SoundCard::Usb) =>
             {
                 Guest::Windows
             }
@@ -482,6 +485,9 @@ impl Page {
         } else if start != Start::Bios && config.disk_type == DiskType::Ide {
             config.disk_type = DiskType::Sata;
         }
+        if start != Start::Bios && config.sound == SoundCard::SoundBlaster {
+            config.sound = SoundCard::Usb;
+        }
         config.start = start;
     }
 
@@ -489,6 +495,13 @@ impl Page {
         let has_bios = self.config.start == Start::Bios;
         let odd = if has_bios { DiskType::Virtio } else { DiskType::Ide };
         DISK_TYPES.map(|known| known.0).into_iter().filter(|&kind| kind != odd).collect()
+    }
+
+    /// Newer boards have no place for the oldest card.
+    fn sound_cards(&self) -> Vec<SoundCard> {
+        let has_bios = self.config.start == Start::Bios;
+        let fits = |card: &SoundCard| has_bios || *card != SoundCard::SoundBlaster;
+        SOUND_CARDS.map(|known| known.0).into_iter().filter(fits).collect()
     }
 
     fn core_counts(&self) -> Vec<u32> {
@@ -583,7 +596,7 @@ impl Page {
                 list(cards, self.adapter().card, network_card_text)
             }
             Control::Sound => {
-                list(SOUND_CARDS.map(|known| known.0).to_vec(), config.sound, sound_card_text)
+                list(self.sound_cards(), config.sound, sound_card_text)
             }
             Control::Screen => {
                 list(with_current(&SCREENS, config.screen), config.screen, screen_text)
@@ -630,7 +643,7 @@ impl Page {
             Control::NetworkCard => {
                 self.config.adapters[self.adapter].card = NETWORK_CARDS[line].0;
             }
-            Control::Sound => self.config.sound = SOUND_CARDS[line].0,
+            Control::Sound => self.config.sound = self.sound_cards()[line],
             Control::Screen => {
                 self.config.screen = with_current(&SCREENS, self.config.screen)[line];
             }
@@ -1478,9 +1491,13 @@ mod tests {
         assert_eq!(page.config.graphics, Graphics::Basic);
         assert_eq!(page.lines(Control::DiskType).0, ["SATA", "IDE (older)"]);
         assert_eq!(page.config.adapters[0].card, NetworkCard::Pcnet);
-        // The firmware knows no IDE disks.
+        pick(&mut page, Control::Sound, "Sound Blaster 16 (oldest)");
+        assert_eq!(page.guest(), Guest::WindowsXp);
+        // The firmware knows no IDE disks and no Sound Blaster.
         pick(&mut page, Control::Start, "Firmware");
         assert_eq!(page.config.disk_type, DiskType::Sata);
+        assert_eq!(page.config.sound, SoundCard::Usb);
+        assert!(!page.lines(Control::Sound).0.iter().any(|line| line.contains("Blaster")));
         assert_eq!(page.guest(), Guest::Custom);
         pick(&mut page, Control::NetworkCard, "Intel 82574L");
         assert_eq!(page.guest(), Guest::Windows);

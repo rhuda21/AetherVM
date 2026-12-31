@@ -202,6 +202,8 @@ Every choice can also be made by hand.
 - **Fast start** reads the boot menu on the disc or disk and loads the Linux kernel itself. It needs an
   ext2, ext3 or ext4 disk without encryption or LVM. Everything else uses the firmware.
 - **32-bit systems** need the BIOS, because the UEFI firmware is only for 64-bit ones.
+- **Older sound cards:** Intel AC'97 is for Windows 2000 and XP. Sound Blaster 16 is for even older
+  systems and needs the BIOS (port 220, interrupt 5, DMA 1 and 5). It has no music synthesizer (FM).
 - **BIOS:** all graphics cards work with it. Windows XP has no driver of its own for the Virtio card, so
   it only gets a simple picture there.
 - **Screen:** Linux can follow the size of the window. The View menu decides whether a small picture is
@@ -298,7 +300,7 @@ flowchart TD
 | Graphics | virtio-gpu (2D and gfxstream), VMware SVGA II, basic display, VGA |
 | Disks | virtio-blk, SATA (AHCI) and IDE (PIIX3), both with hard disk and disc drive |
 | Network | virtio-net, Intel 82574L, Intel 82540EM, AMD PCnet-PCI II |
-| Sound | virtio-snd, USB sound card |
+| Sound | virtio-snd, USB sound card, Intel AC'97, Sound Blaster 16 |
 | Input | virtio-input, PS/2 keyboard, USB tablet mouse |
 | Other | virtio console and random numbers, USB controllers (xHCI, UHCI), serial port, clock, timer, interrupt controllers (I/O APIC, 8259), firmware flash |
 

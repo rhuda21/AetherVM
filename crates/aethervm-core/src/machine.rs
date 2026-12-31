@@ -11,6 +11,7 @@ use crate::devices::pit::Pit;
 use crate::devices::ps2::{Ps2Controller, Ps2Keyboard};
 use crate::devices::rtc::{Rtc, Ticker};
 use crate::devices::serial::SerialConsole;
+use crate::devices::sound_blaster::SoundBlaster;
 use crate::devices::vmware::HostClocks;
 use crate::memory::GuestMemory;
 use crate::wake::{Alarm, WakeQueue, Waker};
@@ -25,6 +26,8 @@ use windows::Win32::System::Hypervisor::*;
 pub const LEGACY_SOURCE: usize = 31;
 /// The same for the timer of old PCs
 const TIMER_SOURCE: usize = 30;
+/// The same for the sound card of old PCs
+pub const SOUND_SOURCE: usize = 29;
 const SERIAL_PORTS: std::ops::RangeInclusive<u16> = 0x3F8..=0x3FF;
 const SERIAL_IRQ: usize = 4;
 const KEYBOARD_IRQ: usize = 1;
@@ -80,6 +83,7 @@ pub struct FirmwareDevices<'a> {
     pub flash: Option<&'a Mutex<Flash>>,
     pub config: Mutex<FwCfg>,
     pub keyboard: &'a Ps2Keyboard,
+    pub sound: Option<&'a Mutex<SoundBlaster>>,
 }
 
 /// Rarely used devices, all behind one lock.
@@ -319,6 +323,8 @@ impl<'a> Machine<'a> {
             for source in (0..u32::BITS as usize).filter(|s| sources & (1 << s) != 0) {
                 if source == TIMER_SOURCE && self.old_request.is_some() {
                     self.legacy.lock().unwrap().update_timer();
+                } else if source == SOUND_SOURCE && self.old_sound().is_some() {
+                    self.use_old_sound(|sound| sound.poll(self.memory));
                 } else if source == LEGACY_SOURCE {
                     let mut legacy = self.legacy.lock().unwrap();
                     legacy.update_serial_irq();
@@ -410,7 +416,7 @@ impl<'a> Machine<'a> {
                 let nanos = self.started.elapsed().as_nanos();
                 (nanos * PM_TIMER_HZ / 1_000_000_000) as u32
             }
-            _ => self.pci.read_port(port, size).unwrap_or(u32::MAX),
+            _ => self.pci.read_port(port, size, self.memory).unwrap_or(u32::MAX),
         }
     }
 
@@ -450,6 +456,21 @@ impl<'a> Machine<'a> {
         }
     }
 
+    fn old_sound(&self) -> Option<&Mutex<SoundBlaster>> {
+        self.firmware.as_ref()?.sound
+    }
+
+    fn use_old_sound<T>(&self, access: impl FnOnce(&mut SoundBlaster) -> T) -> Option<T> {
+        let mut sound = self.old_sound()?.lock().unwrap();
+        let result = access(&mut sound);
+        let io_apic = self.pci.io_apic();
+        let mut io_apic = io_apic.lock().unwrap();
+        for (line, high) in sound.lines() {
+            io_apic.set_old_line(line, high);
+        }
+        Some(result)
+    }
+
     /// Reads a port that only old PCs have.
     fn old_read(&self, port: u16) -> Option<u8> {
         if Pic::claims_port(port) {
@@ -460,6 +481,9 @@ impl<'a> Machine<'a> {
         if Pit::claims_port(port) {
             let mut legacy = self.legacy.lock().unwrap();
             return legacy.timer.as_mut().map(|timer| timer.pit.io_read(port, Instant::now()));
+        }
+        if SoundBlaster::claims_port(port) {
+            return self.use_old_sound(|sound| sound.read(port, self.memory));
         }
         (port == A20_PORT).then_some(2)
     }
@@ -475,6 +499,8 @@ impl<'a> Machine<'a> {
                 timer.pit.io_write(port, val, Instant::now());
             }
             legacy.update_timer();
+        } else if SoundBlaster::claims_port(port) {
+            self.use_old_sound(|sound| sound.write(port, val, self.memory));
         }
     }
 

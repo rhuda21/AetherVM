@@ -115,10 +115,19 @@ pub enum SoundCard {
     Virtio,
     /// Known to every system since Windows XP
     Usb,
+    /// An AC'97 card from Intel, known to Windows 2000 and XP
+    Ac97,
+    /// A Sound Blaster 16, for the oldest systems. It needs the BIOS.
+    SoundBlaster,
 }
 
-const SOUND_CARDS: [(SoundCard, &str); 3] =
-    [(SoundCard::Off, "off"), (SoundCard::Virtio, "virtio"), (SoundCard::Usb, "usb")];
+const SOUND_CARDS: [(SoundCard, &str); 5] = [
+    (SoundCard::Off, "off"),
+    (SoundCard::Virtio, "virtio"),
+    (SoundCard::Usb, "usb"),
+    (SoundCard::Ac97, "ac97"),
+    (SoundCard::SoundBlaster, "sb16"),
+];
 const GRAPHICS: [(Graphics, &str); 3] =
     [(Graphics::Virtio, "virtio"), (Graphics::Basic, "basic"), (Graphics::VmWare, "vmware")];
 const DISK_TYPES: [(DiskType, &str); 3] =
@@ -615,9 +624,14 @@ pub fn run(folder: &Path) -> Result<(), Box<dyn Error>> {
         plugs.push((i, plug));
     }
     input.connect_network(plugs);
-    if config.sound == SoundCard::Virtio
-        && let Err(e) = vm.attach_sound_card()
-    {
+    let sound = match config.sound {
+        SoundCard::Off | SoundCard::Usb => Ok(()), // The USB one is there already.
+        SoundCard::Virtio => vm.attach_sound_card(),
+        SoundCard::Ac97 => vm.attach_ac97(),
+        SoundCard::SoundBlaster if has_bios => vm.attach_sound_blaster(),
+        SoundCard::SoundBlaster => Err(io::Error::other("the Sound Blaster 16 needs the BIOS")),
+    };
+    if let Err(e) = sound {
         eprintln!("[AetherVM] No sound: {e}");
     }
     if let Some(linux) = linux {

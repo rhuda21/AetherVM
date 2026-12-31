@@ -20,6 +20,11 @@ pub const PORT_COUNT: u32 = 64;
 /// The offset of the first port that never moves. See `PciDevice::fixed_ports`.
 pub const FIXED_PORTS: u32 = PORT_COUNT;
 
+/// The same for the few devices with two areas of ports, whose second one starts at `MORE_PORTS`
+const FIRST_MORE_PORT: u16 = 0xD000;
+const MORE_PORT_COUNT: u32 = 256;
+pub const MORE_PORTS: u32 = 0x1000;
+
 /// A second window, far above guest RAM, for the one device that shares host memory.
 pub const SHARED_MEMORY_BASE: u64 = 0x4_0000_0000;
 pub const SHARED_MEMORY_SIZE: u64 = 0x2_0000_0000;
@@ -142,6 +147,16 @@ pub trait PciDevice: Send {
         None
     }
     fn set_ports(&mut self, _first: u16) {}
+    /// The first port of the second area, which is like the other one.
+    fn more_ports(&self) -> Option<u16> {
+        None
+    }
+    fn set_more_ports(&mut self, _first: u16) {}
+    fn more_port_count(&self) -> u32 {
+        0
+    }
+    /// Called before a port is read, for devices that do things while time passes
+    fn catch_up(&mut self, _mem: &GuestMemory) {}
     /// Ports that never move, for something from the time before PCI. Reading and writing count
     /// them from `FIXED_PORTS` on.
     fn fixed_ports(&self) -> &'static [Range<u16>] {
@@ -221,6 +236,8 @@ struct Slot {
     /// The same for its ports
     ports: AtomicU32,
     port_count: u32,
+    more_ports: AtomicU32,
+    more_port_count: u32,
     fixed_ports: &'static [Range<u16>],
     fixed_memory: Range<u64>,
     has_old_lines: bool,
@@ -391,6 +408,9 @@ impl PciBus {
             device.set_memory(memory);
         }
         device.set_ports(FIRST_PORT + (self.slots.len() as u32 * PORT_COUNT) as u16);
+        device.set_more_ports(FIRST_MORE_PORT + (self.slots.len() as u32 * MORE_PORT_COUNT) as u16);
+        let more_port_count = device.more_port_count();
+        assert!(more_port_count <= MORE_PORT_COUNT);
         let has_line = device.config().read_byte(INTERRUPT_PIN) != 0;
         let (port_count, fixed_ports) = (device.port_count(), device.fixed_ports());
         let (fixed_memory, has_old_lines) = (device.fixed_memory(), !device.old_lines().is_empty());
@@ -403,6 +423,8 @@ impl PciBus {
             bar,
             ports: AtomicU32::new(UNMAPPED),
             port_count,
+            more_ports: AtomicU32::new(UNMAPPED),
+            more_port_count,
             fixed_ports,
             fixed_memory,
             has_old_lines,
@@ -466,6 +488,8 @@ impl PciBus {
             device.config_changed();
             slot.bar.store(device.window().unwrap_or(UNMAPPED), Ordering::Release);
             slot.ports.store(device.ports().map_or(UNMAPPED, u32::from), Ordering::Release);
+            let more_ports = device.more_ports().map_or(UNMAPPED, u32::from);
+            slot.more_ports.store(more_ports, Ordering::Release);
             if !slot.rom.is_empty() {
                 let config = device.config();
                 let address = config.read_u32(ROM_ADDRESS);
@@ -539,15 +563,22 @@ impl PciBus {
                 }
                 before += ports.end - ports.start;
             }
-            let offset = (port as u32).checked_sub(slot.ports.load(Ordering::Acquire))?;
-            (offset < slot.port_count).then_some((slot, offset))
+            let offset = |first: &AtomicU32, count: u32| {
+                let offset = (port as u32).checked_sub(first.load(Ordering::Acquire))?;
+                (offset < count).then_some(offset)
+            };
+            let more = || offset(&slot.more_ports, slot.more_port_count).map(|it| MORE_PORTS + it);
+            offset(&slot.ports, slot.port_count).or_else(more).map(|offset| (slot, offset))
         })
     }
 
     /// Returns `None` if no device has this port.
-    pub fn read_port(&self, port: u16, size: u8) -> Option<u32> {
+    pub fn read_port(&self, port: u16, size: u8, mem: &GuestMemory) -> Option<u32> {
         let (slot, offset) = self.slot_with_port(port)?;
-        Some(slot.with_device(self, |device| device.read_port(offset, size)))
+        Some(slot.with_device(self, |device| {
+            device.catch_up(mem);
+            device.read_port(offset, size)
+        }))
     }
 
     /// Returns whether a device has this port.

@@ -21,6 +21,7 @@ use devices::hard_disk::HardDisk;
 use devices::ioapic::OldController;
 use devices::pci::{I440FX_IDE, I440FX_USB, PciBus};
 use devices::pcnet::Pcnet;
+use devices::ac97::Ac97;
 use devices::ahci::{Ahci, Unit};
 use devices::ide::{self, Ide};
 use devices::basic_display::BasicDisplay;
@@ -33,6 +34,7 @@ pub use devices::svga::Level as SvgaLevel;
 use devices::svga3d;
 pub use devices::svga3d::record::record_to as record_graphics_to;
 use devices::usb_sound::UsbSound;
+use devices::sound_blaster::SoundBlaster;
 use devices::uhci::Uhci;
 use devices::xhci::Xhci;
 use devices::virtio_blk::VirtioBlk;
@@ -169,6 +171,7 @@ pub struct VirtualMachine {
     /// The name of the part of the BIOS for the graphics card
     screen_file: &'static str,
     usb_sound: bool,
+    old_sound: Option<Mutex<SoundBlaster>>,
     /// The devices it can start from, by their place
     boot_places: Vec<(BootDevice, String)>,
     /// How many bridged network cards there are, whose places come first
@@ -309,6 +312,7 @@ impl VirtualMachine {
                 network_rom: None,
                 screen_file: Vga::ROM_FILE,
                 usb_sound: false,
+                old_sound: None,
                 boot_places: Vec::new(),
                 bridged_count: 0,
                 clocks,
@@ -725,6 +729,29 @@ impl VirtualMachine {
         Ok(())
     }
 
+    /// Attaches an AC'97 sound card, for which systems from Windows 2000 to XP have a driver.
+    pub fn attach_ac97(&mut self) -> std::io::Result<()> {
+        let queue = Arc::new(WakeQueue::default());
+        let waker = Waker::new(&queue, self.pci.device_count());
+        let playback = Playback::new(waker.clone());
+        speaker::start(Arc::clone(&playback))?;
+        self.pci.attach(Ac97::new(playback, waker), None);
+        self.device_queues.push(queue);
+        Ok(())
+    }
+
+    /// Attaches a Sound Blaster 16, for the oldest systems. Only a machine with a BIOS has it.
+    pub fn attach_sound_blaster(&mut self) -> std::io::Result<()> {
+        assert!(self.has_bios());
+        let queue = Arc::new(WakeQueue::default());
+        let waker = Waker::new(&queue, machine::SOUND_SOURCE);
+        let playback = Playback::new(waker.clone());
+        speaker::start(Arc::clone(&playback))?;
+        self.old_sound = Some(Mutex::new(SoundBlaster::new(playback, waker)));
+        self.device_queues.push(queue);
+        Ok(())
+    }
+
     /// The waker for the device that is attached next.
     fn next_waker(&self) -> Waker {
         Waker::new(&self.wake_queue, self.pci.device_count())
@@ -792,7 +819,8 @@ impl VirtualMachine {
             ("etc/boot-menu-wait", FIRMWARE_WAIT.to_le_bytes().to_vec()),
         ];
         let reader = if self.has_bios() { acpi::Reader::Bios } else { acpi::Reader::Uefi };
-        files.extend(acpi::firmware_files(&self.memory, cpu_count, reader));
+        let has_old_sound = self.old_sound.is_some();
+        files.extend(acpi::firmware_files(&self.memory, cpu_count, reader, has_old_sound));
         if let Some(Firmware { kind: FirmwareKind::Bios { screen, .. }, .. }) = &self.firmware {
             files.push((self.screen_file, screen.clone()));
         }
@@ -812,6 +840,7 @@ impl VirtualMachine {
             },
             config: Mutex::new(self.describe_to_firmware()),
             keyboard: &firmware.keyboard,
+            sound: self.old_sound.as_ref(),
         });
         let machine = Machine::new(
             &self.memory,
