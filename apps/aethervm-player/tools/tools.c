@@ -1,5 +1,5 @@
 // AetherVM Tools for Windows, which runs inside a virtual machine. It installs itself, and then
-// shares copied text with the computer that the machine runs on.
+// shares copied text with the computer that the machine runs on, and receives files from it.
 //
 // It is meant for Windows 95 and everything newer. So it is a 32-bit program without a C library,
 // and it looks up the functions that Windows 95 lacks when it runs. The other end of the channel is
@@ -10,7 +10,8 @@
 #include <shellapi.h>
 
 #define NAME "AetherVM Tools"
-#define VERSION "1.0"
+#define VERSION "1.1"
+#define VERSION_NUMBER 2 // For AetherVM
 #define CLASS_NAME "AetherVMTools"
 #define FILE_NAME "AetherVMTools.exe"
 #define CURRENT "Software\\Microsoft\\Windows\\CurrentVersion"
@@ -25,9 +26,14 @@
 #define TEXT_NUMBER 2
 #define TAKE_TEXT 3
 #define GIVE_TEXT 4
+#define NEXT_FILE 5
+#define READ_FILE 6
+#define FILE_DONE 7
 #define NO_MEMORY 0xFFFFFFFF
 #define NO_HOST 0xFFFFFFFE
+#define WAIT 0xFFFFFFFC
 #define FIRST_ERROR 0xFFFFFFF0
+#define PIECE_SIZE (256 << 10)
 #define LONGEST_TEXT (1 << 20)
 #define PAGE_SIZE 0x1000
 
@@ -85,8 +91,8 @@ static DWORD ask(DWORD command, void *data, DWORD size) {
         // AetherVM cannot reach memory that Windows has not brought in yet.
         volatile BYTE *memory = data;
         DWORD at;
-        for (at = 0; at < size; at += PAGE_SIZE) memory[at] = memory[at];
-        if (size) memory[size - 1] = memory[size - 1];
+        for (at = 0; memory && at < size; at += PAGE_SIZE) memory[at] = memory[at];
+        if (memory && size) memory[size - 1] = memory[size - 1];
         answer = read_port(&request);
     }
     return answer;
@@ -193,6 +199,155 @@ static void look(HWND window) {
     }
 }
 
+// ---- Files ----
+
+typedef struct {
+    DWORD is_file, size[2];
+    FILETIME time;
+    WCHAR name[1];
+} Entry;
+
+// Long enough for every name that Windows allows
+#define LONGEST_PATH 0x10000
+static WCHAR path[LONGEST_PATH + MAX_PATH];
+static WCHAR top[MAX_PATH]; // The name that the folder being copied got on the desktop
+
+static int length(const WCHAR *text) {
+    int count = 0;
+    while (text[count]) count++;
+    return count;
+}
+
+// Windows 95 has no functions for UTF-16. What its alphabet lacks becomes "_".
+static const char *for_old(const WCHAR *name) {
+    static char old[MAX_PATH];
+    if (!WideCharToMultiByte(CP_ACP, 0, name, -1, old, MAX_PATH, "_", NULL)) old[0] = 0;
+    return old;
+}
+
+static BOOL exists(const WCHAR *name) {
+    return (is_old ? GetFileAttributesA(for_old(name)) : GetFileAttributesW(name)) != 0xFFFFFFFF;
+}
+
+static BOOL make_folder(const WCHAR *name) {
+    return is_old ? CreateDirectoryA(for_old(name), NULL) : CreateDirectoryW(name, NULL);
+}
+
+static HANDLE make_file(const WCHAR *name) {
+    return is_old ? CreateFileA(for_old(name), GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL)
+                  : CreateFileW(name, GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL);
+}
+
+// Puts the desktop's folder into `path` and returns its length.
+static int find_desktop(void) {
+    static const char folders[] = CURRENT "\\Explorer\\Shell Folders";
+    DWORD size = (MAX_PATH - 1) * sizeof(WCHAR), kind = REG_NONE;
+    HKEY key;
+    LONG result = RegOpenKeyExA(HKEY_CURRENT_USER, folders, 0, KEY_QUERY_VALUE, &key);
+    memset(path, 0, MAX_PATH * sizeof(WCHAR));
+    if (result) return 0;
+    if (is_old) {
+        char old[MAX_PATH] = {0};
+        size = MAX_PATH - 1;
+        result = RegQueryValueExA(key, "Desktop", NULL, &kind, (BYTE *)old, &size);
+        MultiByteToWideChar(CP_ACP, 0, old, -1, path, MAX_PATH);
+    } else {
+        result = RegQueryValueExW(key, L"Desktop", NULL, &kind, (BYTE *)path, &size);
+    }
+    RegCloseKey(key);
+    return result || kind != REG_SZ ? 0 : length(path);
+}
+
+// Finds a name on the desktop that is still free, such as "name (2).txt".
+static void choose_top(const WCHAR *name, BOOL is_file, int desktop) {
+    int count = length(name), dot = count, number, i;
+    if (count > MAX_PATH - 16) count = dot = MAX_PATH - 16;
+    for (i = count - 1; is_file && i > 0; i--) {
+        if (name[i] == '.') {
+            dot = i;
+            break;
+        }
+    }
+    for (number = 1; number < 10000; number++) {
+        char mark[16] = "";
+        int at = dot;
+        if (number > 1) wsprintfA(mark, " (%d)", number);
+        memcpy(top, name, dot * sizeof(WCHAR));
+        for (i = 0; mark[i]; i++) top[at++] = mark[i];
+        memcpy(top + at, name + dot, (count - dot) * sizeof(WCHAR));
+        top[at + count - dot] = 0;
+        memcpy(path + desktop, top, (length(top) + 1) * sizeof(WCHAR));
+        if (!exists(path)) return;
+    }
+}
+
+// Decides where this folder or file goes, and puts that into `path`.
+static BOOL choose_path(const Entry *entry) {
+    const WCHAR *name = entry->name;
+    int desktop = find_desktop(), first = 0, start, count = length(name);
+    if (!desktop || count >= LONGEST_PATH - MAX_PATH) return FALSE;
+    path[desktop++] = '\\';
+    while (name[first] && name[first] != '\\') first++;
+    if (!name[first]) {
+        choose_top(name, entry->is_file, desktop);
+        return TRUE;
+    }
+    // This is in a folder that came before, perhaps under another name.
+    start = desktop + length(top);
+    memcpy(path + desktop, top, length(top) * sizeof(WCHAR));
+    memcpy(path + start, name + first, (count - first + 1) * sizeof(WCHAR));
+    return TRUE;
+}
+
+static DWORD last_error(void) {
+    DWORD error = GetLastError();
+    return error ? error : ERROR_GEN_FAILURE;
+}
+
+// Fetches the data of a file. Returns Windows' error number, or 0.
+static DWORD receive_file(FILETIME time, void *buffer) {
+    DWORD size, written, error = 0;
+    HANDLE file = make_file(path);
+    if (file == INVALID_HANDLE_VALUE) return last_error();
+    while (!error && (size = ask(READ_FILE, buffer, PIECE_SIZE)) != 0) {
+        if (size == WAIT) Sleep(1);
+        else if (size >= FIRST_ERROR) error = ERROR_OPERATION_ABORTED;
+        else if (!WriteFile(file, buffer, size, &written, NULL)) error = last_error();
+        else if (written != size) error = ERROR_DISK_FULL;
+    }
+    if (!error) SetFileTime(file, NULL, NULL, &time);
+    if (!CloseHandle(file) && !error) error = last_error();
+    if (error) {
+        if (is_old) DeleteFileA(for_old(path));
+        else DeleteFileW(path);
+    }
+    return error;
+}
+
+static DWORD WINAPI receive_files(void *unused) {
+    Entry *entry = VirtualAlloc(NULL, PIECE_SIZE, MEM_COMMIT, PAGE_READWRITE);
+    BOOL is_busy = FALSE;
+    (void)unused;
+    while (entry) {
+        DWORD size, error = 0;
+        if (!is_busy && !is_in_front()) {
+            Sleep(1000);
+            continue;
+        }
+        size = ask(NEXT_FILE, entry, PIECE_SIZE);
+        is_busy = size == WAIT || (size && size < FIRST_ERROR);
+        if (!size || size >= FIRST_ERROR) {
+            Sleep(is_busy ? 1 : 250);
+            continue;
+        }
+        if (!choose_path(entry)) error = ERROR_PATH_NOT_FOUND;
+        else if (entry->is_file) error = receive_file(entry->time, entry);
+        else if (!make_folder(path)) error = last_error();
+        ask(FILE_DONE, NULL, error);
+    }
+    return 1;
+}
+
 static LRESULT CALLBACK on_message(HWND window, UINT message, WPARAM w, LPARAM l) {
     switch (message) {
     case WM_TIMER:
@@ -218,8 +373,11 @@ static int run(void) {
     WNDCLASSA class = {0};
     HMODULE kernel = GetModuleHandleA("kernel32"), user = GetModuleHandleA("user32");
     HWND window;
+    HANDLE thread;
+    DWORD thread_id;
     MSG message;
-    if (ask(HELLO, NULL, 0) >= FIRST_ERROR || FindWindowA(CLASS_NAME, NULL)) return 1;
+    if (FindWindowA(CLASS_NAME, NULL)) return 1;
+    if (ask(HELLO, (void *)VERSION_NUMBER, 0) >= FIRST_ERROR) return 1;
     sequence_number = (GetNumber)GetProcAddress(user, "GetClipboardSequenceNumber");
     console_session = (GetNumber)GetProcAddress(kernel, "WTSGetActiveConsoleSessionId");
     process_session = (ToSession)GetProcAddress(kernel, "ProcessIdToSessionId");
@@ -234,6 +392,8 @@ static int run(void) {
     if (!sequence_number) next_viewer = SetClipboardViewer(window);
     known = clipboard_number(); // What was copied before is not for the host.
     SetTimer(window, 1, 250, NULL);
+    thread = CreateThread(NULL, 0, receive_files, NULL, 0, &thread_id);
+    if (thread) CloseHandle(thread);
     while (GetMessageA(&message, NULL, 0, 0) > 0) DispatchMessageA(&message);
     return 0;
 }
@@ -395,7 +555,8 @@ static int set_up(BOOL quiet) {
         return 1;
     }
     if (!quiet && say("Install AetherVM Tools?\n\nText that you copy in this system can then be "
-                      "pasted on your computer, and the other way round.",
+                      "pasted on your computer, and the other way round. Files that you drag into "
+                      "this system's window are put on the desktop.",
                       MB_YESNO | MB_ICONQUESTION) != IDYES) {
         return 1;
     }

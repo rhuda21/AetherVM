@@ -4,13 +4,19 @@
 //!
 //! The program is in `apps/aethervm-player/tools`.
 
+use super::tools_files::{Next, Sending};
+use crate::clock;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const MAGIC: u32 = u32::from_le_bytes(*b"AeVM");
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
+/// The first version of the program that can take files
+const WITH_FILES: u32 = 2;
 
 // The commands
+/// Comes with the program's version instead of an address, or 0 from the first one
 const HELLO: u32 = 1;
 /// Asks for the number of the text that was copied last on this computer, or 0
 const TEXT_NUMBER: u32 = 2;
@@ -18,10 +24,21 @@ const TEXT_NUMBER: u32 = 2;
 const TAKE_TEXT: u32 = 3;
 /// Tells about a text that was copied in the machine
 const GIVE_TEXT: u32 = 4;
+/// Asks for the next folder or file. The answer is the size of its description, or 0 at the end:
+/// 1 for a file, its size and time (64 bits each), and its name as UTF-16 that ends with a zero.
+const NEXT_FILE: u32 = 5;
+/// Asks for the next data of that file. The answer is its size, or 0 at the end.
+const READ_FILE: u32 = 6;
+/// Tells that the folder or file is complete, or Windows' error number in place of the size
+const FILE_DONE: u32 = 7;
 
 /// The answer if the program's memory cannot be reached, perhaps as it is not there yet
 pub const NO_MEMORY: u32 = u32::MAX;
 const REFUSED: u32 = u32::MAX - 2;
+/// The data has not been read yet.
+const WAIT: u32 = u32::MAX - 3;
+/// The file does not come any more.
+const STOPPED: u32 = u32::MAX - 4;
 
 /// The longest text in bytes, as UTF-16
 pub const LONGEST_TEXT: usize = 1 << 20;
@@ -35,6 +52,7 @@ pub trait ProgramMemory {
 }
 
 type Receiver = Box<dyn Fn(String) + Send>;
+type FilesDone = Box<dyn Fn(Result<(), String>) + Send>;
 
 #[derive(Default)]
 struct State {
@@ -43,6 +61,46 @@ struct State {
     number: u32,
     receiver: Option<Receiver>,
     heard: Option<Instant>,
+    /// The version of the program
+    version: u32,
+    files: Option<Sending>,
+    files_done: Option<FilesDone>,
+}
+
+impl State {
+    fn end_files(&mut self, result: Result<(), String>) {
+        if let (Some(_), Some(done)) = (self.files.take(), &self.files_done) {
+            done(result);
+        }
+    }
+
+    /// Gives the program a part of the files.
+    fn give(&mut self, command: u32, address: u32, size: usize, memory: &dyn ProgramMemory) -> u32 {
+        let is_new = command == NEXT_FILE;
+        let Some(files) = &mut self.files else { return if is_new { 0 } else { STOPPED } };
+        let next = if is_new { files.next_entry() } else { files.next_data(size) };
+        match next {
+            Next::Data(data) if data.len() > size => REFUSED,
+            Next::Data(data) if !memory.write(address, data) => NO_MEMORY,
+            Next::Data(data) => {
+                let size = data.len();
+                files.take(size);
+                size as u32
+            }
+            Next::Wait => WAIT,
+            Next::Gone => STOPPED,
+            Next::End => {
+                if is_new {
+                    self.end_files(Ok(()));
+                }
+                0
+            }
+            Next::Failed(e) => {
+                self.end_files(Err(e));
+                if is_new { 0 } else { STOPPED }
+            }
+        }
+    }
 }
 
 /// The host's end. All clones are the same.
@@ -52,7 +110,38 @@ pub struct Tools(Arc<Mutex<State>>);
 impl Tools {
     /// Whether the program runs in the machine.
     pub fn is_running(&self) -> bool {
-        self.0.lock().unwrap().heard.is_some_and(|time| time.elapsed() < SILENCE)
+        self.0.lock().unwrap().heard.is_some_and(|time| clock::elapsed(time) < SILENCE)
+    }
+
+    /// Whether the program in the machine is new enough for `send_files`.
+    pub fn takes_files(&self) -> bool {
+        self.0.lock().unwrap().version >= WITH_FILES
+    }
+
+    /// Puts these files and folders on the desktop of the machine.
+    pub fn send_files(&self, paths: Vec<PathBuf>) -> Result<(), String> {
+        let mut state = self.0.lock().unwrap();
+        if state.files.is_some() {
+            return Err("Other files are still being copied to the machine.".into());
+        }
+        let files = Sending::start(paths);
+        state.files = Some(files.map_err(|e| format!("The files cannot be copied: {e}"))?);
+        Ok(())
+    }
+
+    /// How many of how many bytes the machine has, or nothing if no files are on their way.
+    pub fn files_progress(&self) -> Option<(u64, u64)> {
+        self.0.lock().unwrap().files.as_ref().map(|files| (files.sent, files.total))
+    }
+
+    /// Stops sending files. What the machine has already stays there. `on_files_done` is not called.
+    pub fn stop_files(&self) {
+        self.0.lock().unwrap().files = None;
+    }
+
+    /// Calls this when all files have arrived or something went wrong, on a thread of the machine.
+    pub fn on_files_done(&self, done: FilesDone) {
+        self.0.lock().unwrap().files_done = Some(done);
     }
 
     /// Offers a text to the machine. Returns false if it is too long.
@@ -81,9 +170,13 @@ impl Tools {
         let field = |i: usize| u32::from_le_bytes(fields[i * 4..][..4].try_into().unwrap());
         let (command, address, size) = (field(0), field(1), field(2) as usize);
         let mut state = self.0.lock().unwrap();
-        state.heard = Some(Instant::now());
+        state.heard = Some(clock::now());
         match command {
-            HELLO => VERSION,
+            HELLO => {
+                state.version = address;
+                state.end_files(Err("AetherVM Tools was started again in the machine.".into()));
+                VERSION
+            }
             TEXT_NUMBER => state.number,
             TAKE_TEXT => {
                 if state.text.len() <= size && !memory.write(address, &state.text) {
@@ -100,6 +193,14 @@ impl Tools {
                 let units: Vec<u16> = units.take_while(|&unit| unit != 0).collect();
                 if let Some(receiver) = &state.receiver {
                     receiver(String::from_utf16_lossy(&units));
+                }
+                0
+            }
+            NEXT_FILE | READ_FILE => state.give(command, address, size, memory),
+            FILE_DONE => {
+                let result = state.files.as_mut().map(|files| files.finish_entry(size as u32));
+                if let Some(Err(e)) = result {
+                    state.end_files(Err(e));
                 }
                 0
             }
@@ -166,5 +267,89 @@ mod tests {
         tools.offer_text("text");
         assert_eq!(ask(&tools, &memory, [TAKE_TEXT, 60, 100]), NO_MEMORY);
         assert!(!tools.offer_text(&"x".repeat(LONGEST_TEXT)));
+    }
+
+    /// Does what the program does, and returns all folders and files that arrive.
+    fn receive(tools: &Tools, memory: &Memory) -> Vec<(String, Option<Vec<u8>>)> {
+        let mut found = Vec::new();
+        loop {
+            let size = match ask(tools, memory, [NEXT_FILE, 16, 1000]) {
+                0 => return found,
+                WAIT => continue,
+                size => size as usize,
+            };
+            let entry = memory.0.borrow()[16..16 + size].to_vec();
+            let name: Vec<u16> =
+                entry[20..].chunks(2).map(|unit| u16::from_le_bytes([unit[0], unit[1]])).collect();
+            let name = String::from_utf16(name.strip_suffix(&[0]).unwrap()).unwrap();
+            let mut data = Vec::new();
+            while entry[0] == 1 {
+                match ask(tools, memory, [READ_FILE, 16, 1000]) {
+                    0 => break,
+                    WAIT => {}
+                    STOPPED => return found,
+                    size => data.extend(&memory.0.borrow()[16..16 + size as usize]),
+                }
+            }
+            assert_eq!(u64::from_le_bytes(entry[4..12].try_into().unwrap()), data.len() as u64);
+            found.push((name, (entry[0] == 1).then_some(data)));
+            ask(tools, memory, [FILE_DONE, 0, 0]);
+        }
+    }
+
+    #[test]
+    fn files_and_folders_arrive() {
+        let folder = std::env::temp_dir().join(format!("aethervm-files-{}", std::process::id()));
+        let inner = folder.join("Bücher");
+        std::fs::create_dir_all(inner.join("empty")).unwrap();
+        let large: Vec<u8> = (0..600_000u32).map(|i| (i / 7) as u8).collect();
+        std::fs::write(inner.join("large.bin"), &large).unwrap();
+        std::fs::write(folder.join("nothing.txt"), "").unwrap();
+
+        let (tools, memory) = (Tools::default(), Memory(RefCell::new(vec![0; 1016])));
+        let results = Arc::new(Mutex::new(Vec::new()));
+        let for_tools = Arc::clone(&results);
+        tools.on_files_done(Box::new(move |result| for_tools.lock().unwrap().push(result)));
+        ask(&tools, &memory, [HELLO, 0, 0]);
+        assert!(!tools.takes_files()); // The first version
+        ask(&tools, &memory, [HELLO, VERSION, 0]);
+        assert!(tools.takes_files() && receive(&tools, &memory).is_empty());
+
+        let paths = vec![inner.clone(), folder.join("nothing.txt")];
+        tools.send_files(paths.clone()).unwrap();
+        assert!(tools.send_files(paths.clone()).is_err());
+        let mut found = receive(&tools, &memory);
+        assert_eq!(found[0], ("Bücher".into(), None));
+        found.sort();
+        let expected = [
+            ("Bücher".to_string(), None),
+            ("Bücher\\empty".into(), None),
+            ("Bücher\\large.bin".into(), Some(large)),
+            ("nothing.txt".into(), Some(Vec::new())),
+        ];
+        assert!(found == expected);
+        assert_eq!(tools.files_progress(), None);
+        assert_eq!(results.lock().unwrap().pop(), Some(Ok(())));
+
+        // The user stops it, and sends something else while the program still has the old file.
+        tools.send_files(vec![inner.join("large.bin")]).unwrap();
+        while ask(&tools, &memory, [NEXT_FILE, 16, 1000]) == WAIT {}
+        tools.stop_files();
+        assert_eq!(ask(&tools, &memory, [READ_FILE, 16, 1000]), STOPPED);
+        tools.send_files(paths).unwrap();
+        assert_eq!(ask(&tools, &memory, [READ_FILE, 16, 1000]), STOPPED);
+        ask(&tools, &memory, [FILE_DONE, 0, 995]);
+        assert_eq!(receive(&tools, &memory).len(), 4);
+        assert_eq!(results.lock().unwrap().pop(), Some(Ok(())));
+
+        // The machine has no space, and then the file does not exist.
+        tools.send_files(vec![inner.join("large.bin")]).unwrap();
+        while ask(&tools, &memory, [NEXT_FILE, 16, 1000]) == WAIT {}
+        ask(&tools, &memory, [FILE_DONE, 0, 112]);
+        assert!(results.lock().unwrap().pop().unwrap().unwrap_err().contains("large.bin"));
+        tools.send_files(vec![folder.join("missing")]).unwrap();
+        assert!(receive(&tools, &memory).is_empty());
+        assert!(results.lock().unwrap().pop().unwrap().is_err());
+        std::fs::remove_dir_all(folder).unwrap();
     }
 }

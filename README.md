@@ -233,10 +233,12 @@ Every choice can also be made by hand.
 - **Shortcuts:** Alt+Tab, the Windows key and the like go to the machine while its window is in front.
   "Windows shortcuts go to the machine" in the Input menu turns that off. Click outside the window to
   leave it. Windows always keeps Ctrl+Alt+Delete, which the Input menu can send.
-- **AetherVM Tools for Windows (new):** share copied text with the machine in both directions. Choose
+- **AetherVM Tools for Windows (new):** shares copied text with the machine in both directions. Choose
   "Insert AetherVM Tools" in the Devices menu, then open the disc in the machine and confirm. Text goes
   to the machine when you click into its window, and comes back when you copy something there. "Share
-  copied text" in the Devices menu turns it off. It needs a start with the firmware or BIOS. It is made
+  copied text" in the Devices menu turns it off. Files and folders that you drag into the window are put
+  on the machine's desktop, and "Stop copying files" ends that early. The other direction does not work
+  yet. AetherVM Tools needs a start with the firmware or BIOS. It is made
   for Windows 95 and newer, but has only been tested in Windows Vista so far.
 - **Nested virtualisation (new):** a switch under System lets the machine run virtual machines itself. It
   is off by default. It needs a processor and a Windows that allow it, and has only been tested with a
@@ -395,8 +397,8 @@ OpenGL 4.1 with an older one (Bodhi 7), and browsers have WebGL 2. OpenGL 4.3 ne
 - No TPM or Secure Boot, which an unmodified Windows 11 Setup asks for.
 - 3D in Windows stops at DirectX 9. It is new and has seen little testing.
 - The BIOS and IDE disks are new. Windows XP can be installed, but nothing older has been tried.
-- Snapshots only while shut down, as for Android. No shared folders. Copied text can only be
-  shared with Windows, through AetherVM Tools.
+- Snapshots only while shut down, as for Android. No shared folders. Copied text and dragged files
+  only work with Windows, through AetherVM Tools, and files only go into the machine.
 - At most 8 GB of memory and 16 cores for each machine.
 - The shared network only has IPv4. Bridging over Wi-Fi does too.
 

@@ -48,6 +48,8 @@ pub enum Action {
     InsertTools,
     /// Shares copied text with the machine, or stops that
     ShareClipboard,
+    /// Stops copying files into the machine
+    StopFiles,
     /// Connects or disconnects a device of this computer
     Usb(UsbId),
     /// Tells how to get USB devices
@@ -89,6 +91,8 @@ pub struct State {
     /// Whether AetherVM Tools runs in the machine, or nothing if it cannot
     pub tools: Option<bool>,
     pub shares_clipboard: bool,
+    /// Whether files are being copied into the machine
+    pub copies_files: bool,
     /// Whether another disc is noticed at once, and not only at the next start
     pub changes_disc_now: bool,
     /// The USB devices of this computer
@@ -113,6 +117,7 @@ fn icon(action: Action) -> Option<char> {
         Action::InsertDisc => '\u{E958}',
         Action::EjectDisc => '\u{F847}',
         Action::InsertTools => '\u{E90F}',
+        Action::StopFiles => '\u{E711}',
         Action::Usb(_) | Action::UsbHelp => '\u{E88E}',
         Action::Follow | Action::Stretch | Action::GrabKeys | Action::ShareClipboard | Action::None => return None,
     })
@@ -208,6 +213,9 @@ fn items(menu: Menu, state: &State) -> Vec<Item> {
                 let missing = item("Sharing copied text needs AetherVM Tools", Action::None);
                 let is_on = state.shares_clipboard;
                 items.push(if is_running { Item { is_on, ..share } } else { missing });
+                if state.copies_files {
+                    items.push(item("Stop copying files", Action::StopFiles));
+                }
             }
             let usb = state.usb.iter().flat_map(usb_items).enumerate();
             items.extend(usb.map(|(i, item)| Item { starts_group: i == 0, ..item }));

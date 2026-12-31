@@ -21,7 +21,7 @@ use crate::screenshot;
 use crate::settings::Settings;
 use crate::tools_disc;
 use crate::usb_menu;
-use crate::window::{fit, is_release, set_title};
+use crate::window::{dropped_files, fit, is_release, set_title};
 use aethervm_core::devices::cd_drive::DiscTray;
 use aethervm_core::devices::tools::Tools;
 use aethervm_core::devices::virtio_gpu::{CardScreen, Display, GpuScreen};
@@ -47,6 +47,7 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_MENU, VK_RETURN,
 };
+use windows::Win32::UI::Shell::{DragAcceptFiles, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, Result, w};
 
@@ -76,6 +77,8 @@ const WM_SHOW_CARD: u32 = WM_APP + 9;
 const WM_USB: u32 = WM_APP + 10;
 /// Text was copied in the machine. It is in `copied`.
 const WM_COPIED: u32 = WM_APP + 11;
+/// The machine has all files, or something went wrong. That is in `files_result`.
+const WM_FILES_DONE: u32 = WM_APP + 12;
 const KEY_POWER: u16 = 116;
 
 /// The smallest and largest screen a machine is asked for, in pixels. Its monitor's description has
@@ -86,6 +89,9 @@ const RESIZE_TIMER: usize = 1;
 /// How long the window has to keep its size before the machine is asked to follow, in ms.
 const RESIZE_TIME: u32 = 250;
 const NOTICE_TIMER: usize = 2;
+/// Shows how far the files are.
+const FILES_TIMER: usize = 3;
+const FILES_TIME: u32 = 300;
 /// How long to tell that something was done, in ms.
 const NOTICE_TIME: u32 = 4000;
 
@@ -129,6 +135,7 @@ struct Shared {
     tools: OnceLock<Tools>,
     /// What was copied in the machine, until the window's thread takes it
     copied: Mutex<Option<String>>,
+    files_result: Mutex<Option<std::result::Result<(), String>>>,
     /// Windows' number for the copied text that both sides have
     clipboard_number: AtomicU32,
     plugs: OnceLock<Vec<(usize, Plug)>>,
@@ -189,7 +196,14 @@ impl Input {
             let window = HWND(window as *mut _);
             let _ = unsafe { PostMessageW(window, WM_COPIED, WPARAM(0), LPARAM(0)) };
         }));
+        let shared = Arc::clone(&self.0);
+        tools.on_files_done(Box::new(move |result| {
+            *shared.files_result.lock().unwrap() = Some(result);
+            let window = HWND(window as *mut _);
+            let _ = unsafe { PostMessageW(window, WM_FILES_DONE, WPARAM(0), LPARAM(0)) };
+        }));
         let _ = self.0.tools.set(tools);
+        unsafe { DragAcceptFiles(HWND(window as *mut _), true) };
     }
 
     /// Lets the settings move the cables of the network adapters, which come with their numbers.
@@ -276,6 +290,7 @@ impl Screen {
             pauser: OnceLock::new(),
             tools: OnceLock::new(),
             copied: Mutex::default(),
+            files_result: Mutex::default(),
             clipboard_number: AtomicU32::new(0),
             plugs: OnceLock::new(),
             usb_port: OnceLock::new(),
@@ -668,6 +683,7 @@ fn bar_state() -> machine_bar::State {
         grabs_keys: GRAB_KEYS.get(),
         tools: shared.tools.get().filter(|_| shared.tray.is_some()).map(Tools::is_running),
         shares_clipboard: config.share_clipboard,
+        copies_files: shared.tools.get().is_some_and(|tools| tools.files_progress().is_some()),
         is_unplugged: !shared.is_plugged.load(Ordering::Relaxed),
         follows_window: shared.follow_window.load(Ordering::Relaxed),
         disc: disc.map(|disc| machine_settings::disc_text(Some(&disc))),
@@ -786,6 +802,11 @@ fn act(action: Action) {
             offer_copied_text(window, &shared);
             result
         }
+        Action::StopFiles => {
+            shared.tools.get().iter().for_each(|tools| tools.stop_files());
+            tell(window, &shared, "Copying was stopped. Files that were complete stay in the machine");
+            Ok(())
+        }
         Action::Usb(id) => switch_usb(window, &shared, &name, id),
         Action::UsbHelp => {
             usb_menu::offer_program(window);
@@ -882,6 +903,60 @@ fn insert_tools(window: HWND, shared: &Shared) -> std::result::Result<(), String
     insert_disc(shared, disc)?;
     tell(window, shared, "Open the disc in the machine to install AetherVM Tools");
     Ok(())
+}
+
+/// Copies files that were dropped on the window to the machine's desktop.
+fn send_files(window: HWND, shared: &Shared, files: Vec<PathBuf>) {
+    let Some(tools) = shared.tools.get() else { return };
+    let result = if shared.is_paused() {
+        Err("The machine is paused. Let it go on first.".into())
+    } else if !tools.is_running() {
+        Err("Files can only be dragged into Windows, with AetherVM Tools. To install it, choose \
+             \"Insert AetherVM Tools\" in the Devices menu and open the disc in the machine."
+            .into())
+    } else if !tools.takes_files() {
+        Err("AetherVM Tools in the machine is too old for files. Choose \"Insert AetherVM Tools\" \
+             in the Devices menu and install it again."
+            .into())
+    } else {
+        tools.send_files(files)
+    };
+    match result {
+        Ok(()) => show_files(window, shared),
+        Err(e) => dialog::show_error(window, &e),
+    }
+}
+
+/// Shows how far the files are, until they have all arrived.
+fn show_files(window: HWND, shared: &Shared) {
+    let Some(tools) = shared.tools.get() else { return };
+    let Some((sent, total)) = tools.files_progress() else {
+        let _ = unsafe { KillTimer(window, FILES_TIMER) };
+        return;
+    };
+    if !tools.is_running() {
+        tools.stop_files();
+        let _ = unsafe { KillTimer(window, FILES_TIMER) };
+        show_state(window, shared);
+        let text = "The files were not copied completely: AetherVM Tools no longer answers.";
+        return dialog::show_error(window, text);
+    }
+    let percent = (sent * 100).checked_div(total).unwrap_or(0);
+    tell(window, shared, &format!("Copying files to the machine: {percent} %"));
+    unsafe { SetTimer(window, FILES_TIMER, FILES_TIME, None) };
+}
+
+fn show_files_result(window: HWND, shared: &Shared) {
+    let result = shared.files_result.lock().unwrap().take();
+    match result {
+        Some(Ok(())) => tell(window, shared, "The files are on the machine's desktop"),
+        Some(Err(e)) => {
+            show_state(window, shared);
+            let text = format!("The files were not copied completely. {e}");
+            dialog::show_error(window, &text);
+        }
+        None => {}
+    }
 }
 
 /// Gives the machine what was copied on this computer. That only happens when the user comes to its
@@ -1238,6 +1313,11 @@ extern "system" fn screen_proc(window: HWND, message: u32, w: WPARAM, l: LPARAM)
                 tell(window, &shared, "The disc was ejected");
             }
             WM_COPIED => take_copied_text(window, &shared),
+            WM_DROPFILES => {
+                let files = dropped_files(HDROP(w.0 as *mut _));
+                send_files(window, &shared, files);
+            }
+            WM_FILES_DONE => show_files_result(window, &shared),
             WM_NEW_SIZE => follow_machine(window, &shared),
             WM_ENTERSIZEMOVE => IN_USERS_HAND.set(true),
             WM_EXITSIZEMOVE => {
@@ -1249,6 +1329,7 @@ extern "system" fn screen_proc(window: HWND, message: u32, w: WPARAM, l: LPARAM)
                 place_gpu_view(window, &shared);
             }
             WM_TIMER if w.0 == RESIZE_TIMER => resize_machine(window, &shared),
+            WM_TIMER if w.0 == FILES_TIMER => show_files(window, &shared),
             WM_TIMER if w.0 == NOTICE_TIMER => show_state(window, &shared),
             WM_KEYDOWN | WM_SYSKEYDOWN if is_full_screen_key(w, l) => {
                 toggle_full_screen(window, &shared);

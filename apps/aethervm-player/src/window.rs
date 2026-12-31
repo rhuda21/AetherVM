@@ -1128,7 +1128,7 @@ unsafe fn turn_window(hwnd: HWND, picture: (i64, i64)) -> Result<()> {
 }
 
 /// Takes the list out of a WM_DROPFILES message.
-unsafe fn dropped_files(drop: HDROP) -> Vec<PathBuf> {
+pub unsafe fn dropped_files(drop: HDROP) -> Vec<PathBuf> {
     unsafe {
         let count = DragQueryFileW(drop, u32::MAX, None);
         let files = (0..count).map(|i| {

@@ -28,6 +28,7 @@ mod svga_buffers;
 mod svga_memory;
 mod svga_trace;
 pub mod tools;
+mod tools_files;
 pub(crate) mod uhci;
 pub(crate) mod usb_mouse;
 pub(crate) mod usb_sound;
