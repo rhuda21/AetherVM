@@ -7,10 +7,12 @@
 
 use super::pci::{ConfigSpace, Msi, PciDevice};
 use super::virtio_net::Cable;
+use crate::clock;
 use crate::memory::GuestMemory;
 use crate::network::offload;
-use crate::wake::Waker;
+use crate::wake::{Alarm, Waker};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 const WINDOW_SIZE: u32 = 0x2_0000;
 
@@ -123,6 +125,14 @@ const PHY_RESTART: u16 = 1 << 9;
 
 const EEPROM_WORDS: usize = 64;
 
+/// How long the line stays low after the driver allows an interrupt that already waits. Intel's
+/// drivers note only after allowing them that they expect interrupts. One that comes before the
+/// note is taken for another device's, so it stays unanswered and comes again without end.
+const LINE_DELAY: Duration = Duration::from_micros(50);
+/// When an interrupt is not answered for this long, that has happened all the same. The line then
+/// goes low for a moment, which lets the driver get to its note.
+const LONGEST_WAIT: Duration = Duration::from_millis(10);
+
 pub struct E1000e {
     model: Model,
     config: ConfigSpace,
@@ -142,6 +152,12 @@ pub struct E1000e {
     /// For each transmit ring
     sending: [Sending; TRANSMIT_RINGS.len()],
     has_interrupt: bool,
+    /// Until when the line stays low although there is an interrupt. In real time, which also goes on
+    /// while the machine is paused.
+    line_held: Option<Instant>,
+    /// Until when the driver should have answered the interrupt
+    answer_due: Option<Instant>,
+    alarm: Alarm,
 }
 
 /// The state of the EEPROM's wires, with which drivers read the 82540EM's bit by bit.
@@ -241,9 +257,12 @@ impl E1000e {
             phy_page: 0,
             is_linked: cable.is_plugged(),
             cable,
+            alarm: Alarm::new(waker.clone()),
             waker,
             sending: Default::default(),
             has_interrupt: false,
+            line_held: None,
+            answer_due: None,
         };
         card.reset();
         card.reset_phy();
@@ -267,6 +286,7 @@ impl E1000e {
         self.registers.fill(0);
         self.sending = Default::default();
         self.has_interrupt = false;
+        (self.line_held, self.answer_due) = (None, None);
         self.eeprom_wires = EepromWires::default();
         self.set(EEPROM_CONTROL, self.eeprom_state());
         self.set(PACKET_BUFFER, 0x0014_0014); // Half of the memory for each direction
@@ -323,8 +343,37 @@ impl E1000e {
         self.has_interrupt |= causes & self.get(MASK_SET) != 0;
     }
 
+    fn has_wanted_cause(&self) -> bool {
+        self.get(CAUSE) & self.get(MASK_SET) != 0
+    }
+
+    /// Keeps the line low for a moment.
+    fn hold_line(&mut self) {
+        self.answer_due = None;
+        self.line_held = Some(Instant::now() + LINE_DELAY);
+        self.waker.wake();
+    }
+
+    /// Lets go of the line in time, and looks whether the driver answers.
+    fn check_line(&mut self) {
+        if self.msi().is_some() || !self.has_wanted_cause() {
+            (self.line_held, self.answer_due) = (None, None);
+            return;
+        }
+        let now = clock::now();
+        match (self.line_held, self.answer_due) {
+            (Some(end), _) if Instant::now() < end => return self.waker.wake(),
+            (None, Some(due)) if now >= due => return self.hold_line(),
+            (None, Some(_)) => return,
+            _ => self.line_held = None,
+        }
+        self.answer_due = Some(now + LONGEST_WAIT);
+        self.alarm.set(now + LONGEST_WAIT);
+    }
+
     /// Reading the reasons also forgets them.
     fn take_causes(&mut self) -> u32 {
+        self.answer_due = None;
         let (causes, mask) = (self.get(CAUSE), self.get(MASK_SET));
         if self.model == Model::I82540 {
             self.set(CAUSE, 0);
@@ -413,9 +462,13 @@ impl E1000e {
             }
             CAUSE_SET => self.raise(val & !CAUSE_ASSERTED),
             MASK_SET => {
+                let was_pulled = self.has_wanted_cause();
                 let mask = self.get(MASK_SET) | val;
                 self.set(MASK_SET, mask);
                 self.raise(0);
+                if !was_pulled && self.has_wanted_cause() && self.msi().is_none() {
+                    self.hold_line();
+                }
             }
             MASK_CLEAR => {
                 let mask = self.get(MASK_SET) & !val;
@@ -720,6 +773,7 @@ impl PciDevice for E1000e {
         self.check_link();
         self.transmit(mem);
         self.receive(mem);
+        self.check_line();
     }
 
     fn take_msi(&mut self) -> Option<Msi> {
@@ -727,7 +781,8 @@ impl PciDevice for E1000e {
     }
 
     fn pulls_line(&self) -> bool {
-        self.get(CAUSE) & self.get(MASK_SET) != 0
+        self.has_wanted_cause()
+            && self.line_held.is_none()
             && self.msi().is_none()
             && self.config.read_u16(0x04) & COMMAND_NO_LINE == 0
     }
@@ -820,6 +875,36 @@ mod tests {
         assert!(card.pulls_line());
         assert_eq!(card.read_register(CAUSE), CAUSE_LINK);
         assert!(!card.pulls_line());
+    }
+
+    #[test]
+    fn a_waiting_interrupt_comes_after_the_driver_has_noted_that_it_may() {
+        let (mut card, _, _, mem) = card_of(Model::I82540);
+        let pulls_soon = |card: &mut E1000e| {
+            (0..1000).any(|_| {
+                std::thread::sleep(LINE_DELAY);
+                card.poll(&mem);
+                card.pulls_line()
+            })
+        };
+        card.write_register(CAUSE_SET, CAUSE_LINK);
+        card.write_register(MASK_SET, CAUSE_LINK);
+        assert!(!card.pulls_line());
+        assert!(pulls_soon(&mut card));
+
+        // Without an answer the line goes low for a moment.
+        std::thread::sleep(LONGEST_WAIT);
+        card.poll(&mem);
+        assert!(!card.pulls_line());
+        assert!(pulls_soon(&mut card));
+
+        assert_eq!(card.read_register(CAUSE), CAUSE_LINK);
+        std::thread::sleep(LONGEST_WAIT);
+        card.poll(&mem);
+        assert!(!card.pulls_line());
+        // One that comes later is not held up.
+        card.write_register(CAUSE_SET, CAUSE_LINK);
+        assert!(card.pulls_line());
     }
 
     #[test]
