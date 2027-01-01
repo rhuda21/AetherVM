@@ -4,6 +4,7 @@
 //! They run Linux, from a disc image or from their own disk; see `linux_boot`. Other systems, and
 //! Linux where that does not find it, start with firmware like on a real PC.
 
+use crate::linux_folder;
 use crate::androids;
 use crate::controls;
 use crate::crash::{self, Guest};
@@ -15,6 +16,7 @@ use crate::manager::start_with_output;
 use aethervm_core::boot::load_linux_bzimage;
 use aethervm_core::devices::cd_drive::CdDrive;
 use aethervm_core::devices::tools::SharedFolder;
+use aethervm_core::devices::virtio_9p::TAG;
 use aethervm_core::{BootDevice, Exit, Link, NetworkCard, SvgaLevel, UsbId, UsbVersion, VirtualMachine};
 use std::env;
 use std::error::Error;
@@ -28,6 +30,10 @@ pub const CONFIG_FILE: &str = "machine.txt";
 /// What the machine writes to its serial port, and what AetherVM has to say about it
 pub const LOG_FILE: &str = "log.txt";
 /// If there is such an empty file in the folder of a machine, it gets what the graphics card does.
+/// Where newer Linux systems show the shared folder
+pub const LINUX_FOLDER: &str = "/mnt/shared";
+/// Large pieces, no failed start without the folder, and a place in the list of file managers
+const LINUX_FOLDER_OPTIONS: &str = "trans=virtio,version=9p2000.L,msize=512000,nofail,x-gvfs-show";
 const GRAPHICS_FILE: &str = "graphics.rec";
 /// The firmware: its program, and the settings it has in a new machine
 const FIRMWARE_FOLDER: &str = "firmware";
@@ -444,7 +450,14 @@ impl Config {
         config
     }
 
-    /// What AetherVM Tools should share.
+    /// Whether the machine has what only Linux has drivers for. Windows would show the card for the
+    /// shared folder as an unknown device.
+    pub fn may_be_linux(&self) -> bool {
+        let has_virtio_disk = self.has_disk && self.disk_type == DiskType::Virtio;
+        self.start != Start::Bios && (self.graphics == Graphics::Virtio || has_virtio_disk)
+    }
+
+    /// What AetherVM Tools or the card for Linux should share.
     pub fn share(&self) -> Option<SharedFolder> {
         let read_only = self.shared_read_only;
         self.shared_folder.clone().map(|folder| SharedFolder { folder, read_only })
@@ -733,6 +746,19 @@ pub fn run(folder: &Path) -> Result<(), Box<dyn Error>> {
         plugs.push((i, plug));
     }
     input.connect_network(plugs);
+    let for_linux = config.may_be_linux();
+    if for_linux {
+        let shared = vm.attach_linux_folder();
+        shared.share(config.share());
+        input.connect_linux_folder(shared);
+    }
+    // Only newer versions of systemd look at this and at the option below.
+    let connects_folder = for_linux && config.shared_folder.is_some();
+    let folder_options = format!("{LINUX_FOLDER_OPTIONS},x-systemd.requires={}", linux_folder::DRIVER);
+    if connects_folder {
+        let line = format!("{TAG} {LINUX_FOLDER} 9p {folder_options} 0 0");
+        vm.add_note(format!("io.systemd.credential:fstab.extra={line}"));
+    }
     let sound = match config.sound {
         SoundCard::Off | SoundCard::Usb => Ok(()), // The USB one is there already.
         SoundCard::Virtio => vm.attach_sound_card(),
@@ -743,7 +769,14 @@ pub fn run(folder: &Path) -> Result<(), Box<dyn Error>> {
     if let Err(e) = sound {
         eprintln!("[AetherVM] No sound: {e}");
     }
-    if let Some(linux) = linux {
+    if let Some(mut linux) = linux {
+        if connects_folder {
+            let option = format!("systemd.mount-extra={TAG}:{LINUX_FOLDER}:9p:{folder_options}");
+            linux.options = format!("{} {option}", linux.options);
+            if let Some(initrd) = &mut linux.initrd {
+                linux_folder::add_to_start(initrd, TAG, LINUX_FOLDER, LINUX_FOLDER_OPTIONS);
+            }
+        }
         load_linux(&vm, linux, config.opengl, has_gpu)?;
     }
     let exit = vm.boot()?;

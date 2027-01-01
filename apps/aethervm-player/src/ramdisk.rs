@@ -25,8 +25,9 @@ pub fn read_file(ramdisk: &[u8], path: &str) -> Option<Vec<u8>> {
     None
 }
 
-/// Builds a ramdisk that can follow an LZ4-compressed one and replaces its files.
-pub fn build(files: &[(&str, &[u8])]) -> Vec<u8> {
+/// Builds an uncompressed ramdisk. It can follow any other on a multiple of 4 bytes, and replaces
+/// its files.
+pub fn archive(files: &[(&str, &[u8])]) -> Vec<u8> {
     let mut archive = Vec::new();
     for &(name, data) in files.iter().chain(&[("TRAILER!!!", &[][..])]) {
         let mut fields = [0; 13];
@@ -44,7 +45,12 @@ pub fn build(files: &[(&str, &[u8])]) -> Vec<u8> {
         archive.extend(data);
         archive.resize(archive.len().next_multiple_of(4), 0);
     }
+    archive
+}
 
+/// Builds a ramdisk that can follow an LZ4-compressed one and replaces its files.
+pub fn build(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let archive = archive(files);
     // A block without any repetitions: its length, then the bytes as they are.
     assert!((15..LZ4_BLOCK).contains(&archive.len()));
     let mut block = vec![0xF0];

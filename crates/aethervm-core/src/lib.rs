@@ -25,6 +25,7 @@ use devices::ioapic::OldController;
 use devices::pci::{I440FX_IDE, I440FX_USB, PciBus};
 use devices::pcnet::Pcnet;
 use devices::ac97::Ac97;
+use devices::folder_9p::Shared;
 use devices::tools::Tools;
 use devices::ahci::{Ahci, Unit};
 use devices::ide::{self, Ide};
@@ -46,6 +47,7 @@ use devices::usb_sound::UsbSound;
 use devices::sound_blaster::SoundBlaster;
 use devices::uhci::Uhci;
 use devices::xhci::Xhci;
+use devices::virtio_9p::Virtio9p;
 use devices::virtio_blk::VirtioBlk;
 use devices::virtio_console::{ConsoleInput, VirtioConsole};
 use devices::gfxstream::Gfxstream;
@@ -185,6 +187,8 @@ pub struct VirtualMachine {
     boot_order: Vec<BootDevice>,
     /// The machine's number (UUID), which systems and network servers may ask for
     id: [u8; 16],
+    /// Texts for the system that the firmware passes on
+    notes: Vec<String>,
     /// The driver with which the firmware can use an Intel or AMD network card
     network_rom: Option<Vec<u8>>,
     /// The name of the part of the BIOS for the graphics card
@@ -352,6 +356,7 @@ impl VirtualMachine {
                 firmware: None,
                 boot_order: vec![BootDevice::Disc, BootDevice::Disk],
                 id: [0; 16],
+                notes: Vec::new(),
                 network_rom: None,
                 screen_file: Vga::ROM_FILE,
                 usb_sound: false,
@@ -493,6 +498,12 @@ impl VirtualMachine {
     /// Gives the machine its number (UUID). It should stay the same, and differ from others.
     pub fn set_id(&mut self, id: [u8; 16]) {
         self.id = id;
+    }
+
+    /// Leaves a text for the system, which the firmware passes on. Linux' systemd takes settings
+    /// that way.
+    pub fn add_note(&mut self, text: String) {
+        self.notes.push(text);
     }
 
     /// Tells the firmware where to look for a system, and in which order.
@@ -706,6 +717,14 @@ impl VirtualMachine {
             self.attach(device);
         }
         mouse
+    }
+
+    /// Lets Linux use a folder of this computer, which has the name `virtio_9p::TAG` there. What is
+    /// shared can change at any time.
+    pub fn attach_linux_folder(&mut self) -> Shared {
+        let shared = Shared::default();
+        self.attach(Virtio9p::new(shared.clone(), self.next_waker()));
+        shared
     }
 
     /// Attaches a hardware random number generator.
@@ -923,7 +942,7 @@ impl VirtualMachine {
         if let Some(Firmware { kind: FirmwareKind::Bios { screen, .. }, .. }) = &self.firmware {
             files.push((self.screen_file, screen.clone()));
         }
-        files.extend(smbios::firmware_files(&self.memory, cpu_count, self.id));
+        files.extend(smbios::firmware_files(&self.memory, cpu_count, self.id, &self.notes));
         FwCfg::new(cpu_count as u16, files)
     }
 

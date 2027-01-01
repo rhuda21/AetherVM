@@ -365,7 +365,7 @@ fn escape(text: &str) -> String {
 }
 
 /// Whether Windows takes this as the name of a file, and as nothing else.
-fn is_name(name: &str) -> bool {
+pub(super) fn is_name(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or_default().trim_end().to_ascii_uppercase();
     let is_numbered = |kind: &str| {
         let mut rest = stem.strip_prefix(kind).unwrap_or_default().chars();
@@ -390,7 +390,7 @@ enum Place {
 }
 
 /// The real path of the shared folder. With that kind of path, Windows takes names as they are.
-fn root_of(shared: &SharedFolder) -> Result<PathBuf, Code> {
+pub(super) fn root_of(shared: &SharedFolder) -> Result<PathBuf, Code> {
     fs::canonicalize(&shared.folder).map_err(|_| NOT_FOUND)
 }
 
@@ -417,7 +417,7 @@ fn find(shared: &SharedFolder, path: &str) -> Result<Place, Code> {
 
 /// Whether the place is still in the folder after following all links. The last part of it that
 /// exists decides.
-fn stays_inside(root: &Path, place: &Path) -> bool {
+pub(super) fn stays_inside(root: &Path, place: &Path) -> bool {
     for part in place.ancestors().take_while(|part| part.starts_with(root)) {
         match fs::symlink_metadata(part) {
             Ok(_) => return fs::canonicalize(part).is_ok_and(|real| real.starts_with(root)),
@@ -699,7 +699,7 @@ fn change(place: &Path, request: &Request, xml: &str) -> Result<Answer, Code> {
     Ok(Answer::xml(SEVERAL, text))
 }
 
-fn set_attributes(place: &Path, attributes: u32) -> io::Result<()> {
+pub(super) fn set_attributes(place: &Path, attributes: u32) -> io::Result<()> {
     const KNOWN: u32 = CHANGEABLE | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED.0;
     let attributes = match attributes & KNOWN {
         0 => FILE_ATTRIBUTE_NORMAL,
@@ -767,7 +767,7 @@ fn list(shared: &SharedFolder, place: &Place, depth: &str) -> Result<Answer, Cod
 }
 
 /// The free and used bytes of the drive
-fn free_space(folder: &Path) -> Option<(u64, u64)> {
+pub(super) fn free_space(folder: &Path) -> Option<(u64, u64)> {
     let (mut free, mut size) = (0, 0);
     unsafe { GetDiskFreeSpaceExW(&HSTRING::from(folder), Some(&mut free), Some(&mut size), None) }.ok()?;
     Some((free, size.saturating_sub(free)))
@@ -804,7 +804,7 @@ fn tag_of(data: &Metadata) -> String {
 /// Seconds between the years 1601 and 1970
 const TO_1970: u64 = 11_644_473_600;
 
-fn time_of(file_time: u64) -> SystemTime {
+pub(super) fn time_of(file_time: u64) -> SystemTime {
     let time = Duration::new(file_time / 10_000_000, (file_time % 10_000_000) as u32 * 100);
     UNIX_EPOCH + time.saturating_sub(Duration::from_secs(TO_1970))
 }

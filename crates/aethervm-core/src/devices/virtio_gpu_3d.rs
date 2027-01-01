@@ -492,7 +492,7 @@ impl VirtioDevice for VirtioGpu3d {
         }
     }
 
-    fn take_finished(&mut self) -> Vec<(usize, u16, u32)> {
+    fn take_finished(&mut self, _mem: &GuestMemory) -> Vec<(usize, u16, u32)> {
         let mut finished = Vec::new();
         if self.renderer.ready_to_show() {
             self.showing = false;

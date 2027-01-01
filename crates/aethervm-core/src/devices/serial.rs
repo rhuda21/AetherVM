@@ -43,6 +43,23 @@ impl Drop for ConsoleModeGuard {
     }
 }
 
+/// Puts characters together from single bytes. The console refuses others, and would keep refusing
+/// everything after them.
+#[derive(Default)]
+struct Characters(Vec<u8>);
+
+impl Characters {
+    /// Returns what is to be shown now, if anything.
+    fn push(&mut self, byte: u8) -> Option<String> {
+        self.0.push(byte);
+        match std::str::from_utf8(&self.0) {
+            // The rest of the character will follow.
+            Err(e) if e.error_len().is_none() => None,
+            _ => Some(String::from_utf8_lossy(&std::mem::take(&mut self.0)).into_owned()),
+        }
+    }
+}
+
 pub struct SerialConsole {
     ier: u8,
     iir: u8,
@@ -54,6 +71,7 @@ pub struct SerialConsole {
     thre_ip: bool,
     rx_queue: Arc<Mutex<VecDeque<u8>>>,
     lines: Lines,
+    characters: Characters,
     /// The last whole line that the guest wrote, until somebody takes it
     pub last_line: Option<String>,
     _console_guard: Option<ConsoleModeGuard>,
@@ -133,6 +151,7 @@ impl SerialConsole {
             dlm: 0x00,
             thre_ip: false,
             lines: Lines::default(),
+            characters: Characters::default(),
             last_line: None,
             rx_queue,
             _console_guard: console_guard,
@@ -154,9 +173,11 @@ impl SerialConsole {
                     if dlab {
                         self.dll = val;
                     } else {
-                        let mut stdout = io::stdout().lock();
-                        let _ = stdout.write_all(&[val]);
-                        let _ = stdout.flush();
+                        if let Some(text) = self.characters.push(val) {
+                            let mut stdout = io::stdout().lock();
+                            let _ = stdout.write_all(text.as_bytes());
+                            let _ = stdout.flush();
+                        }
                         self.last_line = self.lines.push(val).or(self.last_line.take());
                         self.thre_ip = true;
                     }
@@ -221,5 +242,21 @@ impl SerialConsole {
                 _ => 0xFF,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_whole_characters_are_shown() {
+        let mut characters = Characters::default();
+        let text: Vec<_> = b"a\xC3\xBC\xE2\x80\xA6".iter().map(|&byte| characters.push(byte)).collect();
+        let shown = |text: &str| Some(text.to_string());
+        assert_eq!(text, [shown("a"), None, shown("ü"), None, None, shown("…")]);
+        // Cut off, and no character at all
+        let text: String = b"\xE2\x80b\xFFc".iter().filter_map(|&byte| characters.push(byte)).collect();
+        assert_eq!(text, "\u{FFFD}b\u{FFFD}c");
     }
 }

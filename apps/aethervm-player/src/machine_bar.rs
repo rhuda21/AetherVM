@@ -48,6 +48,8 @@ pub enum Action {
     InsertTools,
     /// Shows the settings for the shared folder
     SharedFolder,
+    /// Tells how to open that folder in Linux
+    LinuxFolderHelp,
     /// Shares copied text with the machine, or stops that
     ShareClipboard,
     /// Stops copying files into the machine
@@ -98,6 +100,8 @@ pub struct State {
     /// The name of the shared folder, and whether AetherVM Tools is too old for it
     pub shared_folder: Option<String>,
     pub needs_newer_tools: bool,
+    /// Whether the machine has the card with which Linux can use it
+    pub knows_linux_folder: bool,
     /// Whether files are being copied into the machine
     pub copies_files: bool,
     /// Whether another disc is noticed at once, and not only at the next start
@@ -125,6 +129,7 @@ fn icon(action: Action) -> Option<char> {
         Action::EjectDisc => '\u{F847}',
         Action::InsertTools => '\u{E90F}',
         Action::SharedFolder => '\u{E8B7}',
+        Action::LinuxFolderHelp => '\u{E897}',
         Action::StopFiles => '\u{E711}',
         Action::Usb(_) | Action::UsbHelp => '\u{E88E}',
         Action::Follow | Action::Stretch | Action::GrabKeys | Action::ShareClipboard | Action::None => return None,
@@ -223,15 +228,21 @@ fn items(menu: Menu, state: &State) -> Vec<Item> {
                 let missing = item("Sharing copied text needs AetherVM Tools", Action::None);
                 let is_on = state.shares_clipboard;
                 items.push(if is_running { Item { is_on, ..share } } else { missing });
-                items.push(match &state.shared_folder {
-                    Some(name) => item(&format!("Shared folder: {name}"), Action::SharedFolder),
-                    None => item("Share a folder...", Action::SharedFolder),
-                });
                 if is_running && state.shared_folder.is_some() && state.needs_newer_tools {
                     items.push(item("The folder needs the newer AetherVM Tools", Action::None));
                 }
                 if state.copies_files {
                     items.push(item("Stop copying files", Action::StopFiles));
+                }
+            }
+            if state.tools.is_some() || state.knows_linux_folder {
+                let folder = match &state.shared_folder {
+                    Some(name) => item(&format!("Shared folder: {name}"), Action::SharedFolder),
+                    None => item("Share a folder...", Action::SharedFolder),
+                };
+                items.push(Item { starts_group: true, ..folder });
+                if state.knows_linux_folder && state.shared_folder.is_some() {
+                    items.push(item("Open the folder in Linux...", Action::LinuxFolderHelp));
                 }
             }
             let usb = state.usb.iter().flat_map(usb_items).enumerate();
@@ -543,6 +554,15 @@ mod tests {
         assert!(actions(Menu::Devices, &state).contains(&Action::EjectDisc));
         state.changes_disc_now = false;
         assert_eq!(items(Menu::Devices, &state).last().unwrap().action, Action::None);
+    }
+
+    #[test]
+    fn a_shared_folder_comes_with_help_for_linux() {
+        let mut state = State { knows_linux_folder: true, ..State::default() };
+        assert!(!actions(Menu::Devices, &state).contains(&Action::LinuxFolderHelp));
+        state.shared_folder = Some("Documents".into());
+        let found = actions(Menu::Devices, &state);
+        assert!(found.ends_with(&[Action::SharedFolder, Action::LinuxFolderHelp]));
     }
 
     #[test]

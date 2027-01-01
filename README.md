@@ -249,9 +249,16 @@ Every choice can also be made by hand.
   only" keeps the machine from changing anything. The machine reaches nothing outside the folder, and
   both settings can change while it runs. It is made for Windows XP and newer and uses Windows' own
   client for web folders (WebDAV), which the installer of AetherVM Tools switches on. Programs that run
-  as administrator do not see the drive. Files up to 4 GB. The drive itself has been tested with
-  Windows 11 on the computer, and the way through the machine in the setup environment of Windows
-  Vista, but not yet both together in an installed Windows.
+  as administrator do not see the drive. Files up to 4 GB. So far it has been
+  tested in Windows Vista.
+- **Shared folder for Linux (new):** the same setting works without any tools, as Linux has a driver
+  for it (9P). With a folder chosen before the start, it appears in `/mnt/shared` by itself: with the
+  fast start in most Debian and Ubuntu relatives, and with systemd 254 or newer also elsewhere and with
+  the firmware. Otherwise "Open the folder in Linux" in the Devices menu shows the command for it. Both
+  sides see each other's changes, and "Read only" and another folder count at once. The machine needs
+  the Virtio graphics card or disk, and not the BIOS. Links cannot be created in the folder, and the few
+  programs that write to files through memory (shared `mmap`) cannot do that there. Tested in Bodhi 7
+  and Q4OS 6.
 - **Nested virtualisation (new):** a switch under System lets the machine run virtual machines itself. It
   is off by default. It needs a processor and a Windows that allow it, and has only been tested with a
   tiny machine inside Linux on an AMD processor.
@@ -409,8 +416,8 @@ OpenGL 4.1 with an older one (Bodhi 7), and browsers have WebGL 2. OpenGL 4.3 ne
 - No TPM or Secure Boot, which an unmodified Windows 11 Setup asks for.
 - 3D in Windows stops at DirectX 9. It is new and has seen little testing.
 - The BIOS and IDE disks are new. Windows XP can be installed, but nothing older has been tried.
-- Snapshots only while shut down, as for Android. Copied text, dragged files and shared
-  folders only work with Windows, through AetherVM Tools, and files can only be dragged into the machine.
+- Snapshots only while shut down, as for Android. Copied text and dragged files only
+  work with Windows, through AetherVM Tools, and files can only be dragged into the machine.
 - At most 8 GB of memory and 16 cores for each machine.
 - The shared network only has IPv4. Bridging over Wi-Fi does too.
 

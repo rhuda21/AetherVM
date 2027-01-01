@@ -199,7 +199,7 @@ const CARDS: [(Section, Control, char, &str, &str); 24] = [
         Control::SharedFolder,
         '\u{E8B7}',
         "Shared folder",
-        "A network drive in Windows",
+        "Used by both this PC and the machine",
     ),
     (
         Section::Sharing,
@@ -1044,8 +1044,14 @@ impl Page {
                 Control::Network => {
                     explanation = about_network(self.adapter().connection, self.can_bridge);
                 }
+                Control::SharedFolder if self.config.may_be_linux() => {
+                    explanation = match self.config.start {
+                        Start::Fast => "In Linux at /mnt/shared",
+                        _ => "Linux: /mnt/shared, Windows: Tools",
+                    };
+                }
                 Control::SharedFolder if self.config.start == Start::Fast => {
-                    explanation = "Needs the firmware or BIOS";
+                    explanation = "Needs the Virtio graphics card";
                 }
                 Control::SharedFolder if self.config.shared_folder.is_some() => {
                     explanation = "Needs AetherVM Tools in Windows";

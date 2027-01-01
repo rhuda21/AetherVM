@@ -37,19 +37,21 @@ pub fn firmware_files(
     mem: &GuestMemory,
     cpu_count: u32,
     id: [u8; 16],
+    notes: &[String],
 ) -> Vec<(&'static str, Vec<u8>)> {
     let regions: Vec<_> = mem.regions().collect();
-    let tables = build(&regions, cpu_count, id);
+    let tables = build(&regions, cpu_count, id, notes);
     vec![
         ("etc/smbios/smbios-anchor", anchor(&tables)),
         ("etc/smbios/smbios-tables", tables.bytes),
     ]
 }
 
-fn build(regions: &[(u64, u64)], cpu_count: u32, id: [u8; 16]) -> Tables {
+fn build(regions: &[(u64, u64)], cpu_count: u32, id: [u8; 16], notes: &[String]) -> Tables {
     const SYSTEM: u8 = 1;
     const CASE: u8 = 3;
     const PROCESSOR: u8 = 4;
+    const NOTES: u8 = 11;
     const ARRAY: u8 = 16;
     const MODULE: u8 = 17;
     const MAPPING: u8 = 19;
@@ -85,6 +87,11 @@ fn build(regions: &[(u64, u64)], cpu_count: u32, id: [u8; 16]) -> Tables {
         &[0, 0, 0, cores, cores, cores, 4, 0, 1, 0], // 64-bit
     ];
     tables.add(PROCESSOR, 0x400, &fields, &["CPU 0", &maker, &name]);
+
+    if !notes.is_empty() {
+        let texts: Vec<_> = notes.iter().map(String::as_str).collect();
+        tables.add(NOTES, 0xB00, &[&[texts.len() as u8]], &texts);
+    }
 
     let size: u64 = regions.iter().map(|(_, size)| size).sum();
     let (kilobytes, megabytes) = (size >> 10, size >> 20);
@@ -177,7 +184,7 @@ mod tests {
     fn tables_follow_the_standard() {
         let id = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
         let regions = [(0, 3 << 30), (4 << 30, 45 << 30)];
-        let tables = build(&regions, 4, id);
+        let tables = build(&regions, 4, id, &["a note".into()]);
         // Goes through them like a system does.
         let (mut found, mut rest) = (Vec::new(), &tables.bytes[..]);
         while !rest.is_empty() {
@@ -193,7 +200,7 @@ mod tests {
             }
             rest = &rest[len + end + 2..];
         }
-        let lengths = [(1, 27), (3, 22), (4, 42), (16, 23), (17, 40), (19, 31), (19, 31)];
+        let lengths = [(1, 27), (3, 22), (4, 42), (11, 5), (16, 23), (17, 40), (19, 31), (19, 31)];
         assert_eq!(found, [&lengths[..], &[(32, 11), (127, 4)]].concat());
         assert_eq!(tables.count as usize, found.len());
 

@@ -56,7 +56,7 @@ pub trait VirtioDevice: Send {
         chain: &[Descriptor],
     ) -> Option<u32>;
     /// Takes the chains that were finished late: queue, head and number of bytes written.
-    fn take_finished(&mut self) -> Vec<(usize, u16, u32)> {
+    fn take_finished(&mut self, _mem: &GuestMemory) -> Vec<(usize, u16, u32)> {
         Vec::new()
     }
     /// A window through which the guest can access host memory.
@@ -428,7 +428,7 @@ impl PciDevice for VirtioPci {
     }
 
     fn poll(&mut self, mem: &GuestMemory) {
-        for (index, head, written) in self.device.take_finished() {
+        for (index, head, written) in self.device.take_finished(mem) {
             if let Some(queue) = self.queues.get(index).filter(|q| q.ring.ready) {
                 queue.ring.push_used(mem, head, written);
                 let vector = queue.vector;

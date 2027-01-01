@@ -27,6 +27,7 @@ mod key_editor;
 mod key_grabber;
 mod key_map;
 mod linux_boot;
+mod linux_folder;
 mod machine_bar;
 mod machine_manager;
 mod machine_screen;

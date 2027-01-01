@@ -15,7 +15,7 @@ use crate::key_map::pc_key;
 use crate::machine_bar::{self, Action};
 use crate::machine_settings::{self, Section, Subject};
 use crate::key_grabber;
-use crate::machines::{self, AtStart, Config, Graphics};
+use crate::machines::{self, AtStart, Config, Graphics, LINUX_FOLDER};
 use crate::manager::{self, FOLDER_PROPERTY};
 use crate::rotation::Rotation;
 use crate::screenshot;
@@ -24,7 +24,9 @@ use crate::tools_disc;
 use crate::usb_menu;
 use crate::window::{dropped_files, fit, is_release, set_title};
 use aethervm_core::devices::cd_drive::DiscTray;
+use aethervm_core::devices::folder_9p::Shared as LinuxFolder;
 use aethervm_core::devices::tools::Tools;
+use aethervm_core::devices::virtio_9p::TAG;
 use aethervm_core::devices::virtio_gpu::{CardScreen, Display, GpuScreen};
 use aethervm_core::{Pauser, Plug, UsbEvent, UsbId, UsbPort};
 use aethervm_core::devices::virtio_input::{Keyboard, Mouse, MouseButton};
@@ -136,6 +138,7 @@ struct Shared {
     pauser: OnceLock<Pauser>,
     /// The cables of the network adapters, with the numbers of these from 0
     tools: OnceLock<Tools>,
+    linux_folder: OnceLock<LinuxFolder>,
     /// What was copied in the machine, until the window's thread takes it
     copied: Mutex<Option<String>>,
     files_result: Mutex<Option<std::result::Result<(), String>>>,
@@ -212,6 +215,11 @@ impl Input {
         }));
         let _ = self.0.tools.set(tools);
         unsafe { DragAcceptFiles(HWND(window as *mut _), true) };
+    }
+
+    /// Lets the settings change the folder that Linux can use.
+    pub fn connect_linux_folder(&self, folder: LinuxFolder) {
+        let _ = self.0.linux_folder.set(folder);
     }
 
     /// Lets the settings move the cables of the network adapters, which come with their numbers.
@@ -297,6 +305,7 @@ impl Screen {
             input: OnceLock::new(),
             pauser: OnceLock::new(),
             tools: OnceLock::new(),
+            linux_folder: OnceLock::new(),
             copied: Mutex::default(),
             files_result: Mutex::default(),
             clipboard_number: AtomicU32::new(0),
@@ -695,6 +704,7 @@ fn bar_state() -> machine_bar::State {
         tools: shared.tools.get().filter(|_| shared.tray.is_some()).map(Tools::is_running),
         shares_clipboard: config.share_clipboard,
         shared_folder: config.share().map(|share| share.name()),
+        knows_linux_folder: shared.linux_folder.get().is_some(),
         needs_newer_tools: shared.tools.get().is_some_and(|tools| !tools.can_share()),
         copies_files: shared.tools.get().is_some_and(|tools| tools.files_progress().is_some()),
         is_unplugged: !shared.is_plugged.load(Ordering::Relaxed),
@@ -817,6 +827,15 @@ fn act(action: Action) {
             });
             offer_copied_text(window, &shared);
             result
+        }
+        Action::LinuxFolderHelp => {
+            let text = format!(
+                "With a folder chosen, newer systems show it in {LINUX_FOLDER} by themselves after the \
+                 next start.\n\nIf yours does not, or to use it at once, type this in a terminal there:\n\n\
+                 sudo mount -t 9p {TAG} /mnt\n\nThe folder is then in /mnt until the machine restarts."
+            );
+            dialog::show_info(window, "Shared folder in Linux", &text);
+            Ok(())
         }
         Action::StopFiles => {
             stop_files(window);
@@ -1088,6 +1107,21 @@ fn use_new_network(window: HWND, shared: &Shared) {
     }
 }
 
+/// Shares the folder of the settings, or none.
+fn use_new_folder(window: HWND, shared: &Shared) {
+    let folder = Config::load(&shared.folder).share();
+    let (tools, linux) = (shared.tools.get(), shared.linux_folder.get());
+    if let Some(tools) = tools {
+        tools.share_folder(folder.clone());
+    }
+    if let Some(linux) = linux {
+        linux.share(folder);
+    }
+    if tools.is_none() && linux.is_none() {
+        tell(window, shared, "The folder is for the next start");
+    }
+}
+
 /// Changes the machine's settings for the next start.
 fn change_config(
     shared: &Shared,
@@ -1339,10 +1373,7 @@ extern "system" fn screen_proc(window: HWND, message: u32, w: WPARAM, l: LPARAM)
             WM_NEW_DISC => use_new_disc(window, &shared),
             WM_USB => show_usb_events(window, &shared),
             WM_NEW_NETWORK => use_new_network(window, &shared),
-            WM_NEW_SHARE => match shared.tools.get() {
-                Some(tools) => tools.share_folder(Config::load(&shared.folder).share()),
-                None => tell(window, &shared, "A shared folder needs a start with the firmware or BIOS"),
-            },
+            WM_NEW_SHARE => use_new_folder(window, &shared),
             // Unless another disc is in the drive already. Its settings are not worth a message.
             WM_DISC_EJECTED if shared.tray.as_ref().is_some_and(|tray| tray.disc().is_none()) => {
                 let _ = change_config(&shared, |config| config.disc = None);

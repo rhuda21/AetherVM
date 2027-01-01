@@ -421,7 +421,7 @@ impl VirtioDevice for VirtioSnd {
         }
     }
 
-    fn take_finished(&mut self) -> Vec<(usize, u16, u32)> {
+    fn take_finished(&mut self, _mem: &GuestMemory) -> Vec<(usize, u16, u32)> {
         std::mem::take(&mut self.playback.state().finished)
     }
 
@@ -457,9 +457,9 @@ mod tests {
         device.control(&request(PCM_START, &[]));
         assert_eq!(playback.playing(), Some(Format { rate: 44_100, channels: 1 }));
         assert_eq!((playback.take(&mut output), output), (6, [1, 2, 3, 4, 5, 6]));
-        assert_eq!(device.take_finished(), [(PLAYBACK_QUEUE, 7, 8)]);
+        assert_eq!(device.take_finished(&GuestMemory::for_tests(4096)), [(PLAYBACK_QUEUE, 7, 8)]);
         assert_eq!((playback.take(&mut output), &output[..2]), (2, &[7, 8][..]));
-        assert_eq!(device.take_finished(), [(PLAYBACK_QUEUE, 8, 8)]);
+        assert_eq!(device.take_finished(&GuestMemory::for_tests(4096)), [(PLAYBACK_QUEUE, 8, 8)]);
     }
 
     #[test]
