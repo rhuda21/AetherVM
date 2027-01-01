@@ -14,6 +14,7 @@ use crate::linux_boot::{self, Linux};
 use crate::machine_screen::Screen;
 use crate::manager::start_with_output;
 use crate::secure_boot;
+use crate::identity;
 use aethervm_core::boot::load_linux_bzimage;
 use aethervm_core::devices::cd_drive::CdDrive;
 use aethervm_core::devices::tools::SharedFolder;
@@ -26,7 +27,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-const MACHINES_FOLDER: &str = "machines";
+pub const MACHINES_FOLDER: &str = "machines";
 pub const CONFIG_FILE: &str = "machine.txt";
 /// What the machine writes to its serial port, and what AetherVM has to say about it
 pub const LOG_FILE: &str = "log.txt";
@@ -543,8 +544,8 @@ impl Config {
     }
 }
 
-/// The folder with all machines. It may not exist yet.
-pub fn home() -> PathBuf {
+/// The folder with everything that is not part of the programs.
+pub fn images() -> PathBuf {
     let places: Vec<_> = [env::current_exe(), env::current_dir()].into_iter().flatten().collect();
     let images = places
         .iter()
@@ -552,7 +553,7 @@ pub fn home() -> PathBuf {
         .map(|dir| dir.join("images"))
         .find(|dir| dir.is_dir());
     let beside_program = || places[0].with_file_name("images");
-    images.unwrap_or_else(beside_program).join(MACHINES_FOLDER)
+    images.unwrap_or_else(beside_program)
 }
 
 /// A name that no machine has yet: the wish itself, or with a number.
@@ -592,6 +593,7 @@ pub fn remember_disc(folder: &Path, disc: &Path) {
 pub fn create(home: &Path, name: &str, config: &Config) -> io::Result<PathBuf> {
     let folder = androids::create_folder(home)?;
     config.save(&folder)?;
+    identity::create(&folder)?;
     androids::rename(&folder, name)?;
     Ok(folder)
 }
@@ -692,7 +694,8 @@ pub fn run(folder: &Path) -> Result<(), Box<dyn Error>> {
     attached
         .map_err(|e| format!("cannot open disk {}: {e}", disk.display()))?;
     vm.set_boot_order(&config.boot_order);
-    vm.set_id(own_id(folder));
+    let identity = identity::of(folder);
+    vm.set_id(identity.id);
     if let Some(disc) = config.disc.as_ref().filter(|_| !has_firmware) {
         crate::attach_disk(&mut vm, disc, true)?;
     }
@@ -755,7 +758,7 @@ pub fn run(folder: &Path) -> Result<(), Box<dyn Error>> {
     for (i, adapter) in config.adapters.iter().enumerate().filter(|(_, it)| it.is_there()) {
         let rom = NETWORK_ROMS.iter().find(|known| known.0 == adapter.card);
         if let Some((_, rom)) = rom.filter(|_| starts_from_network) {
-            let file = home().with_file_name(FIRMWARE_FOLDER).join(rom);
+            let file = images().join(FIRMWARE_FOLDER).join(rom);
             match fs::read(&file) {
                 Ok(rom) => vm.set_network_rom(rom),
                 Err(e) => eprintln!(
@@ -764,7 +767,7 @@ pub fn run(folder: &Path) -> Result<(), Box<dyn Error>> {
                 ),
             }
         }
-        let plug = vm.attach_movable_card(adapter.card, own_mac(folder, i), adapter.link());
+        let plug = vm.attach_movable_card(adapter.card, identity.addresses[i], adapter.link());
         let plug = plug.map_err(|e| format!("Network adapter {} does not work: {e}.", i + 1))?;
         plugs.push((i, plug));
     }
@@ -865,14 +868,14 @@ fn load_linux(
 
 /// An address for one of a machine's network adapters. It stays the same, so that a router can
 /// always give the machine the same IP address, and differs from all others.
-fn own_mac(folder: &Path, adapter: usize) -> [u8; 6] {
+pub fn own_mac(folder: &Path, adapter: usize) -> [u8; 6] {
     let purpose = if adapter == 0 { String::new() } else { format!("adapter {}", adapter + 1) };
     let [a, b, c, d, e, ..] = own_hash(folder, &purpose);
     [0x02, a, b, c, d, e] // Locally administered
 }
 
 /// A machine's number (UUID), which stays the same like its address.
-fn own_id(folder: &Path) -> [u8; 16] {
+pub fn own_id(folder: &Path) -> [u8; 16] {
     let halves = ["first half", "second half"].map(|half| own_hash(folder, half));
     let mut id: [u8; 16] = halves.concat().try_into().unwrap();
     id[6] = id[6] & 0x0F | 0x40; // Looks like a random one
@@ -893,7 +896,7 @@ fn own_hash(folder: &Path, purpose: &str) -> [u8; 8] {
 
 /// Lets the machine start with firmware, which finds the system by itself.
 fn install_firmware(vm: &mut VirtualMachine, folder: &Path, secure_boot: bool) -> Result<(), String> {
-    let source = home().with_file_name(FIRMWARE_FOLDER);
+    let source = images().join(FIRMWARE_FOLDER);
     let fail = |e| format!("The firmware in {} cannot be used: {e}", source.display());
     let own = source.join(FIRMWARE_CODE);
     let missing = [FIRMWARE_CODE, FIRMWARE_KEYS].map(|name| source.join(name)).into_iter().find(|it| !it.exists());
@@ -935,7 +938,7 @@ fn set_secure_boot(settings: &Path, keys: &Path, on: bool) -> Result<(), String>
 
 /// Gives the machine its own TPM, which it keeps for as long as its folder exists.
 fn attach_tpm(vm: &mut VirtualMachine, folder: &Path) -> Result<(), String> {
-    let library = home().with_file_name(FIRMWARE_FOLDER).join(TPM_LIBRARY);
+    let library = images().join(FIRMWARE_FOLDER).join(TPM_LIBRARY);
     if !library.exists() {
         return Err(format!(
             "The TPM is missing: {}. Turn it off in the settings, under System, or build it as the \
@@ -949,7 +952,7 @@ fn attach_tpm(vm: &mut VirtualMachine, folder: &Path) -> Result<(), String> {
 
 /// Lets the machine start with a BIOS, like older PCs.
 fn install_bios(vm: &mut VirtualMachine, graphics: Graphics) -> Result<(), String> {
-    let source = home().with_file_name(FIRMWARE_FOLDER);
+    let source = images().join(FIRMWARE_FOLDER);
     let read = |name| {
         fs::read(source.join(name))
             .map_err(|e| format!("The BIOS in {} cannot be used: {e}", source.join(name).display()))

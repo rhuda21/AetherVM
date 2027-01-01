@@ -499,6 +499,37 @@ pub fn enlarge(path: &Path, size: u64) -> io::Result<()> {
     }
 }
 
+/// Copies a file exactly, and leaves out its empty parts where the drive allows it. `progress` gets the
+/// number of bytes that were just copied, and says whether to go on.
+pub fn copy_file(
+    source: &Path,
+    target: &Path,
+    mut progress: impl FnMut(u64) -> bool,
+) -> io::Result<()> {
+    const PART: u64 = 4 << 20;
+    let source = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(source)?;
+    let target = OpenOptions::new().read(true).write(true).create_new(true).open(target)?;
+    let size = source.metadata()?.len();
+    let _ = control(&target, FSCTL_SET_SPARSE, None, &mut []); // It only takes more space otherwise.
+    target.set_len(size)?;
+    // Not every drive can tell which parts are empty.
+    let ranges = allocated_ranges(&source, size).unwrap_or_else(|_| vec![(0, size)]);
+    let mut buffer = vec![0; PART as usize];
+    for (mut at, end) in ranges {
+        while at < end {
+            let part = &mut buffer[..(end - at).min(PART) as usize];
+            read_at(&source, at, part)?;
+            write_at(&target, at, part)?;
+            at += part.len() as u64;
+            if !progress(part.len() as u64) {
+                return Err(ErrorKind::Interrupted.into());
+            }
+        }
+    }
+    target.set_modified(source.metadata()?.modified()?)?;
+    target.sync_all()
+}
+
 /// Puts what the layer `above` has into the one with the number `below`, which then takes its
 /// place. No other layer may be above that one. `progress` gets the share that is done, and says
 /// whether to go on. The disk stays the same all the time, even if this is cut off.

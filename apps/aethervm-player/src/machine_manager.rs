@@ -2,7 +2,10 @@
 //! it. Its settings have a window of their own. Every machine that runs is a program of its own.
 //! Androids are not in the list; they have their own window and settings.
 
-use crate::dialog;
+use crate::dialog::{self, Dialog, Kind};
+use crate::file_dialog;
+use crate::identity;
+use crate::places;
 use crate::androids;
 use crate::fluent::{self, Align, Canvas, Font, Look, RADIUS, Rect, Theme};
 use crate::machine_screen::{WM_SHUT_DOWN, WM_SWITCH_OFF};
@@ -60,6 +63,8 @@ enum State {
     Running,
     /// Being copied; the percentage that is done
     Copying(u32),
+    /// The same while it goes to another folder
+    Moving(u32),
     /// The disk is joined after a snapshot was deleted; the percentage that is done
     TidyingUp(u32),
     Deleting,
@@ -82,6 +87,7 @@ enum Action {
     ShutDown,
     SwitchOff,
     Copy,
+    Move,
     Snapshots,
     Delete,
 }
@@ -94,6 +100,7 @@ impl Action {
             Action::ShutDown => "Shut down",
             Action::SwitchOff => "Switch off at once",
             Action::Copy => "Copy",
+            Action::Move => "Move",
             Action::Snapshots => "Snapshots",
             Action::Delete => "Delete",
         }
@@ -112,14 +119,14 @@ impl Machine {
 
     fn menu(&self) -> &'static [Action] {
         match self.state {
-            State::Stopped => &[Action::Copy, Action::Snapshots, Action::Delete],
+            State::Stopped => &[Action::Copy, Action::Move, Action::Snapshots, Action::Delete],
             State::Running => &[Action::ShutDown, Action::SwitchOff],
             _ => &[],
         }
     }
 
     fn has_settings(&self) -> bool {
-        !matches!(self.state, State::Copying(_) | State::TidyingUp(_) | State::Deleting)
+        !matches!(self.state, State::Copying(_) | State::Moving(_) | State::TidyingUp(_) | State::Deleting)
     }
 
     fn state_text(&self) -> String {
@@ -128,6 +135,7 @@ impl Machine {
             State::Starting => "Starting".into(),
             State::Running => "Running".into(),
             State::Copying(done) => format!("Copying, {done}%"),
+            State::Moving(done) => format!("Moving, {done}%"),
             State::TidyingUp(done) => format!("Tidying up, {done}%"),
             State::Deleting => "Deleting".into(),
         }
@@ -198,6 +206,8 @@ enum Target {
     /// A machine in the list
     Row(usize),
     Androids,
+    /// Tells where machines are kept, and changes it.
+    Places,
     /// Looks for an update of AetherVM.
     Updates,
     /// A card of the overview, which leads to these settings
@@ -211,6 +221,7 @@ enum Outcome {
     Nothing,
     New,
     Androids,
+    Places,
     Updates,
     Settings(Section),
     Do(Action),
@@ -311,7 +322,8 @@ impl Page {
                 let y = ROWS_TOP + i as f32 * ROW_DISTANCE - self.scrolled;
                 Rect::new(8.0, y, LIST_WIDTH - 16.0, ROW_HEIGHT)
             }
-            Target::Androids => Rect::new(8.0, HEIGHT - 44.0, LIST_WIDTH - 56.0, 32.0),
+            Target::Androids => Rect::new(8.0, HEIGHT - 44.0, LIST_WIDTH - 96.0, 32.0),
+            Target::Places => Rect::new(LIST_WIDTH - 84.0, HEIGHT - 44.0, 36.0, 32.0),
             Target::Updates => Rect::new(LIST_WIDTH - 44.0, HEIGHT - 44.0, 36.0, 32.0),
             Target::Card(section) => self.card_area(section),
             Target::Line(line) => {
@@ -335,7 +347,7 @@ impl Page {
     fn is_enabled(&self, target: Target) -> bool {
         let machine = self.machine();
         match target {
-            Target::New | Target::Androids | Target::Updates => true,
+            Target::New | Target::Androids | Target::Places | Target::Updates => true,
             Target::Row(i) => i < self.machines.len(),
             Target::Main => machine.is_some_and(|machine| machine.main_action().is_some()),
             Target::More => !self.menu().is_empty(),
@@ -349,7 +361,7 @@ impl Page {
         [Target::New, Target::Settings, Target::Main, Target::More]
             .into_iter()
             .chain((0..self.machines.len()).map(Target::Row))
-            .chain([Target::Androids, Target::Updates])
+            .chain([Target::Androids, Target::Places, Target::Updates])
             .chain(SECTIONS.map(|section| Target::Card(section.0)))
             .filter(|&target| self.is_enabled(target))
             .collect()
@@ -406,6 +418,7 @@ impl Page {
         match target {
             Target::New => return Outcome::New,
             Target::Androids => return Outcome::Androids,
+            Target::Places => return Outcome::Places,
             Target::Updates => return Outcome::Updates,
             Target::Settings => return Outcome::Settings(Section::General),
             Target::Card(section) => return Outcome::Settings(section),
@@ -549,9 +562,11 @@ impl Page {
         canvas.icon('\u{E8EA}', Rect { width: 48.0, ..androids }, Font::Icon, theme.text);
         let text = Rect { x: androids.x + 48.0, width: androids.width - 52.0, ..androids };
         canvas.text("Your Androids", text, Font::Body, Align::Left, theme.text);
-        let updates = self.area(Target::Updates);
-        canvas.subtle(updates, self.look(Target::Updates), theme);
-        canvas.icon('\u{E895}', updates, Font::Icon, theme.text);
+        for (target, icon) in [(Target::Places, '\u{E8B7}'), (Target::Updates, '\u{E895}')] {
+            let area = self.area(target);
+            canvas.subtle(area, self.look(target), theme);
+            canvas.icon(icon, area, Font::Icon, theme.text);
+        }
     }
 
     fn draw_overview(&self, machine: &Machine, canvas: &Canvas, theme: &Theme) {
@@ -578,6 +593,8 @@ impl Page {
 
 /// What a machine is after `snapshots::tidy`
 const TIDIED_UP: &str = "tidied up after its snapshot";
+/// And after `places::move_to`
+const MOVED: &str = "moved completely";
 
 /// Something that takes a while, done by another thread.
 struct Job {
@@ -591,7 +608,8 @@ struct Job {
 
 struct Manager {
     window: HWND,
-    home: PathBuf,
+    /// The folders with machines, and first the one for new ones
+    homes: Vec<PathBuf>,
     page: Page,
     canvas: Option<Canvas>,
     jobs: Vec<Arc<Job>>,
@@ -614,8 +632,13 @@ pub fn run() -> Result<()> {
             bring_to_front(window);
             return Ok(());
         }
-        let home = machines::home();
-        androids::remove_unfinished_in(&home);
+        let homes = places::all(&machines::images());
+        for home in &homes {
+            androids::remove_unfinished_in(home);
+            for (folder, _) in androids::list_folders(home) {
+                identity::of(&folder); // Saves it if this is an older machine.
+            }
+        }
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let instance = GetModuleHandleW(None)?;
         let class = WNDCLASSW {
@@ -652,7 +675,7 @@ pub fn run() -> Result<()> {
         fluent::colour_title_bar(window);
         MANAGER.set(Some(Manager {
             window,
-            home,
+            homes,
             page: Page::new(),
             canvas: None,
             jobs: Vec::new(),
@@ -689,13 +712,18 @@ fn refresh() {
         manager.started.retain(|(folder, time)| {
             time.elapsed() < START_TIME && !androids::is_locked(folder)
         });
-        let machines: Vec<_> = androids::list_folders(&manager.home)
-            .into_iter()
+        let machines: Vec<_> = manager
+            .homes
+            .iter()
+            .flat_map(|home| androids::list_folders(home))
             .map(|(folder, name)| {
                 let job = manager.jobs.iter().find(|job| job.folder == folder);
                 let state = match job.map(|job| &job.copied) {
                     Some(Some(done)) if job.is_some_and(|job| job.what == TIDIED_UP) => {
                         State::TidyingUp(done.load(Ordering::Relaxed))
+                    }
+                    Some(Some(done)) if job.is_some_and(|job| job.what == MOVED) => {
+                        State::Moving(done.load(Ordering::Relaxed))
                     }
                     Some(Some(done)) => State::Copying(done.load(Ordering::Relaxed)),
                     Some(None) => State::Deleting,
@@ -711,7 +739,11 @@ fn refresh() {
             .collect();
         let running = machines.iter().filter(|m| m.state == State::Running).count();
         let free = settings::free_memory();
-        let note = format!("{running} running  ·  {free:.1} GB of Windows' memory is free");
+        let mut note = format!("{running} running  ·  {free:.1} GB of Windows' memory is free");
+        let usual = places::usual(&machines::images());
+        if let Some(gone) = manager.homes.iter().find(|home| **home != usual && !home.is_dir()) {
+            note = format!("The folder {} cannot be reached, so its machines are missing", gone.display());
+        }
         if manager.page.update(machines, note) {
             let _ = unsafe { InvalidateRect(manager.window, None, false) };
         }
@@ -741,7 +773,7 @@ fn carry_out(outcome: Outcome) {
     }
     let found = MANAGER.with_borrow(|manager| {
         let manager = manager.as_ref()?;
-        Some((manager.window, manager.home.clone(), manager.page.machine().cloned()))
+        Some((manager.window, manager.homes[0].clone(), manager.page.machine().cloned()))
     });
     let Some((window, home, machine)) = found else { return };
     let result = match (outcome, machine) {
@@ -749,6 +781,7 @@ fn carry_out(outcome: Outcome) {
         (Outcome::Updates, _) => {
             updates::look_now().map_err(|e| format!("Cannot look for updates: {e}"))
         }
+        (Outcome::Places, _) => choose_place(window, &home),
         (Outcome::Androids, _) => start_program(&["--manager".as_ref()])
             .map_err(|e| format!("Cannot show the Androids: {e}")),
         (Outcome::Settings(section), Some(machine)) => {
@@ -782,6 +815,44 @@ fn choose(folder: &Path) {
             page.choose(i);
         }
         Outcome::Nothing
+    });
+}
+
+/// Tells where new machines go, and lets the user change that.
+fn choose_place(window: HWND, current: &Path) -> std::result::Result<(), String> {
+    let images = machines::images();
+    let usual = places::usual(&images);
+    let mut buttons = vec!["Choose a folder", "Close"];
+    if current != usual {
+        buttons.insert(1, "Usual folder");
+    }
+    let text = format!(
+        "New machines and copies go to this folder:\n{}\n\nMachines that are elsewhere stay there and in \
+         the list. To move one, choose Move under More.",
+        current.display()
+    );
+    let title = "Where machines are kept".into();
+    let count = buttons.len();
+    let dialog = Dialog { kind: Kind::Info, title, text, buttons, usual: count - 1, log: None };
+    let folder = match dialog::show(window, dialog) {
+        Some(0) => {
+            let Some(picked) = file_dialog::pick_folder(window, current) else { return Ok(()) };
+            places::prepare(&picked).map_err(|e| format!("{} cannot be used: {e}", picked.display()))?
+        }
+        Some(1) if count == 3 => usual,
+        _ => return Ok(()),
+    };
+    places::use_for_new(&images, &folder).map_err(|e| format!("The folder cannot be saved: {e}"))?;
+    load_places();
+    Ok(())
+}
+
+fn load_places() {
+    let homes = places::all(&machines::images());
+    MANAGER.with_borrow_mut(|manager| {
+        if let Some(manager) = manager {
+            manager.homes = homes;
+        }
     });
 }
 
@@ -829,6 +900,36 @@ fn act(home: PathBuf, machine: Machine, action: Action) -> std::result::Result<(
                     job.copied.as_ref().unwrap().store(percent, Ordering::Relaxed);
                     !STOP.load(Ordering::Relaxed)
                 })
+                .and_then(|copy| identity::create(&copy))
+            });
+        }
+        Action::Move => {
+            let parent = folder.parent().unwrap_or(&home);
+            let Some(picked) = file_dialog::pick_folder(own_window(), parent) else { return Ok(()) };
+            let target = places::prepare(&picked)
+                .map_err(|e| format!("{} cannot be used: {e}", picked.display()))?;
+            if target == parent {
+                return Ok(());
+            }
+            let title = format!("Move {name}?");
+            let text = format!(
+                "It goes to {} with its disk and snapshots. On another drive, that can take a while.",
+                target.display()
+            );
+            if !ask(&title, &text, "Move") {
+                return Ok(());
+            }
+            places::remember(&machines::images(), &target)
+                .map_err(|e| format!("The folder cannot be saved: {e}"))?;
+            load_places();
+            let source = folder.clone();
+            start_job(folder, Some(AtomicU32::new(0)), MOVED, move |job| {
+                places::move_to(&source, &target, |done| {
+                    let percent = (done * 100.0) as u32;
+                    job.copied.as_ref().unwrap().store(percent, Ordering::Relaxed);
+                    !STOP.load(Ordering::Relaxed)
+                })
+                .map(|_| ())
             });
         }
         Action::Snapshots => {
@@ -849,6 +950,7 @@ fn act(home: PathBuf, machine: Machine, action: Action) -> std::result::Result<(
                         cannot be undone. Disc images stay.";
             if ask(&format!("Delete {name}?"), text, "Delete") {
                 let target = folder.clone();
+                let home = folder.parent().map_or(home, Path::to_path_buf);
                 start_job(folder, None, "deleted completely", move |_| machines::delete(&home, &target));
             }
         }
@@ -889,8 +991,8 @@ fn may_close() -> bool {
             jobs.any(|job| job.result.lock().unwrap().is_none())
         })
     };
-    let text = "A virtual machine is still being copied or deleted.";
-    if busy() && !ask("Stop copying and close?", text, "Stop and close") {
+    let text = "A virtual machine is still being copied, moved or deleted.";
+    if busy() && !ask("Stop that and close?", text, "Stop and close") {
         return false;
     }
     STOP.store(true, Ordering::Relaxed);
@@ -1031,7 +1133,7 @@ mod tests {
         click(&mut page, Target::Row(1));
         assert_eq!(click(&mut page, Target::Main), Outcome::Do(Action::Start));
         click(&mut page, Target::More);
-        assert_eq!(click(&mut page, Target::Line(2)), Outcome::Do(Action::Delete));
+        assert_eq!(click(&mut page, Target::Line(3)), Outcome::Do(Action::Delete));
         for (section, ..) in SECTIONS {
             assert_eq!(click(&mut page, Target::Card(section)), Outcome::Settings(section));
         }
@@ -1043,6 +1145,7 @@ mod tests {
         assert_eq!(page.open, None);
         assert_eq!(click(&mut page, Target::New), Outcome::New);
         assert_eq!(click(&mut page, Target::Androids), Outcome::Androids);
+        assert_eq!(click(&mut page, Target::Places), Outcome::Places);
         assert_eq!(click(&mut page, Target::Updates), Outcome::Updates);
     }
 
@@ -1085,7 +1188,7 @@ mod tests {
         page.update(fewer, String::new());
         assert_eq!(page.machine().unwrap().name, "Linux 2");
         page.update(Vec::new(), String::new());
-        assert_eq!((page.machine(), page.targets()), (None, vec![Target::New, Target::Androids, Target::Updates]));
+        assert_eq!((page.machine(), page.targets()), (None, vec![Target::New, Target::Androids, Target::Places, Target::Updates]));
     }
 
     #[test]
@@ -1119,7 +1222,7 @@ mod tests {
         assert_eq!(page.press_key(VK_RETURN, false), Outcome::Settings(Section::General));
         page.press_key(VK_TAB, false);
         assert_eq!(page.press_key(VK_RETURN, false), Outcome::Do(Action::Start));
-        for key in [VK_TAB, VK_RETURN, VK_DOWN, VK_DOWN] {
+        for key in [VK_TAB, VK_RETURN, VK_DOWN, VK_DOWN, VK_DOWN] {
             assert_eq!(page.press_key(key, false), Outcome::Nothing);
         }
         assert_eq!(page.press_key(VK_RETURN, false), Outcome::Do(Action::Delete));

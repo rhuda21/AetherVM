@@ -174,7 +174,7 @@ fn layers(machine: &Path) -> io::Result<Vec<u32>> {
     Ok(numbers)
 }
 
-fn check_space(folder: &Path, needed: u64) -> io::Result<()> {
+pub fn check_space(folder: &Path, needed: u64) -> io::Result<()> {
     let path: Vec<u16> = folder.as_os_str().encode_wide().chain([0]).collect();
     let mut free = 0;
     unsafe { GetDiskFreeSpaceExW(PCWSTR(path.as_ptr()), Some(&mut free), None, None)? };

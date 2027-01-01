@@ -148,6 +148,11 @@ Everything is in the `images` folder beside the programs:
 | `machines/<n>` | One Linux or Windows machine, with its settings in `machine.txt` and its `log.txt` |
 | `snapshots` and `layers` in these folders | Snapshots, and the frozen parts of the disk |
 
+**To keep machines elsewhere**, click the folder button at the bottom of AetherVM Manager. New machines and
+copies then go there. **More > Move** takes an existing machine to another folder or drive, with its
+snapshots. The system in it does not notice, as its network address and ID stay the same. On drives that
+are not NTFS, disks take their full size and snapshots may not fit.
+
 **To back up** an Android or a machine, shut it down and copy its whole folder. `disk.img` is useless
 without `layers`.
 

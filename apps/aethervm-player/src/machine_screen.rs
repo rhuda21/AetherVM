@@ -930,9 +930,8 @@ fn insert_disc(shared: &Shared, disc: PathBuf) -> std::result::Result<(), String
 
 /// Puts the disc with AetherVM Tools into the drive.
 fn insert_tools(window: HWND, shared: &Shared) -> std::result::Result<(), String> {
-    let folder = machines::home();
-    let disc = folder.parent().unwrap_or(&folder);
-    let disc = tools_disc::prepare(disc)
+    let disc = machines::images();
+    let disc = tools_disc::prepare(&disc)
         .map_err(|e| format!("The disc cannot be made in {}: {e}", disc.display()))?;
     insert_disc(shared, disc)?;
     tell(window, shared, "Open the disc in the machine to install AetherVM Tools");

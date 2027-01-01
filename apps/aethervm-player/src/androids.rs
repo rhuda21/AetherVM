@@ -21,7 +21,7 @@ pub const DISK: &str = "disk.img";
 const MAIN_FOLDER: &str = "data";
 const OTHERS_FOLDER: &str = "androids";
 pub const NAME_FILE: &str = "name.txt";
-const LOCK_FILE: &str = "lock";
+pub const LOCK_FILE: &str = "lock";
 /// What a copy takes along besides the disk
 const COPIED: [&str; 4] =
     [settings::FILE_NAME, "sent files.txt", machines::CONFIG_FILE, machines::OWN_TPM];
@@ -152,16 +152,16 @@ pub fn copy(
     name: &str,
     progress: impl FnMut(f32) -> bool,
 ) -> io::Result<()> {
-    copy_into(&image_dir.with_file_name(OTHERS_FOLDER), source, name, progress)
+    copy_into(&image_dir.with_file_name(OTHERS_FOLDER), source, name, progress).map(|_| ())
 }
 
-/// Does the same for a virtual machine, whose copy gets a folder in `parent`.
+/// Does the same for a virtual machine, whose copy gets a folder in `parent`, which is returned.
 pub fn copy_into(
     parent: &Path,
     source: &Path,
     name: &str,
     progress: impl FnMut(f32) -> bool,
-) -> io::Result<()> {
+) -> io::Result<PathBuf> {
     let _source_lock = lock(source)?;
     let folder = create_folder(parent)?;
     let result = lock(&folder).and_then(|_lock| {
@@ -171,7 +171,7 @@ pub fn copy_into(
     if result.is_err() {
         let _ = fs::remove_dir_all(&folder);
     }
-    result
+    result.map(|()| folder)
 }
 
 fn copy_files(
