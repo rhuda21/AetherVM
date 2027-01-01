@@ -6,7 +6,7 @@ use crate::androids;
 use crate::file_dialog;
 use crate::fluent::{self, Align, Canvas, Font, Look, RADIUS, Rect, Theme};
 use crate::gpu;
-use crate::machine_screen::{WM_NEW_DISC, WM_NEW_NETWORK};
+use crate::machine_screen::{WM_NEW_DISC, WM_NEW_NETWORK, WM_NEW_SHARE};
 use crate::machines::{
     self, AT_START, Adapter, AtStart, Config, Connection, DISK_SIZES, DiskType, Graphics, MEMORY_SIZES, MOST_ADAPTERS,
     SCREENS, SoundCard, Start,
@@ -15,6 +15,7 @@ use crate::manager::{to_pixels, window_of};
 use crate::name_box;
 use crate::settings;
 use crate::settings_window;
+use aethervm_core::devices::tools::SharedFolder;
 use aethervm_core::{BootDevice, NetworkCard, UsbVersion, VirtualMachine};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -51,16 +52,18 @@ pub enum Section {
     Storage,
     Network,
     Sound,
+    Sharing,
 }
 
 /// The sections with their icon and title, in the order of `Section`.
-pub const SECTIONS: [(Section, char, &str); 6] = [
+pub const SECTIONS: [(Section, char, &str); 7] = [
     (Section::General, '\u{E977}', "General"),
     (Section::System, '\u{E950}', "System"),
     (Section::Display, '\u{E7F4}', "Display"),
     (Section::Storage, '\u{EDA2}', "Storage"),
     (Section::Network, '\u{E774}', "Network"),
     (Section::Sound, '\u{E767}', "Sound"),
+    (Section::Sharing, '\u{E8B7}', "Sharing"),
 ];
 
 /// Something the user can operate.
@@ -93,6 +96,8 @@ enum Control {
     NetworkCard,
     BridgeTo,
     Sound,
+    SharedFolder,
+    ReadOnly,
     Ok,
     Cancel,
     /// A line of the open list
@@ -100,7 +105,7 @@ enum Control {
 }
 
 /// The cards with their section, icon, title and explanation.
-const CARDS: [(Section, Control, char, &str, &str); 22] = [
+const CARDS: [(Section, Control, char, &str, &str); 24] = [
     (Section::General, Control::Name, '\u{E8AC}', "Name", "Shown in the list and on its window"),
     (
         Section::General,
@@ -189,12 +194,27 @@ const CARDS: [(Section, Control, char, &str, &str); 22] = [
     ),
     (Section::Network, Control::BridgeTo, '\u{E839}', "Bridge to", "The network card of this PC"),
     (Section::Sound, Control::Sound, '\u{E767}', "Sound card", "USB works with Windows from XP on"),
+    (
+        Section::Sharing,
+        Control::SharedFolder,
+        '\u{E8B7}',
+        "Shared folder",
+        "A network drive in Windows",
+    ),
+    (
+        Section::Sharing,
+        Control::ReadOnly,
+        '\u{E72E}',
+        "Read only",
+        "The machine cannot change or delete anything in the folder",
+    ),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Outcome {
     Nothing,
     PickDisc,
+    PickFolder,
     TypeName,
     Save,
     Close,
@@ -209,8 +229,8 @@ struct Page {
     /// How large the disk's file is and what it takes, in bytes, once there is one
     disk: Option<(u64, u64)>,
     is_new: bool,
-    /// While a machine runs, only its name, its disc and what its network adapters are connected to
-    /// can change.
+    /// While a machine runs, only its name, its disc, its shared folder and what its network adapters
+    /// are connected to can change.
     running: bool,
     /// Disc images that were used last
     recent_discs: Vec<PathBuf>,
@@ -353,6 +373,17 @@ fn usb_text(version: Option<UsbVersion>) -> String {
 
 pub fn sound_card_text(card: SoundCard) -> String {
     SOUND_CARDS.iter().find(|known| known.0 == card).map_or("", |known| known.1).into()
+}
+
+/// The name of the shared folder, as the machine sees it
+fn folder_text(folder: Option<&Path>) -> String {
+    let name = |folder: &Path| SharedFolder { folder: folder.into(), read_only: false }.name();
+    folder.map_or("No folder".into(), name)
+}
+
+pub fn share_text(config: &Config) -> String {
+    let only = if config.shared_folder.is_some() && config.shared_read_only { ", read only" } else { "" };
+    folder_text(config.shared_folder.as_deref()) + only
 }
 
 const CONNECTIONS: [(Connection, &str); 4] = [
@@ -673,6 +704,13 @@ impl Page {
                 lines.push("Choose a file...".into());
                 (lines, selected)
             }
+            Control::SharedFolder => {
+                let now = config.shared_folder.as_deref();
+                let mut lines = vec![folder_text(None)];
+                lines.extend(now.map(|now| folder_text(Some(now))));
+                lines.push("Choose a folder...".into());
+                (lines, now.is_some() as usize)
+            }
             _ => Default::default(),
         }
     }
@@ -713,6 +751,8 @@ impl Page {
             }
             Control::Disc if line == count - 1 => return Outcome::PickDisc,
             Control::Disc => self.config.disc = self.discs().swap_remove(line),
+            Control::SharedFolder if line == count - 1 => return Outcome::PickFolder,
+            Control::SharedFolder if line == 0 => self.config.shared_folder = None,
             _ => {}
         }
         Outcome::Nothing
@@ -721,8 +761,9 @@ impl Page {
     /// The state of a switch.
     fn is_on(&self, control: Control) -> Option<bool> {
         match control {
-            Control::Follow => Some(self.has_virtio_graphics() && self.config.follow_window),
+            Control::Follow => Some(self.can_follow() && self.config.follow_window),
             Control::Nested => Some(self.config.nested),
+            Control::ReadOnly => Some(self.config.shared_read_only),
             Control::Gpu => Some(self.knows_3d() && self.config.gpu),
             Control::OpenGl => Some(self.can_use_opengl() && self.config.opengl),
             _ => None,
@@ -748,7 +789,12 @@ impl Page {
         self.knows_3d() && (self.has_renderer || !self.has_virtio_graphics())
     }
 
-    /// The other graphics cards cannot follow the window.
+    /// Without the Virtio card that is the work of AetherVM Tools, which the fast start leaves out.
+    fn can_follow(&self) -> bool {
+        self.has_virtio_graphics() || self.config.start != Start::Fast
+    }
+
+    /// The other graphics cards can do less.
     fn has_virtio_graphics(&self) -> bool {
         self.config.graphics == Graphics::Virtio
     }
@@ -767,13 +813,14 @@ impl Page {
             Control::Section(_) | Control::Name | Control::Ok | Control::Cancel => true,
             Control::Line(_) => self.open.is_some(),
             Control::Eject => self.config.disc.is_some(),
-            Control::Disc | Control::Adapter => true,
+            Control::Disc | Control::Adapter | Control::SharedFolder => true,
+            Control::ReadOnly => self.config.shared_folder.is_some(),
             Control::BridgeTo => self.adapter().connection == Connection::Bridged,
             // Only what is there can be connected.
             Control::Network => !self.running || self.adapter().is_there(),
             _ if self.running => false,
             Control::DiskType => self.config.has_disk,
-            Control::Follow => self.has_virtio_graphics(),
+            Control::Follow => self.can_follow(),
             // Can always be turned off.
             Control::Gpu => self.can_do_3d() || (self.knows_3d() && self.config.gpu),
             Control::OpenGl => self.can_use_opengl(),
@@ -878,6 +925,7 @@ impl Page {
                 self.config.opengl = false;
             }
             Control::Nested => self.config.nested ^= true,
+            Control::ReadOnly => self.config.shared_read_only ^= true,
             Control::OpenGl => self.config.opengl ^= true,
             Control::Eject => self.config.disc = None,
             Control::Follow => self.config.follow_window ^= true,
@@ -934,7 +982,7 @@ impl Page {
 
     fn note(&self) -> &'static str {
         match () {
-            _ if self.running => "Only name, disc and network can change while it runs",
+            _ if self.running => "Gray settings need a shutdown",
             _ if self.is_new && self.config.disc.is_none() => {
                 "Choose the disc image of a system under Storage"
             }
@@ -969,7 +1017,10 @@ impl Page {
                 Control::NetworkCard if self.config.start == Start::Bios => {
                     explanation = "Windows XP needs the AMD one";
                 }
-                Control::Follow | Control::OpenGl if !self.has_virtio_graphics() => {
+                Control::Follow if !self.has_virtio_graphics() => {
+                    explanation = "Needs AetherVM Tools in Windows";
+                }
+                Control::OpenGl if !self.has_virtio_graphics() => {
                     explanation = "Needs the Virtio graphics card";
                 }
                 Control::Gpu if !self.knows_3d() => {
@@ -992,6 +1043,12 @@ impl Page {
                 }
                 Control::Network => {
                     explanation = about_network(self.adapter().connection, self.can_bridge);
+                }
+                Control::SharedFolder if self.config.start == Start::Fast => {
+                    explanation = "Needs the firmware or BIOS";
+                }
+                Control::SharedFolder if self.config.shared_folder.is_some() => {
+                    explanation = "Needs AetherVM Tools in Windows";
                 }
                 Control::OpenGl if !self.can_start_fast() => {
                     explanation = "Only works with the fast start";
@@ -1238,6 +1295,15 @@ fn carry_out(outcome: Outcome) {
                 });
             }
         }
+        Outcome::PickFolder => {
+            let now = STATE.with_borrow(|state| state.as_ref()?.page.config.shared_folder.clone());
+            if let Some(folder) = file_dialog::pick_folder(window, &now.unwrap_or_default()) {
+                with_page(|page| {
+                    page.config.shared_folder = Some(folder);
+                    Outcome::Nothing
+                });
+            }
+        }
         Outcome::TypeName => {
             let name_box = STATE.with_borrow(|state| state.as_ref()?.name_box);
             name_box.into_iter().for_each(name_box::focus);
@@ -1253,10 +1319,15 @@ fn carry_out(outcome: Outcome) {
     }
 }
 
-/// Whether a machine can get other settings while it runs: another disc, and other connections for
-/// the network adapters that it has.
+/// Whether a machine can get other settings while it runs: another disc, another shared folder, and
+/// other connections for the network adapters that it has.
 fn can_change_now(old: &Config, new: &Config) -> bool {
-    let mut rest = Config { disc: old.disc.clone(), ..new.clone() };
+    let mut rest = Config {
+        disc: old.disc.clone(),
+        shared_folder: old.shared_folder.clone(),
+        shared_read_only: old.shared_read_only,
+        ..new.clone()
+    };
     for (new, old) in rest.adapters.iter_mut().zip(&old.adapters) {
         if new.is_there() && old.is_there() {
             *new = Adapter { card: new.card, ..old.clone() };
@@ -1286,6 +1357,7 @@ fn save() -> std::result::Result<PathBuf, String> {
                     }
                     let has_new_disc = config.disc != old_config.disc;
                     let has_new_network = config.adapters != old_config.adapters;
+                    let has_new_share = config.share() != old_config.share();
                     let config = match is_running {
                         // Its own window may have changed something else meanwhile.
                         true => {
@@ -1295,6 +1367,10 @@ fn save() -> std::result::Result<PathBuf, String> {
                             }
                             if has_new_network {
                                 now.adapters = config.adapters.clone();
+                            }
+                            if has_new_share {
+                                now.shared_folder = config.shared_folder.clone();
+                                now.shared_read_only = config.shared_read_only;
                             }
                             now
                         }
@@ -1308,7 +1384,11 @@ fn save() -> std::result::Result<PathBuf, String> {
                     let saved = config.save(folder);
                     saved.map_err(|e| format!("The settings cannot be saved: {e}"))?;
                     if let Some(screen) = window_of(folder).filter(|_| is_running) {
-                        let news = [(has_new_disc, WM_NEW_DISC), (has_new_network, WM_NEW_NETWORK)];
+                        let news = [
+                            (has_new_disc, WM_NEW_DISC),
+                            (has_new_network, WM_NEW_NETWORK),
+                            (has_new_share, WM_NEW_SHARE),
+                        ];
                         for (_, message) in news.into_iter().filter(|news| news.0) {
                             let _ = unsafe { PostMessageW(screen, message, WPARAM(0), LPARAM(0)) };
                         }
@@ -1479,6 +1559,12 @@ mod tests {
         pick(&mut page, Control::Graphics, "Basic");
         assert_eq!(pick(&mut page, Control::Disc, "Choose a file..."), Outcome::PickDisc);
         page.config.disc = Some("C:\\a\\linux.iso".into());
+        visit(&mut page, Control::ReadOnly); // Nothing to read yet
+        assert_eq!(pick(&mut page, Control::SharedFolder, "Choose a folder..."), Outcome::PickFolder);
+        page.config.shared_folder = Some("C:\\Users\\Me\\Documents".into());
+        visit(&mut page, Control::ReadOnly);
+        pick(&mut page, Control::SharedFolder, "Documents");
+        assert_eq!(share_text(&page.config), "Documents, read only");
         // Choosing the same disc again changes nothing.
         pick(&mut page, Control::Disc, "linux.iso");
         let config = Config {
@@ -1496,6 +1582,8 @@ mod tests {
             stretch: true,
             grab_keys: true,
             share_clipboard: true,
+            shared_folder: Some("C:\\Users\\Me\\Documents".into()),
+            shared_read_only: true,
             nested: true,
             at_start: AtStart::Window,
             disc: Some("C:\\a\\linux.iso".into()),
@@ -1537,7 +1625,8 @@ mod tests {
         assert_eq!((config.graphics, config.sound), (Graphics::Basic, SoundCard::Usb));
         assert_eq!((config.memory_mb, config.disk_gb), (4096, 60));
         assert_eq!(page.guest(), Guest::Windows);
-        for control in [Control::Follow, Control::Gpu, Control::OpenGl] {
+        assert!(page.is_enabled(Control::Follow));
+        for control in [Control::Gpu, Control::OpenGl] {
             assert!(!page.is_enabled(control), "{control:?}");
         }
         // The other Intel card is fine too, but the fast start is only for Linux.
@@ -1647,7 +1736,7 @@ mod tests {
     fn a_running_machine_stays_as_it_is() {
         let mut page = page();
         page.running = true;
-        let changes = [Control::Disc, Control::Adapter, Control::Network];
+        let changes = [Control::Disc, Control::Adapter, Control::Network, Control::SharedFolder];
         for (_, control, ..) in CARDS.into_iter().filter(|card| !changes.contains(&card.1)) {
             visit(&mut page, control);
             assert_eq!((page.open, &page.config), (None, &Config::default()));
@@ -1659,6 +1748,12 @@ mod tests {
         click(&mut page, Control::Eject);
         assert_eq!(page.config, Config::default());
         assert!(!page.is_enabled(Control::Eject));
+        let old = page.config.clone();
+        page.config.shared_folder = Some("D:\\".into());
+        visit(&mut page, Control::ReadOnly);
+        assert!(page.config.shared_read_only && can_change_now(&old, &page.config));
+        pick(&mut page, Control::SharedFolder, "No folder");
+        assert_eq!(page.config.share(), None);
     }
 
     #[test]
@@ -1707,7 +1802,7 @@ mod tests {
         page.press_key(VK_DOWN, false);
         page.press_key(VK_RETURN, false);
         assert_eq!(page.section, Section::System);
-        for _ in 0..5 {
+        for _ in 0..6 {
             page.press_key(VK_TAB, false);
         }
         assert_eq!(page.focus, Control::Memory);

@@ -35,7 +35,7 @@ const START_TIME: Duration = Duration::from_secs(5);
 
 // In units of 1/96 inch
 const WIDTH: f32 = 820.0;
-const HEIGHT: f32 = 532.0;
+const HEIGHT: f32 = 550.0;
 const TOOLS_HEIGHT: f32 = 56.0;
 const LIST_WIDTH: f32 = 240.0;
 const ROWS_TOP: f32 = TOOLS_HEIGHT + 8.0;
@@ -179,6 +179,9 @@ impl Machine {
             }
             Section::Sound => {
                 vec![("Sound card", machine_settings::sound_card_text(config.sound))]
+            }
+            Section::Sharing => {
+                vec![("Folder", machine_settings::share_text(config))]
             }
         }
     }

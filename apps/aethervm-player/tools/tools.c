@@ -1,17 +1,21 @@
 // AetherVM Tools for Windows, which runs inside a virtual machine. It installs itself, and then
-// shares copied text with the computer that the machine runs on, and receives files from it.
+// shares copied text with the computer that the machine runs on, receives files from it, and connects
+// a folder of it as a network drive.
 //
 // It is meant for Windows 95 and everything newer. So it is a 32-bit program without a C library,
 // and it looks up the functions that Windows 95 lacks when it runs. The other end of the channel is
 // `crates/aethervm-core/src/devices/tools.rs`.
 
 #define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <shellapi.h>
+#include <winnetwk.h>
 
 #define NAME "AetherVM Tools"
-#define VERSION "1.1"
-#define VERSION_NUMBER 2 // For AetherVM
+#define VERSION "1.2"
+#define VERSION_NUMBER 3 // For AetherVM
 #define CLASS_NAME "AetherVMTools"
 #define FILE_NAME "AetherVMTools.exe"
 #define CURRENT "Software\\Microsoft\\Windows\\CurrentVersion"
@@ -29,9 +33,16 @@
 #define NEXT_FILE 5
 #define READ_FILE 6
 #define FILE_DONE 7
+#define SHARED_NAME 8
+#define CONNECT 9
+#define SEND 10
+#define RECEIVE 11
+#define DISCONNECT 12
+#define SCREEN_SIZE 13
 #define NO_MEMORY 0xFFFFFFFF
 #define NO_HOST 0xFFFFFFFE
 #define WAIT 0xFFFFFFFC
+#define IDLE 0xFFFFFFFA
 #define FIRST_ERROR 0xFFFFFFF0
 #define PIECE_SIZE (256 << 10)
 #define LONGEST_TEXT (1 << 20)
@@ -348,10 +359,283 @@ static DWORD WINAPI receive_files(void *unused) {
     return 1;
 }
 
+// ---- The shared folder ----
+//
+// AetherVM answers as a web folder (WebDAV), which Windows can connect as a network drive. This
+// only takes the connections of Windows' own client and passes the bytes on.
+
+#define WEB_PORT 80 // Windows XP knows no other.
+#define OWN_PORT 5658
+#define LINK_PIECE (64 << 10)
+
+static struct {
+    int(WSAAPI *start)(WORD, WSADATA *);
+    SOCKET(WSAAPI *make)(int, int, int);
+    int(WSAAPI *bind)(SOCKET, const struct sockaddr *, int);
+    int(WSAAPI *listen)(SOCKET, int);
+    SOCKET(WSAAPI *accept)(SOCKET, struct sockaddr *, int *);
+    int(WSAAPI *set)(SOCKET, int, int, const char *, int);
+    int(WSAAPI *select)(int, fd_set *, fd_set *, fd_set *, const struct timeval *);
+    int(WSAAPI *receive)(SOCKET, char *, int, int);
+    int(WSAAPI *send)(SOCKET, const char *, int, int);
+    int(WSAAPI *close)(SOCKET);
+} net;
+static DWORD(WINAPI *add_connection)(NETRESOURCEW *, const WCHAR *, const WCHAR *, DWORD);
+static DWORD(WINAPI *cancel_connection)(const WCHAR *, DWORD, BOOL);
+static DWORD(WINAPI *get_connection)(const WCHAR *, WCHAR *, DWORD *);
+static SOCKET listeners[2] = {INVALID_SOCKET, INVALID_SOCKET}; // IPv4 and IPv6
+static WCHAR drive[3]; // Such as "Z:", or empty
+
+// Whether something has arrived within this time. Takes those sockets out that have nothing.
+static BOOL has_arrived(fd_set *sockets, int milliseconds) {
+    struct timeval time;
+    time.tv_sec = milliseconds / 1000;
+    time.tv_usec = milliseconds % 1000 * 1000;
+    return net.select(0, sockets, NULL, NULL, &time) > 0;
+}
+
+static BOOL send_all(SOCKET socket, const char *data, int size) {
+    while (size > 0) {
+        int count = net.send(socket, data, size, 0);
+        if (count <= 0) return FALSE;
+        data += count;
+        size -= count;
+    }
+    return TRUE;
+}
+
+// Passes everything on in both directions until one side ends the connection.
+static DWORD WINAPI pass_on(void *parameter) {
+    SOCKET socket = (SOCKET)parameter;
+    char *out = VirtualAlloc(NULL, 2 * LINK_PIECE, MEM_COMMIT, PAGE_READWRITE), *in = out + LINK_PIECE;
+    DWORD link = out ? ask(CONNECT, NULL, 0) : 0, waiting = 0, quiet = 0;
+    BOOL is_idle = FALSE, goes_on = link && link < FIRST_ERROR;
+    const int at_once = 1;
+    net.set(socket, IPPROTO_TCP, TCP_NODELAY, (const char *)&at_once, sizeof(at_once));
+    while (goes_on) {
+        BOOL has_moved = FALSE;
+        DWORD answer;
+        if (!waiting) {
+            fd_set sockets;
+            sockets.fd_count = 1;
+            sockets.fd_array[0] = socket;
+            if (has_arrived(&sockets, is_idle ? 1000 : 0)) {
+                int count = net.receive(socket, out, LINK_PIECE, 0);
+                if (count <= 0) break;
+                waiting = count;
+            }
+        }
+        if (waiting) {
+            answer = ask(SEND | link << 16, out, waiting);
+            if (!answer) {
+                waiting = 0;
+                has_moved = TRUE;
+            } else if (answer != WAIT) break;
+        }
+        answer = ask(RECEIVE | link << 16, in, LINK_PIECE);
+        is_idle = answer == IDLE && !waiting;
+        if (answer && answer < FIRST_ERROR) {
+            has_moved = TRUE;
+            goes_on = send_all(socket, in, answer);
+        } else if (answer != WAIT && answer != IDLE) break;
+        quiet = has_moved || is_idle ? 0 : quiet + 1;
+        if (quiet) Sleep(quiet > 1000); // A real pause takes up to 16 ms, longer than most answers.
+    }
+    if (link && link < FIRST_ERROR) ask(DISCONNECT | link << 16, NULL, 0);
+    net.close(socket);
+    if (out) VirtualFree(out, 0, MEM_RELEASE);
+    return 0;
+}
+
+static DWORD WINAPI accept_all(void *unused) {
+    (void)unused;
+    for (;;) {
+        fd_set sockets;
+        u_int i;
+        sockets.fd_count = 0;
+        for (i = 0; i < 2; i++) {
+            if (listeners[i] != INVALID_SOCKET) sockets.fd_array[sockets.fd_count++] = listeners[i];
+        }
+        if (!has_arrived(&sockets, 60000)) continue;
+        for (i = 0; i < sockets.fd_count; i++) {
+            SOCKET socket = net.accept(sockets.fd_array[i], NULL, NULL);
+            DWORD id;
+            HANDLE thread;
+            if (socket == INVALID_SOCKET) {
+                Sleep(100);
+                continue;
+            }
+            thread = CreateThread(NULL, 0, pass_on, (void *)socket, 0, &id);
+            if (thread) CloseHandle(thread);
+            else net.close(socket);
+        }
+    }
+}
+
+// Only programs in this very system can reach it.
+static SOCKET listen_at(const struct sockaddr *address, int size) {
+    SOCKET socket = net.make(address->sa_family, SOCK_STREAM, IPPROTO_TCP);
+    const int alone = 1;
+    if (socket == INVALID_SOCKET) return socket;
+    net.set(socket, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char *)&alone, sizeof(alone));
+    if (!net.bind(socket, address, size) && !net.listen(socket, SOMAXCONN)) return socket;
+    net.close(socket);
+    return INVALID_SOCKET;
+}
+
+static WORD swap(WORD number) {
+    return (WORD)(number << 8 | number >> 8);
+}
+
+static BOOL listen_on(WORD port) {
+    struct sockaddr_in v4 = {0};
+    struct sockaddr_in6 v6 = {0};
+    v4.sin_family = AF_INET;
+    v4.sin_port = swap(port);
+    v4.sin_addr.s_addr = 0x0100007F; // 127.0.0.1
+    listeners[0] = listen_at((struct sockaddr *)&v4, sizeof(v4));
+    if (listeners[0] == INVALID_SOCKET) return FALSE;
+    // Windows tries this one first and loses time if nobody is there.
+    v6.sin6_family = AF_INET6;
+    v6.sin6_port = v4.sin_port;
+    v6.sin6_addr.s6_addr[15] = 1;
+    listeners[1] = listen_at((struct sockaddr *)&v6, sizeof(v6));
+    return TRUE;
+}
+
+// Gets everything ready that Windows needs, and returns the port, or 0 if that cannot work.
+static WORD open_port(void) {
+    HMODULE sockets = LoadLibraryA("ws2_32"), networks = LoadLibraryA("mpr");
+    BOOL is_xp = LOBYTE(LOWORD(GetVersion())) < 6;
+    WORD port = is_xp ? WEB_PORT : OWN_PORT, last = is_xp ? WEB_PORT : OWN_PORT + 20;
+    DWORD id, i;
+    HANDLE thread;
+    WSADATA data;
+    // In the order of `net`
+    static const char *names[] = {"WSAStartup", "socket", "bind", "listen", "accept", "setsockopt",
+                                  "select", "recv", "send", "closesocket"};
+    if (!sockets || !networks) return 0;
+    for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        FARPROC found = GetProcAddress(sockets, names[i]);
+        if (!found) return 0;
+        ((FARPROC *)&net)[i] = found;
+    }
+    *(FARPROC *)&add_connection = GetProcAddress(networks, "WNetAddConnection2W");
+    *(FARPROC *)&cancel_connection = GetProcAddress(networks, "WNetCancelConnection2W");
+    *(FARPROC *)&get_connection = GetProcAddress(networks, "WNetGetConnectionW");
+    if (!add_connection || !cancel_connection || !get_connection) return 0;
+    if (net.start(MAKEWORD(2, 2), &data)) return 0;
+    // Somebody else may be signed in and have one too.
+    while (!listen_on(port)) {
+        if (port++ == last) return 0;
+    }
+    thread = CreateThread(NULL, 0, accept_all, NULL, 0, &id);
+    if (!thread) return 0;
+    CloseHandle(thread);
+    return port;
+}
+
+static void append(WCHAR *text, const char *more) {
+    int at = length(text);
+    while (*more) text[at++] = *more++;
+    text[at] = 0;
+}
+
+static BOOL is_same(const WCHAR *one, const WCHAR *other) {
+    while (*one && *one == *other) one++, other++;
+    return *one == *other;
+}
+
+// Connects the folder to the last free letter. It may be there already, from before this program
+// was started again.
+static BOOL connect_drive(const WCHAR *name, WORD port) {
+    static WCHAR remote[MAX_PATH + 64], other[MAX_PATH + 64];
+    NETRESOURCEW resource = {0};
+    DWORD drives = GetLogicalDrives(), size;
+    WCHAR letter[3] = L"Z:", free[3] = L"";
+    char number[16];
+    remote[0] = 0;
+    append(remote, "\\\\localhost");
+    if (port != WEB_PORT) {
+        wsprintfA(number, "@%d\\DavWWWRoot", port);
+        append(remote, number);
+    }
+    append(remote, "\\");
+    memcpy(remote + length(remote), name, (length(name) + 1) * sizeof(WCHAR));
+    for (; letter[0] > 'C'; letter[0]--) {
+        size = MAX_PATH;
+        if (!get_connection(letter, other, &size)) {
+            if (is_same(other, remote)) {
+                memcpy(drive, letter, sizeof(drive));
+                return TRUE;
+            }
+        } else if (!(drives >> (letter[0] - 'A') & 1) && !free[0]) {
+            memcpy(free, letter, sizeof(free));
+        }
+    }
+    if (!free[0]) return FALSE;
+    resource.dwType = RESOURCETYPE_DISK;
+    resource.lpLocalName = free;
+    resource.lpRemoteName = remote;
+    if (add_connection(&resource, NULL, NULL, CONNECT_TEMPORARY)) return FALSE;
+    memcpy(drive, free, sizeof(drive));
+    return TRUE;
+}
+
+static void disconnect_drive(void) {
+    if (drive[0]) cancel_connection(drive, 0, TRUE);
+    drive[0] = 0;
+}
+
+static DWORD WINAPI keep_drive(void *unused) {
+    static WCHAR name[MAX_PATH + 1], now[MAX_PATH + 1];
+    WORD port = 0;
+    DWORD pause = 1000;
+    (void)unused;
+    for (;;) {
+        DWORD size;
+        Sleep(pause);
+        pause = 1000;
+        if (!drive[0] && !is_in_front()) continue;
+        memset(now, 0, sizeof(now));
+        size = ask(SHARED_NAME, now, MAX_PATH * sizeof(WCHAR));
+        if (size >= FIRST_ERROR) continue;
+        if (drive[0] && !is_same(name, now)) disconnect_drive();
+        if (!size || drive[0]) continue;
+        if (!port) port = open_port(); // Networks may come up later.
+        memcpy(name, now, sizeof(name));
+        if (!port || !connect_drive(name, port)) pause = 5000;
+    }
+}
+
+// ---- The screen ----
+
+// Changes the screen to the size of AetherVM's window, or the largest one below that which the
+// graphics driver knows. Once the user signs out, Windows goes back to the size in its settings.
+static void resize_screen(void) {
+    static DWORD asked; // The last size that was wanted
+    DEVMODEA now = {0}, mode = {0}, best = {0};
+    DWORD wanted = ask(SCREEN_SIZE, NULL, 0), i;
+    if (wanted >= FIRST_ERROR || wanted == asked) return;
+    asked = wanted;
+    now.dmSize = mode.dmSize = sizeof(now);
+    if (!wanted || !EnumDisplaySettingsA(NULL, ENUM_CURRENT_SETTINGS, &now)) return;
+    for (i = 0; EnumDisplaySettingsA(NULL, i, &mode); i++) {
+        if (mode.dmPelsWidth <= HIWORD(wanted) && mode.dmPelsHeight <= LOWORD(wanted)
+            && mode.dmBitsPerPel == now.dmBitsPerPel
+            && mode.dmPelsWidth * mode.dmPelsHeight > best.dmPelsWidth * best.dmPelsHeight) best = mode;
+    }
+    if (!best.dmPelsWidth) return;
+    if (best.dmPelsWidth == now.dmPelsWidth && best.dmPelsHeight == now.dmPelsHeight) return;
+    best.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL;
+    ChangeDisplaySettingsA(&best, 0);
+}
+
 static LRESULT CALLBACK on_message(HWND window, UINT message, WPARAM w, LPARAM l) {
     switch (message) {
     case WM_TIMER:
         look(window);
+        if (is_in_front()) resize_screen();
         return 0;
     case WM_DRAWCLIPBOARD:
         changes++;
@@ -369,12 +653,19 @@ static LRESULT CALLBACK on_message(HWND window, UINT message, WPARAM w, LPARAM l
     return DefWindowProcA(window, message, w, l);
 }
 
+// Starts something that the user's programs go before.
+static void start_thread(LPTHREAD_START_ROUTINE function) {
+    DWORD id;
+    HANDLE thread = CreateThread(NULL, 0, function, NULL, 0, &id);
+    if (!thread) return;
+    SetThreadPriority(thread, THREAD_PRIORITY_BELOW_NORMAL);
+    CloseHandle(thread);
+}
+
 static int run(void) {
     WNDCLASSA class = {0};
     HMODULE kernel = GetModuleHandleA("kernel32"), user = GetModuleHandleA("user32");
     HWND window;
-    HANDLE thread;
-    DWORD thread_id;
     MSG message;
     if (FindWindowA(CLASS_NAME, NULL)) return 1;
     if (ask(HELLO, (void *)VERSION_NUMBER, 0) >= FIRST_ERROR) return 1;
@@ -392,12 +683,10 @@ static int run(void) {
     if (!sequence_number) next_viewer = SetClipboardViewer(window);
     known = clipboard_number(); // What was copied before is not for the host.
     SetTimer(window, 1, 250, NULL);
-    thread = CreateThread(NULL, 0, receive_files, NULL, 0, &thread_id);
-    if (thread) {
-        SetThreadPriority(thread, THREAD_PRIORITY_BELOW_NORMAL); // The user's programs come first.
-        CloseHandle(thread);
-    }
+    start_thread(receive_files);
+    if (!is_old) start_thread(keep_drive); // Older ones cannot connect web folders.
     while (GetMessageA(&message, NULL, 0, 0) > 0) DispatchMessageA(&message);
+    disconnect_drive();
     return 0;
 }
 
@@ -441,6 +730,91 @@ static void quote(char *command, const char *program, const char *option) {
     lstrcatA(command, option);
 }
 
+// What Windows' client for web folders needs: to start with Windows, and to take files and lists
+// of any size. Keeps the old numbers for uninstalling.
+#define CLIENT_KEY "SYSTEM\\CurrentControlSet\\Services\\WebClient"
+#define OWN_KEY "SOFTWARE\\" NAME
+static const struct {
+    const char *key, *name;
+    DWORD number;
+} client_settings[] = {
+    {CLIENT_KEY, "Start", 2},
+    {CLIENT_KEY "\\Parameters", "FileSizeLimitInBytes", 0xFFFFFFFF},
+    {CLIENT_KEY "\\Parameters", "FileAttributesLimitInBytes", 10000000},
+};
+
+static BOOL read_number(const char *key, const char *name, DWORD *number) {
+    DWORD size = sizeof(*number), kind = REG_NONE;
+    HKEY opened;
+    LONG result = RegOpenKeyExA(HKEY_LOCAL_MACHINE, key, 0, KEY_QUERY_VALUE, &opened);
+    if (result) return FALSE;
+    result = RegQueryValueExA(opened, name, NULL, &kind, (BYTE *)number, &size);
+    RegCloseKey(opened);
+    return !result && kind == REG_DWORD;
+}
+
+static BOOL write_number(const char *key, const char *name, DWORD number) {
+    HKEY opened;
+    LONG result = RegCreateKeyExA(HKEY_LOCAL_MACHINE, key, 0, NULL, 0, KEY_SET_VALUE, NULL,
+                                  &opened, NULL);
+    if (result) return FALSE;
+    result = RegSetValueExA(opened, name, 0, REG_DWORD, (const BYTE *)&number, sizeof(number));
+    RegCloseKey(opened);
+    return !result;
+}
+
+// Starts the client again, so that it reads its settings.
+static void restart_client(void) {
+    HMODULE services = LoadLibraryA("advapi32");
+    SC_HANDLE(WINAPI *open_manager)(const char *, const char *, DWORD);
+    SC_HANDLE(WINAPI *open_service)(SC_HANDLE, const char *, DWORD);
+    BOOL(WINAPI *control)(SC_HANDLE, DWORD, SERVICE_STATUS *);
+    BOOL(WINAPI *start_service)(SC_HANDLE, DWORD, const char **);
+    BOOL(WINAPI *close)(SC_HANDLE);
+    SC_HANDLE manager, service;
+    SERVICE_STATUS status;
+    int i;
+    *(FARPROC *)&open_manager = GetProcAddress(services, "OpenSCManagerA");
+    *(FARPROC *)&open_service = GetProcAddress(services, "OpenServiceA");
+    *(FARPROC *)&control = GetProcAddress(services, "ControlService");
+    *(FARPROC *)&start_service = GetProcAddress(services, "StartServiceA");
+    *(FARPROC *)&close = GetProcAddress(services, "CloseServiceHandle");
+    if (!open_manager || !open_service || !control || !start_service || !close) return;
+    manager = open_manager(NULL, NULL, SC_MANAGER_CONNECT);
+    if (!manager) return;
+    service = open_service(manager, "WebClient", SERVICE_START | SERVICE_STOP);
+    if (service) {
+        control(service, SERVICE_CONTROL_STOP, &status);
+        for (i = 0; i < 50 && !start_service(service, 0, NULL); i++) Sleep(100);
+        close(service);
+    }
+    close(manager);
+}
+
+static void prepare_client(void) {
+    DWORD old, i;
+    BOOL has_changed = FALSE;
+    if (is_old || !read_number(CLIENT_KEY, "Start", &old)) return; // There is none.
+    for (i = 0; i < sizeof(client_settings) / sizeof(client_settings[0]); i++) {
+        const char *key = client_settings[i].key, *name = client_settings[i].name;
+        DWORD number = client_settings[i].number, kept;
+        if (!read_number(key, name, &old) || old == number) continue;
+        if (!read_number(OWN_KEY, name, &kept)) write_number(OWN_KEY, name, old);
+        has_changed |= write_number(key, name, number);
+    }
+    if (has_changed) restart_client();
+}
+
+static void restore_client(void) {
+    DWORD old, i;
+    for (i = 0; i < sizeof(client_settings) / sizeof(client_settings[0]); i++) {
+        if (read_number(OWN_KEY, client_settings[i].name, &old)) {
+            write_number(client_settings[i].key, client_settings[i].name, old);
+        }
+    }
+    RegDeleteKeyA(HKEY_LOCAL_MACHINE, OWN_KEY);
+}
+
 // Ends the running copy, so that its file can change.
 static void stop_running(void) {
     HWND window = FindWindowA(CLASS_NAME, NULL);
@@ -465,6 +839,7 @@ static BOOL install(void) {
     }
     if (!copied) return FALSE;
     SetFileAttributesA(program, FILE_ATTRIBUTE_NORMAL); // Files on discs are read-only.
+    prepare_client();
     quote(command, program, "/run");
     if (!set_value(RUN_KEY, NAME, command)) return FALSE;
     quote(command, program, "/remove");
@@ -484,6 +859,7 @@ static BOOL uninstall(void) {
     RegCloseKey(key);
     RegDeleteKeyA(HKEY_LOCAL_MACHINE, REMOVE_KEY);
     stop_running();
+    restore_client();
     find_program(program);
     find_folder(folder);
     // This very program runs from there, so it goes at the next start.
@@ -559,7 +935,9 @@ static int set_up(BOOL quiet) {
     }
     if (!quiet && say("Install AetherVM Tools?\n\nText that you copy in this system can then be "
                       "pasted on your computer, and the other way round. Files that you drag into "
-                      "this system's window are put on the desktop.",
+                      "this system's window are put on the desktop.\n\nA folder that you choose in "
+                      "AetherVM's settings appears here as a network drive. For that, Windows' "
+                      "WebClient service is switched on and its limit for large files is raised.",
                       MB_YESNO | MB_ICONQUESTION) != IDYES) {
         return 1;
     }

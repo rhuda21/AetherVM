@@ -46,6 +46,8 @@ pub enum Action {
     EjectDisc,
     /// Puts the disc with AetherVM Tools in
     InsertTools,
+    /// Shows the settings for the shared folder
+    SharedFolder,
     /// Shares copied text with the machine, or stops that
     ShareClipboard,
     /// Stops copying files into the machine
@@ -80,8 +82,10 @@ pub struct State {
     pub is_paused: bool,
     pub full_screen: bool,
     pub follows_window: bool,
-    /// Whether the machine's graphics card can do that
+    /// Whether the machine can do that, with its graphics card or AetherVM Tools
     pub can_follow: bool,
+    /// Whether its graphics card can lose its screen
+    pub can_unplug: bool,
     /// Whether a small picture is enlarged to fill the window
     pub stretches: bool,
     pub is_unplugged: bool,
@@ -91,6 +95,9 @@ pub struct State {
     /// Whether AetherVM Tools runs in the machine, or nothing if it cannot
     pub tools: Option<bool>,
     pub shares_clipboard: bool,
+    /// The name of the shared folder, and whether AetherVM Tools is too old for it
+    pub shared_folder: Option<String>,
+    pub needs_newer_tools: bool,
     /// Whether files are being copied into the machine
     pub copies_files: bool,
     /// Whether another disc is noticed at once, and not only at the next start
@@ -117,6 +124,7 @@ fn icon(action: Action) -> Option<char> {
         Action::InsertDisc => '\u{E958}',
         Action::EjectDisc => '\u{F847}',
         Action::InsertTools => '\u{E90F}',
+        Action::SharedFolder => '\u{E8B7}',
         Action::StopFiles => '\u{E711}',
         Action::Usb(_) | Action::UsbHelp => '\u{E88E}',
         Action::Follow | Action::Stretch | Action::GrabKeys | Action::ShareClipboard | Action::None => return None,
@@ -169,6 +177,8 @@ fn items(menu: Menu, state: &State) -> Vec<Item> {
             if state.can_follow {
                 let follow = item("Resize with the window", Action::Follow);
                 items.push(Item { is_on: state.follows_window, ..follow });
+            }
+            if state.can_unplug {
                 let unplug = item("Unplug the screen", Action::Unplug);
                 items.push(Item { is_on: state.is_unplugged, starts_group: true, ..unplug });
             }
@@ -213,6 +223,13 @@ fn items(menu: Menu, state: &State) -> Vec<Item> {
                 let missing = item("Sharing copied text needs AetherVM Tools", Action::None);
                 let is_on = state.shares_clipboard;
                 items.push(if is_running { Item { is_on, ..share } } else { missing });
+                items.push(match &state.shared_folder {
+                    Some(name) => item(&format!("Shared folder: {name}"), Action::SharedFolder),
+                    None => item("Share a folder...", Action::SharedFolder),
+                });
+                if is_running && state.shared_folder.is_some() && state.needs_newer_tools {
+                    items.push(item("The folder needs the newer AetherVM Tools", Action::None));
+                }
                 if state.copies_files {
                     items.push(item("Stop copying files", Action::StopFiles));
                 }

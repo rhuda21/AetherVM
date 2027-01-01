@@ -6,15 +6,19 @@
 
 pub use super::tools_files::FilesProgress;
 use super::tools_files::{Next, Sending};
+pub use super::tools_share::SharedFolder;
+use super::tools_share::{News, Sharing};
 use crate::clock;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const MAGIC: u32 = u32::from_le_bytes(*b"AeVM");
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 /// The first version of the program that can take files
 const WITH_FILES: u32 = 2;
+/// The first version of the program that can connect a shared folder and change the screen's size
+const WITH_SHARING: u32 = 3;
 
 // The commands
 /// Comes with the program's version instead of an address, or 0 from the first one
@@ -32,6 +36,19 @@ const NEXT_FILE: u32 = 5;
 const READ_FILE: u32 = 6;
 /// Tells that the folder or file is complete, or Windows' error number in place of the size
 const FILE_DONE: u32 = 7;
+/// Asks for the name of the shared folder. The answer is its size as UTF-16, or 0 without one.
+const SHARED_NAME: u32 = 8;
+/// Starts a connection to the shared folder. The answer is its number, which the other commands
+/// have in their upper 16 bits.
+const CONNECT: u32 = 9;
+/// Sends bytes over it. The answer is 0, or `WAIT` if nothing was taken.
+const SEND: u32 = 10;
+/// Asks for bytes from it. The answer is their number, or 0 at the end.
+const RECEIVE: u32 = 11;
+const DISCONNECT: u32 = 12;
+/// Asks how large the screen should be. The answer is the width in the upper 16 bits and the height
+/// in the lower ones, or 0 if it can stay as it is.
+const SCREEN_SIZE: u32 = 13;
 
 /// The answer if the program's memory cannot be reached, perhaps as it is not there yet
 pub const NO_MEMORY: u32 = u32::MAX;
@@ -40,9 +57,13 @@ const REFUSED: u32 = u32::MAX - 2;
 const WAIT: u32 = u32::MAX - 3;
 /// The file does not come any more.
 const STOPPED: u32 = u32::MAX - 4;
+/// Nothing comes over the connection until something was sent.
+const IDLE: u32 = u32::MAX - 5;
 
 /// The longest text in bytes, as UTF-16
 pub const LONGEST_TEXT: usize = 1 << 20;
+/// The most bytes that go over a connection at once
+const LARGEST_PIECE: usize = 256 << 10;
 /// The program asks several times per second.
 const SILENCE: Duration = Duration::from_secs(5);
 
@@ -66,12 +87,47 @@ struct State {
     version: u32,
     files: Option<Sending>,
     files_done: Option<FilesDone>,
+    sharing: Sharing,
+    screen: Option<(u16, u16)>,
 }
 
 impl State {
     fn end_files(&mut self, result: Result<(), String>) {
         if let (Some(_), Some(done)) = (self.files.take(), &self.files_done) {
             done(result);
+        }
+    }
+
+    /// Handles the commands about the shared folder.
+    fn share(&mut self, command: u32, address: u32, size: usize, memory: &dyn ProgramMemory) -> u32 {
+        let (command, link) = (command & 0xFFFF, (command >> 16) as u16);
+        let size = size.min(LARGEST_PIECE);
+        let news = match command {
+            SHARED_NAME => {
+                let name = self.sharing.name().unwrap_or_default();
+                let name: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+                return match () {
+                    _ if name.len() > size => REFUSED,
+                    _ if !name.is_empty() && !memory.write(address, &name) => NO_MEMORY,
+                    _ => name.len() as u32,
+                };
+            }
+            CONNECT => return self.sharing.connect().map_or(REFUSED, u32::from),
+            SEND => self.sharing.send(link, size, |data| memory.read(address, data)),
+            RECEIVE => self.sharing.receive(link, size, |data| memory.write(address, data)),
+            _ => {
+                self.sharing.disconnect(link);
+                return 0;
+            }
+        };
+        match news {
+            News::Bytes(_) if command == SEND => 0,
+            News::Bytes(count) => count as u32,
+            News::Wait => WAIT,
+            News::Idle => IDLE,
+            News::Unreachable => NO_MEMORY,
+            News::End if command == SEND => STOPPED,
+            News::End => 0,
         }
     }
 
@@ -123,6 +179,27 @@ impl Tools {
     /// Whether the program in the machine is new enough for `send_files`.
     pub fn takes_files(&self) -> bool {
         self.0.lock().unwrap().version >= WITH_FILES
+    }
+
+    /// Whether the program in the machine is new enough for a shared folder.
+    pub fn can_share(&self) -> bool {
+        self.0.lock().unwrap().version >= WITH_SHARING
+    }
+
+    /// Whether the program is there and can change the size of the screen.
+    pub fn can_resize(&self) -> bool {
+        self.is_running() && self.can_share()
+    }
+
+    /// Asks for a screen of this size, or for none in particular. The program takes the nearest
+    /// size that the machine's graphics driver knows.
+    pub fn want_screen(&self, size: Option<(u16, u16)>) {
+        self.0.lock().unwrap().screen = size;
+    }
+
+    /// Lets the machine use this folder from now on, or none.
+    pub fn share_folder(&self, folder: Option<SharedFolder>) {
+        self.0.lock().unwrap().sharing.share(folder);
     }
 
     /// Puts these files and folders on the desktop of the machine.
@@ -177,14 +254,20 @@ impl Tools {
         let field = |i: usize| u32::from_le_bytes(fields[i * 4..][..4].try_into().unwrap());
         let (command, address, size) = (field(0), field(1), field(2) as usize);
         let mut state = self.0.lock().unwrap();
+        let is_known = state.heard.is_some_and(|time| clock::elapsed(time) < SILENCE);
         state.heard = Some(clock::now());
         match command {
             HELLO => {
-                state.version = address;
+                // The installer asks too, with 0 if a newer version runs already.
+                if address > 0 || !is_known {
+                    state.version = address;
+                    state.sharing.disconnect_all();
+                }
                 state.end_files(Err("AetherVM Tools was started again in the machine.".into()));
                 VERSION
             }
             TEXT_NUMBER => state.number,
+            SCREEN_SIZE => state.screen.map_or(0, |(width, height)| (width as u32) << 16 | height as u32),
             TAKE_TEXT => {
                 if state.text.len() <= size && !memory.write(address, &state.text) {
                     return NO_MEMORY;
@@ -210,6 +293,9 @@ impl Tools {
                     state.end_files(Err(e));
                 }
                 0
+            }
+            _ if (SHARED_NAME..=DISCONNECT).contains(&(command & 0xFFFF)) => {
+                state.share(command, address, size, memory)
             }
             _ => REFUSED,
         }
@@ -274,6 +360,57 @@ mod tests {
         tools.offer_text("text");
         assert_eq!(ask(&tools, &memory, [TAKE_TEXT, 60, 100]), NO_MEMORY);
         assert!(!tools.offer_text(&"x".repeat(LONGEST_TEXT)));
+    }
+
+    #[test]
+    fn a_shared_folder_is_reached_through_connections() {
+        let folder = std::env::temp_dir().join(format!("aethervm-share-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let data: Vec<u8> = (0..3_000_000u32).map(|i| (i / 5) as u8).collect();
+        std::fs::write(folder.join("large"), &data).unwrap();
+        let (tools, memory) = (Tools::default(), Memory(RefCell::new(vec![0; 70_000])));
+        ask(&tools, &memory, [HELLO, 2, 0]);
+        assert!(!tools.can_share());
+        ask(&tools, &memory, [HELLO, VERSION, 0]);
+        ask(&tools, &memory, [HELLO, 0, 0]); // The installer
+        assert!(tools.can_share() && tools.can_resize());
+        tools.want_screen(Some((1280, 720)));
+        assert_eq!(ask(&tools, &memory, [SCREEN_SIZE, 0, 0]), 1280 << 16 | 720);
+        tools.want_screen(None);
+        assert_eq!(ask(&tools, &memory, [SCREEN_SIZE, 0, 0]), 0);
+        assert_eq!(ask(&tools, &memory, [SHARED_NAME, 16, 1000]), 0);
+        tools.share_folder(Some(SharedFolder { folder: folder.clone(), read_only: true }));
+        let name = folder.file_name().unwrap().to_str().unwrap();
+        assert_eq!(ask(&tools, &memory, [SHARED_NAME, 16, 1000]) as usize, name.len() * 2);
+
+        let fetch = |link: u32| {
+            let request = format!("GET /{name}/large HTTP/1.1\r\nHost: localhost:80\r\n\r\n");
+            memory.write(16, request.as_bytes());
+            assert_eq!(ask(&tools, &memory, [SEND | link << 16, 16, request.len() as u32]), 0);
+            let mut answer = Vec::new();
+            loop {
+                match ask(&tools, &memory, [RECEIVE | link << 16, 16, 65536]) {
+                    WAIT => std::thread::yield_now(),
+                    IDLE | 0 => return answer,
+                    count => answer.extend(&memory.0.borrow()[16..16 + count as usize]),
+                }
+            }
+        };
+        let (one, two) = (ask(&tools, &memory, [CONNECT, 0, 0]), ask(&tools, &memory, [CONNECT, 0, 0]));
+        assert!(one != two);
+        for link in [one, two, one] {
+            let answer = fetch(link);
+            assert!(answer.starts_with(b"HTTP/1.1 200") && answer.ends_with(&data));
+        }
+        // It ends at once, and the numbers of ended connections mean nothing.
+        tools.share_folder(None);
+        assert!(fetch(two).starts_with(b"HTTP/1.1 404"));
+        ask(&tools, &memory, [DISCONNECT | one << 16, 0, 0]);
+        assert_eq!(ask(&tools, &memory, [SEND | one << 16, 16, 1]), STOPPED);
+        assert_eq!(ask(&tools, &memory, [RECEIVE | one << 16, 16, 1]), 0);
+        ask(&tools, &memory, [HELLO, VERSION, 0]);
+        assert_eq!(ask(&tools, &memory, [RECEIVE | two << 16, 16, 1]), 0);
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     /// Does what the program does, and returns all folders and files that arrive.

@@ -68,6 +68,8 @@ const WM_NEW_SIZE: u32 = WM_APP + 4;
 pub const WM_NEW_DISC: u32 = WM_APP + 5;
 /// The network connections in the settings have changed.
 pub const WM_NEW_NETWORK: u32 = WM_APP + 7;
+/// Sent by the settings after the shared folder has changed
+pub const WM_NEW_SHARE: u32 = WM_APP + 13;
 /// The system has ejected the disc.
 const WM_DISC_EJECTED: u32 = WM_APP + 6;
 /// Whether the pictures of `card_screen` can be shown: the answer is not 0 then.
@@ -154,6 +156,11 @@ pub struct Screen {
 }
 
 impl Shared {
+    /// Whether the machine can be asked for another size: its graphics card, or AetherVM Tools.
+    fn can_follow(&self) -> bool {
+        self.announce.get().is_some() || self.tools.get().is_some_and(Tools::can_resize)
+    }
+
     /// The size of the machine's screen as it is now
     fn size(&self) -> (u32, u32) {
         self.picture.lock().unwrap().size
@@ -597,7 +604,7 @@ fn use_original_size(window: HWND, shared: &Shared) {
         toggle_full_screen(window, shared);
     }
     let _ = unsafe { ShowWindow(window, SW_RESTORE) };
-    fit_window(window, shared.size());
+    fit_window(window, shared, shared.size());
 }
 
 /// Gives the window the size of the machine's new screen, so that each of its pixels gets one of
@@ -608,7 +615,7 @@ fn follow_machine(window: HWND, shared: &Shared) {
     if screen == FITTED_SIZE.get() && !FIT_LATER.get() {
         return;
     }
-    let follows_window = shared.follow_window.load(Ordering::Relaxed);
+    let follows_window = shared.follow_window.load(Ordering::Relaxed) && shared.can_follow();
     let is_minimised = unsafe { IsIconic(window) }.as_bool();
     let is_filling = FULL_SCREEN.get().is_some() || unsafe { IsZoomed(window) }.as_bool();
     if is_minimised || is_filling || IN_USERS_HAND.get() {
@@ -621,12 +628,12 @@ fn follow_machine(window: HWND, shared: &Shared) {
     FITTED_SIZE.set(screen);
     // The machine is about to be asked for another size, so this one is out of date.
     if !follows_window || client_size(window) == KNOWN_SIZE.get() {
-        fit_window(window, screen);
+        fit_window(window, shared, screen);
     }
 }
 
 /// Makes the window as large as `screen`, or as close to it as the monitor allows.
-fn fit_window(window: HWND, screen: (u32, u32)) {
+fn fit_window(window: HWND, shared: &Shared, screen: (u32, u32)) {
     let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
     let (mut frame, mut place) = (RECT::default(), RECT::default());
     unsafe {
@@ -644,6 +651,7 @@ fn fit_window(window: HWND, screen: (u32, u32)) {
         let _ = SetWindowPos(window, None, x, y, width, height, flags);
     }
     // The machine need not follow this change.
+    want_screen(shared, None);
     KNOWN_SIZE.set(client_size(window));
 }
 
@@ -680,11 +688,14 @@ fn bar_state() -> machine_bar::State {
         is_paused: shared.is_paused(),
         usb: Some(usb_menu::state(&config, shared.usb_port.get())),
         full_screen: FULL_SCREEN.get().is_some(),
-        can_follow: config.graphics == Graphics::Virtio,
+        can_follow: shared.can_follow(),
+        can_unplug: config.graphics == Graphics::Virtio,
         stretches: STRETCH.get(),
         grabs_keys: GRAB_KEYS.get(),
         tools: shared.tools.get().filter(|_| shared.tray.is_some()).map(Tools::is_running),
         shares_clipboard: config.share_clipboard,
+        shared_folder: config.share().map(|share| share.name()),
+        needs_newer_tools: shared.tools.get().is_some_and(|tools| !tools.can_share()),
         copies_files: shared.tools.get().is_some_and(|tools| tools.files_progress().is_some()),
         is_unplugged: !shared.is_plugged.load(Ordering::Relaxed),
         follows_window: shared.follow_window.load(Ordering::Relaxed),
@@ -700,10 +711,12 @@ fn act(action: Action) {
     let name = androids::title(&shared.folder);
     let result = match action {
         Action::None => Ok(()),
-        Action::Settings => {
+        Action::Settings | Action::SharedFolder => {
+            let is_about_folder = matches!(action, Action::SharedFolder);
+            let section = if is_about_folder { Section::Sharing } else { Section::General };
             let disk = machines::disk_usage(&shared.folder);
             let subject = Subject::Existing { folder: shared.folder.clone(), disk, running: true };
-            let opened = machine_settings::open(window, subject, Section::General, |_| ());
+            let opened = machine_settings::open(window, subject, section, |_| ());
             opened.map_err(|e| format!("The settings cannot be shown: {e}"))
         }
         Action::Manager => manager::start_program(&["--machines".as_ref()])
@@ -751,6 +764,7 @@ fn act(action: Action) {
         }
         Action::Follow => {
             let follow = !shared.follow_window.fetch_xor(true, Ordering::Relaxed);
+            want_screen(&shared, None);
             plan_resize(window, &shared);
             change_config(&shared, |config| config.follow_window = follow)
         }
@@ -1180,6 +1194,14 @@ fn plan_resize(window: HWND, shared: &Shared) {
     }
 }
 
+/// Tells AetherVM Tools, for graphics cards that cannot ask for a size themselves. It may start
+/// later.
+fn want_screen(shared: &Shared, size: Option<(u32, u32)>) {
+    if let Some(tools) = shared.tools.get().filter(|_| shared.announce.get().is_none()) {
+        tools.want_screen(size.map(|size| (size.0 as u16, size.1 as u16)));
+    }
+}
+
 fn resize_machine(window: HWND, shared: &Shared) {
     let _ = unsafe { KillTimer(window, RESIZE_TIMER) };
     let size = client_size(window);
@@ -1190,6 +1212,7 @@ fn resize_machine(window: HWND, shared: &Shared) {
     if let Some(announce) = shared.announce.get() {
         announce();
     }
+    want_screen(shared, Some(screen_for(size)));
 }
 
 /// How large the picture of a machine's screen is in a space.
@@ -1316,6 +1339,10 @@ extern "system" fn screen_proc(window: HWND, message: u32, w: WPARAM, l: LPARAM)
             WM_NEW_DISC => use_new_disc(window, &shared),
             WM_USB => show_usb_events(window, &shared),
             WM_NEW_NETWORK => use_new_network(window, &shared),
+            WM_NEW_SHARE => match shared.tools.get() {
+                Some(tools) => tools.share_folder(Config::load(&shared.folder).share()),
+                None => tell(window, &shared, "A shared folder needs a start with the firmware or BIOS"),
+            },
             // Unless another disc is in the drive already. Its settings are not worth a message.
             WM_DISC_EJECTED if shared.tray.as_ref().is_some_and(|tray| tray.disc().is_none()) => {
                 let _ = change_config(&shared, |config| config.disc = None);

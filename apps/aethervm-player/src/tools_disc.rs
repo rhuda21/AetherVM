@@ -73,7 +73,10 @@ fn build(files: &[(&str, &[u8])]) -> Vec<u8> {
     about.extend([PATHS as u32, 0].map(u32::to_le_bytes).concat());
     about.extend([PATHS_REVERSED as u32, 0].map(u32::to_be_bytes).concat());
     about.extend(record(HERE, ROOT, SECTOR, true));
-    about.extend([b' '; 4 * 128 + 3 * 37]); // Who made it
+    // Windows takes two discs for the same one if these descriptions are equal.
+    let mark = image.iter().fold(0u32, |mark, &byte| mark.wrapping_mul(31).wrapping_add(byte as u32));
+    about.extend(format!("{mark:<128}").as_bytes());
+    about.extend([b' '; 3 * 128 + 3 * 37]); // Who made it
     (0..4).for_each(|_| about.extend(b"0000000000000000\0")); // No times
     about.push(1);
 

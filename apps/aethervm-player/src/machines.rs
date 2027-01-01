@@ -14,6 +14,7 @@ use crate::machine_screen::Screen;
 use crate::manager::start_with_output;
 use aethervm_core::boot::load_linux_bzimage;
 use aethervm_core::devices::cd_drive::CdDrive;
+use aethervm_core::devices::tools::SharedFolder;
 use aethervm_core::{BootDevice, Exit, Link, NetworkCard, SvgaLevel, UsbId, UsbVersion, VirtualMachine};
 use std::env;
 use std::error::Error;
@@ -273,6 +274,10 @@ pub struct Config {
     pub grab_keys: bool,
     /// Whether AetherVM Tools may share copied text
     pub share_clipboard: bool,
+    /// A folder of this computer that Windows gets as a network drive, through AetherVM Tools
+    pub shared_folder: Option<PathBuf>,
+    /// Whether the machine can only read what is in it
+    pub shared_read_only: bool,
     /// Whether there can be virtual machines inside
     pub nested: bool,
     /// The image of the CD or DVD in the drive
@@ -310,6 +315,8 @@ impl Default for Config {
             stretch: true,
             grab_keys: true,
             share_clipboard: true,
+            shared_folder: None,
+            shared_read_only: false,
             nested: false,
             at_start: AtStart::Window,
             disc: None,
@@ -406,6 +413,8 @@ impl Config {
                 "at_start" => config.at_start = named(&AT_START, value).unwrap_or(config.at_start),
                 "stretch" => config.stretch = value != "off",
                 "grab_keys" => config.grab_keys = value != "off",
+                "shared_folder" => config.shared_folder = (!value.is_empty()).then(|| value.into()),
+                "shared_read_only" => config.shared_read_only = value == "on",
                 "nested" => config.nested = value == "on",
                 "share_clipboard" => config.share_clipboard = value != "off",
                 "disc" => config.disc = (!value.is_empty()).then(|| value.into()),
@@ -433,6 +442,12 @@ impl Config {
             adapter.card = card.unwrap_or(usual);
         }
         config
+    }
+
+    /// What AetherVM Tools should share.
+    pub fn share(&self) -> Option<SharedFolder> {
+        let read_only = self.shared_read_only;
+        self.shared_folder.clone().map(|folder| SharedFolder { folder, read_only })
     }
 
     /// Whether any adapter leads somewhere.
@@ -482,12 +497,15 @@ impl Config {
             SvgaLevel::SharedMemory => "newer_vmware = on\n",
             SvgaLevel::DirectX11 => "newer_vmware = directx\n",
         };
+        let shared = self.shared_folder.as_ref().map(|it| it.display().to_string()).unwrap_or_default();
+        let read_only = if self.shared_read_only { "on" } else { "off" };
         let usb_device = self.usb_device.map(|id| format!("usb_device = {id}\n")).unwrap_or_default();
         format!(
             "start = {start}\nboot_order = {order}\ncores = {cores}\nmemory_mb = {memory_mb}\n\
              disk = {has_disk}\ndisk_gb = {disk_gb}\ndisk_type = {disk_type}\ngraphics = {graphics}\n\
              screen = {width}x{height}\nfollow_window = {follow}\ncustom = {custom}\nstretch = {stretch}\ngrab_keys = {grab_keys}\nshare_clipboard = {share_clipboard}\nnested = {nested}\nat_start = {at_start}\ndisc = {disc}\n\
-             {adapters}sound = {sound}\nusb = {usb}\ngpu = {gpu}\nopengl = {opengl}\n{usb_device}{newer}"
+             {adapters}sound = {sound}\nusb = {usb}\ngpu = {gpu}\nopengl = {opengl}\n\
+             shared_folder = {shared}\nshared_read_only = {read_only}\n{usb_device}{newer}"
         )
     }
 }
@@ -642,13 +660,11 @@ pub fn run(folder: &Path) -> Result<(), Box<dyn Error>> {
     if let Some(disc) = config.disc.as_ref().filter(|_| !has_firmware) {
         crate::attach_disk(&mut vm, disc, true)?;
     }
-    // Only the Virtio graphics card can be told another size.
-    let follows = config.follow_window && config.graphics == Graphics::Virtio;
     let at_start = match config.at_start {
         AtStart::Unplugged if config.graphics != Graphics::Virtio => AtStart::Window,
         at_start => at_start,
     };
-    let screen = Screen::open(config.screen, follows, at_start, folder.into(), tray)?;
+    let screen = Screen::open(config.screen, config.follow_window, at_start, folder.into(), tray)?;
     let input = screen.input();
     let window = screen.handle();
     vm.on_trouble(crash::teller(Guest::Machine, folder, window));
@@ -681,7 +697,10 @@ pub fn run(folder: &Path) -> Result<(), Box<dyn Error>> {
     if has_firmware {
         // Only Windows has a program for it, which never starts without firmware.
         match vm.attach_tools() {
-            Ok(tools) => input.connect_tools(window, tools),
+            Ok(tools) => {
+                tools.share_folder(config.share());
+                input.connect_tools(window, tools);
+            }
             Err(e) => eprintln!("[AetherVM] AetherVM Tools cannot work: {e}"),
         }
     }
@@ -916,6 +935,8 @@ mod tests {
             stretch: false,
             grab_keys: false,
             share_clipboard: false,
+            shared_folder: Some("D:\\Shared = files".into()),
+            shared_read_only: true,
             nested: true,
             at_start: AtStart::Hidden,
             disc: Some("C:\\My discs\\a=b.iso".into()),
