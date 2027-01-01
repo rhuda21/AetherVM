@@ -14,8 +14,8 @@
 #include <winnetwk.h>
 
 #define NAME "AetherVM Tools"
-#define VERSION "1.3"
-#define VERSION_NUMBER 4 // For AetherVM
+#define VERSION "1.4"
+#define VERSION_NUMBER 5 // For AetherVM
 #define CLASS_NAME "AetherVMTools"
 #define FILE_NAME "AetherVMTools.exe"
 #define CURRENT "Software\\Microsoft\\Windows\\CurrentVersion"
@@ -631,6 +631,7 @@ typedef struct {
 // What VMware's driver understands, as its own Tools were seen to use it
 #define START_CHANGE 11 // With an event of this program, which it insists on
 #define END_CHANGE 12
+#define SET_SCREENS 24 // Only the newer driver
 
 static BOOL ask_driver(DriverCall escape, DWORD adapter, DWORD *data, DWORD size) {
     DriverQuestion question = {0};
@@ -640,20 +641,32 @@ static BOOL ask_driver(DriverCall escape, DWORD adapter, DWORD *data, DWORD size
     return escape(&question) >= 0;
 }
 
-static BOOL is_vmware_on_vista(void) {
+typedef enum { OTHER_DRIVER, VISTA_DRIVER, NEW_DRIVER, EITHER_DRIVER } Driver;
+typedef LONG(WINAPI *ToVersion)(OSVERSIONINFOW *);
+
+// Which of VMware's drivers this is. Nobody has looked at the one in Windows 7 yet, which should be
+// like one of the others, nor at the one in Windows 8.
+static Driver find_driver(void) {
     static const char wanted[] = "VMware SVGA 3D";
     DISPLAY_DEVICEA card = {0};
-    DWORD version = GetVersion(), i;
-    // Other versions of Windows get other versions of the driver. The one in Windows 11 refuses the
-    // message with the size.
-    if (LOBYTE(version) != 6 || HIBYTE(version) != 0) return FALSE;
+    OSVERSIONINFOW version = {0};
+    // Unlike GetVersion, this does not call newer versions Windows 8.
+    ToVersion to_version = (ToVersion)GetProcAddress(GetModuleHandleA("ntdll.dll"), "RtlGetVersion");
+    Driver driver = OTHER_DRIVER;
+    DWORD i;
+    version.dwOSVersionInfoSize = sizeof(version);
+    if (!to_version || to_version(&version) < 0) return OTHER_DRIVER;
+    if (version.dwMajorVersion == 6 && version.dwMinorVersion == 0) driver = VISTA_DRIVER;
+    if (version.dwMajorVersion == 6 && version.dwMinorVersion == 1) driver = EITHER_DRIVER;
+    if (version.dwMajorVersion >= 10) driver = NEW_DRIVER;
+    if (driver == OTHER_DRIVER) return OTHER_DRIVER;
     card.cb = sizeof(card);
     for (i = 0; EnumDisplayDevicesA(NULL, i, &card, 0); i++) {
         if (!(card.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE)) continue;
         card.DeviceString[sizeof(wanted) - 1] = 0;
-        return !lstrcmpiA(card.DeviceString, wanted);
+        return lstrcmpiA(card.DeviceString, wanted) ? OTHER_DRIVER : driver;
     }
-    return FALSE;
+    return OTHER_DRIVER;
 }
 
 static DEVMODEA find_mode(DWORD width, DWORD height, DWORD bits);
@@ -663,44 +676,70 @@ static BOOL change_screen(DEVMODEA *mode) {
     return ChangeDisplaySettingsA(mode, 0) == DISP_CHANGE_SUCCESSFUL;
 }
 
+// Tells the driver in Windows Vista the size of the first and only screen.
+static BOOL tell_vista_driver(HMODULE gdi, DWORD adapter, DWORD width, DWORD height) {
+    DriverCall tell = (DriverCall)GetProcAddress(gdi, "D3DKMTInvalidateActiveVidPn");
+    DWORD sizes[6] = {1, 0, 0, 0, 60000, 32}; // 60 Hz in thousandths, and the bits per pixel
+    ScreenMessage message;
+    sizes[2] = width;
+    sizes[3] = height;
+    message.adapter = adapter;
+    message.data = sizes;
+    message.size = sizeof(sizes);
+    return tell && tell(&message) >= 0;
+}
+
+// Tells the driver in Windows 10 and 11 the same. The numbers without a name were always like this.
+static BOOL tell_new_driver(HMODULE gdi, DriverCall escape, DWORD adapter, DWORD width, DWORD height) {
+    DriverCall look_again = (DriverCall)GetProcAddress(gdi, "D3DKMTPollDisplayChildren");
+    DWORD screens[90] = {SET_SCREENS, sizeof(screens) - 8, 2, 2, 1}, poll[2] = {0, 0x11};
+    screens[6] = (DWORD)FindWindowA(CLASS_NAME, NULL);
+    screens[8] = 0x101;
+    screens[15] = screens[16] = screens[17] = screens[18] = 1;
+    screens[19] = width;
+    screens[20] = height;
+    screens[23] = 32; // Bits per pixel
+    screens[24] = 60; // Hz
+    if (!look_again || !ask_driver(escape, adapter, screens, sizeof(screens))) return FALSE;
+    poll[0] = adapter;
+    look_again(poll);
+    return TRUE;
+}
+
 // Has VMware's driver know a size that is not in its list, in place of the last one, and changes to
 // it. The driver must have an event meanwhile: Windows crashed once when it had none.
-static BOOL set_new_size(DWORD width, DWORD height, DWORD bits) {
+static BOOL set_size_with(Driver driver, DWORD width, DWORD height, DWORD bits) {
     HMODULE gdi = GetModuleHandleA("gdi32.dll");
-    DriverCall open, escape, tell, close;
+    DriverCall open, escape, close;
     OpenAdapter adapter = {0};
-    DWORD start[6] = {START_CHANGE, 16}, end[2] = {END_CHANGE};
-    // One screen, the first: its size, 60 Hz in thousandths, and the bits per pixel
-    DWORD sizes[6] = {1, 0, 0, 0, 60000, 32};
-    ScreenMessage message;
+    DWORD start[6] = {START_CHANGE, 16}, end[2] = {END_CHANGE}, start_size = sizeof(start);
     HANDLE event;
     BOOL done = FALSE;
-    if (!gdi || !is_vmware_on_vista()) return FALSE;
+    if (!gdi) return FALSE;
     open = (DriverCall)GetProcAddress(gdi, "D3DKMTOpenAdapterFromHdc");
     escape = (DriverCall)GetProcAddress(gdi, "D3DKMTEscape");
-    tell = (DriverCall)GetProcAddress(gdi, "D3DKMTInvalidateActiveVidPn");
     close = (DriverCall)GetProcAddress(gdi, "D3DKMTCloseAdapter");
-    if (!open || !escape || !tell || !close) return FALSE;
+    if (!open || !escape || !close) return FALSE;
     event = CreateEventA(NULL, FALSE, FALSE, NULL);
     if (!event) return FALSE;
     start[2] = (DWORD)event;
+    if (driver == NEW_DRIVER) {
+        start[1] = 8;
+        start_size = 16;
+    }
     adapter.screen = GetDC(NULL);
     if (open(&adapter) >= 0) {
-        if (ask_driver(escape, adapter.adapter, start, sizeof(start))) {
-            sizes[2] = width;
-            sizes[3] = height;
-            message.adapter = adapter.adapter;
-            message.data = sizes;
-            message.size = sizeof(sizes);
-            if (tell(&message) >= 0) {
-                int i;
-                // Windows puts it into its list a moment later.
-                for (i = 0; i < 20 && !done; i++) {
-                    DEVMODEA mode = find_mode(width, height, bits);
-                    done = mode.dmPelsWidth == width && mode.dmPelsHeight == height
-                        && change_screen(&mode);
-                    if (!done) Sleep(50);
-                }
+        if (ask_driver(escape, adapter.adapter, start, start_size)) {
+            BOOL told = driver == NEW_DRIVER
+                ? tell_new_driver(gdi, escape, adapter.adapter, width, height)
+                : tell_vista_driver(gdi, adapter.adapter, width, height);
+            int i;
+            // Windows puts it into its list a moment later.
+            for (i = 0; told && i < 20 && !done; i++) {
+                DEVMODEA mode = find_mode(width, height, bits);
+                done = mode.dmPelsWidth == width && mode.dmPelsHeight == height
+                    && change_screen(&mode);
+                if (!done) Sleep(50);
             }
             ask_driver(escape, adapter.adapter, end, sizeof(end));
         }
@@ -709,6 +748,16 @@ static BOOL set_new_size(DWORD width, DWORD height, DWORD bits) {
     ReleaseDC(NULL, adapter.screen);
     CloseHandle(event);
     return done;
+}
+
+static BOOL set_new_size(DWORD width, DWORD height, DWORD bits) {
+    Driver driver = find_driver();
+    if (driver == OTHER_DRIVER) return FALSE;
+    if (driver != EITHER_DRIVER) return set_size_with(driver, width, height, bits);
+    // The newer driver was seen to refuse the older request without harm. Nobody knows what the older
+    // driver does with the newer request.
+    return set_size_with(VISTA_DRIVER, width, height, bits)
+        || set_size_with(NEW_DRIVER, width, height, bits);
 }
 
 // Finds this size among those that the graphics driver knows, or the largest one below it.

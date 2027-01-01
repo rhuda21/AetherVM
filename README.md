@@ -251,9 +251,10 @@ Every choice can also be made by hand.
   can go on working in the machine meanwhile. The other direction does not work yet. The
   machine's screen follows the size of the window: it takes the largest size that fits and that its
   graphics driver offers, and the window then fits itself to that.
-  In Windows Vista with VMware's graphics driver, it gets exactly the window's size. In other versions of
-  Windows, that needs VMware's own Tools in the machine too, and is untested. AetherVM Tools needs a start
-  with the firmware or BIOS. It is made for Windows 95 and newer, but has only been tested in Windows Vista so far.
+  In Windows Vista, 7, 10 and 11 with VMware's graphics driver, it gets exactly the window's size (tested in
+  Vista and 11). In other versions of Windows, that needs VMware's own Tools in the machine too, and is
+  untested. AetherVM Tools needs a start with the firmware or BIOS. It is made for Windows 95 and newer,
+  but has only been tested in Windows Vista so far, apart from the screen's size.
 - **Shared folder for Windows (new):** choose a folder under Sharing in the machine's settings, and
   AetherVM Tools connects it as a network drive, such as Z:. Both sides see each other's changes. "Read
   only" keeps the machine from changing anything. The machine reaches nothing outside the folder, and
