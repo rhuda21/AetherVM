@@ -3,7 +3,7 @@
 
 use super::ahci;
 use super::cd_drive::{CdDrive, COMMAND_SIZE};
-use super::hard_disk::{Answer, ERROR_ABORTED, HardDisk, Parts};
+use super::hard_disk::{Answer, ERROR_ABORTED, HardDisk, Parts, Start};
 use super::pci::{ConfigSpace, FIXED_PORTS, Msi, PciDevice};
 use crate::memory::GuestMemory;
 use std::ops::Range;
@@ -71,6 +71,8 @@ enum Phase {
     Packet { command: Vec<u8>, uses_master: bool },
     /// The controller should move the data of a command.
     Master(Moving),
+    /// The disk is at a command, and moves its data itself if it has any.
+    Working { uses_master: bool },
 }
 
 enum Moving {
@@ -131,6 +133,9 @@ impl Channel {
 
     fn reset(&mut self) {
         self.phase = Phase::Idle;
+        if let Some(Unit::Disk(disk)) = &mut self.unit {
+            disk.abandon();
+        }
         self.interrupts = false;
         (self.error, self.status) = (1, READY);
         self.registers = Registers::default();
@@ -281,9 +286,8 @@ impl Channel {
                 if piece == 0 {
                     return self.fail(ERROR_ABORTED);
                 }
-                let mut data = vec![0; size];
-                match disk.read(first, &mut data) {
-                    Ok(()) => self.offer(data, piece, false),
+                match disk.read(first, size) {
+                    Ok(data) => self.offer(data, piece, false),
                     Err(error) => self.fail(error),
                 }
             }
@@ -305,7 +309,7 @@ impl Channel {
                 self.status = READY | WANTS_DATA;
             }
             0xEC => {
-                let identity = self.identity(mem);
+                let identity = self.identity();
                 self.offer(identity, SECTOR, false);
             }
             0x91 => {
@@ -325,8 +329,9 @@ impl Channel {
                 self.finish();
                 self.error = 1; // The test was passed.
             }
-            _ => match disk.execute(&frame, &Vec::new(), mem) {
-                Ok(answer) => {
+            _ => match disk.start(&frame, &Vec::new(), mem) {
+                Ok(Start::Running) => self.work(false),
+                Ok(Start::Done(answer)) => {
                     self.finish();
                     if let (Answer::Done(count), 0xE5 | 0x98) = (answer, command) {
                         self.registers.count[0] = count;
@@ -391,15 +396,10 @@ impl Channel {
     }
 
     /// What the disk says about itself, with the differences from one for SATA.
-    fn identity(&mut self, mem: &GuestMemory) -> Vec<u8> {
-        const IDENTIFY: u8 = 0xEC;
-        let mut frame = [0; 20];
-        frame[2] = IDENTIFY;
-        let Some(Unit::Disk(disk)) = &mut self.unit else { return Vec::new() };
+    fn identity(&self) -> Vec<u8> {
+        let Some(Unit::Disk(disk)) = &self.unit else { return Vec::new() };
         let (cylinders, heads, track) = disk.geometry();
-        let Ok(Answer::Data(mut words)) = disk.execute(&frame, &Vec::new(), mem) else {
-            return Vec::new();
-        };
+        let mut words = disk.identity();
         let old_size = cylinders as u32 * heads as u32 * track as u32;
         let changes = [
             (1, cylinders),
@@ -475,7 +475,7 @@ impl Channel {
                     if data.len() == *size {
                         let (first, data) = (*first, std::mem::take(data));
                         let Some(Unit::Disk(disk)) = &mut self.unit else { return };
-                        match disk.write(first, &data) {
+                        match disk.write(first, data) {
                             Ok(()) => self.finish(),
                             Err(error) => self.fail(error),
                         }
@@ -530,7 +530,11 @@ impl Channel {
         let parts = read_parts(self.master_list, mem);
         let result = match (&mut self.unit, moving) {
             (Some(Unit::Disk(disk)), Moving::Disk(frame)) => {
-                disk.execute(&frame, &parts, mem).map(|_| ())
+                match disk.start(&frame, &parts, mem) {
+                    Ok(Start::Running) => return self.work(true),
+                    Ok(Start::Done(_)) => Ok(()),
+                    Err(error) => Err(error),
+                }
             }
             (_, Moving::Drive(data)) => {
                 let moved = ahci::write_parts(&parts, &data, mem) as usize;
@@ -538,6 +542,28 @@ impl Channel {
             }
             _ => Err(ERROR_ABORTED),
         };
+        self.end_moving(result);
+    }
+
+    /// Waits for the disk.
+    fn work(&mut self, uses_master: bool) {
+        self.phase = Phase::Working { uses_master };
+        self.status = READY | BUSY;
+    }
+
+    /// Ends the disk's command if it is done.
+    fn poll(&mut self, mem: &GuestMemory) {
+        let Some(Unit::Disk(disk)) = &mut self.unit else { return };
+        let Some(result) = disk.finish(mem) else { return };
+        match (&self.phase, result) {
+            (Phase::Working { uses_master: true }, result) => self.end_moving(result.map(|_| ())),
+            (Phase::Working { .. }, Ok(_)) => self.finish(),
+            (Phase::Working { .. }, Err(error)) => self.fail(error),
+            _ => {}
+        }
+    }
+
+    fn end_moving(&mut self, result: Result<(), u8>) {
         self.master_status &= !MASTER_ACTIVE;
         match result {
             Ok(()) => self.finish(),
@@ -658,7 +684,10 @@ impl PciDevice for Ide {
 
     fn write(&mut self, _offset: u32, _size: u8, _val: u64, _mem: &GuestMemory) {}
 
-    fn poll(&mut self, _mem: &GuestMemory) {}
+    fn poll(&mut self, mem: &GuestMemory) {
+        self.channels.iter_mut().for_each(|channel| channel.poll(mem));
+        self.update_lines();
+    }
 
     fn take_msi(&mut self) -> Option<Msi> {
         None
@@ -759,7 +788,7 @@ mod tests {
         let sectors = |size: usize| (0..64).flat_map(|i| vec![i as u8; size]).collect::<Vec<_>>();
         std::fs::write(&images[0], sectors(512)).unwrap();
         std::fs::write(&images[1], sectors(2048)).unwrap();
-        let disk = Unit::Disk(HardDisk::open(&images[0]).unwrap());
+        let disk = Unit::Disk(HardDisk::open(&images[0], || {}).unwrap());
         let drive = Unit::Drive(CdDrive::new(Some(&images[1])).unwrap());
         (Ide::new([Some(disk), Some(drive)]), GuestMemory::for_tests(0x10000), images)
     }
@@ -817,6 +846,11 @@ mod tests {
             }
             assert_eq!(ide.read_port(master + 2, 1) & 4, 0);
             ide.write_port(master, 1, 9, &mem);
+            while ide.read_port(master + 2, 1) & 1 != 0 {
+                assert_eq!(ide.read_port(first + STATUS, 1) & 0x80, 0x80);
+                std::thread::yield_now();
+                ide.poll(&mem);
+            }
             assert_eq!(ide.read_port(master + 2, 1), 4);
             assert!(ide.old_lines()[(master / 8) as usize].1);
             assert_eq!(ide.read_port(first + STATUS, 1), 0x50);
@@ -825,6 +859,21 @@ mod tests {
             let last = if first == FIRST { 0x0606_0606 } else { 0x0303_0303 };
             assert_eq!((mem.read_u32(0x41FC), mem.read_u32(0x65FC)), (0x0303_0303, last));
         }
+        // What the system gives up is never announced, but the next command is.
+        ide.write_port(4, 4, 0x1000, &mem);
+        ide.write_port(0, 1, 0, &mem);
+        command(&mut ide, FIRST, [0, 4, 3, 0, 0, 0xE0, 0xC8], &mem);
+        ide.write_port(0, 1, 9, &mem);
+        ide.write_port(FIRST + CONTROL, 1, RESET as u32, &mem);
+        ide.write_port(FIRST + CONTROL, 1, 0, &mem);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        ide.poll(&mem);
+        assert_eq!((ide.read_port(FIRST + STATUS, 1), ide.old_lines()[0].1), (0x50, false));
+        command(&mut ide, FIRST, [0, 0, 0, 0, 0, 0xE0, 0xE7], &mem);
+        while !ide.old_lines()[0].1 {
+            ide.poll(&mem);
+        }
+        assert_eq!(ide.read_port(FIRST + STATUS, 1), 0x50);
         drop(ide);
         images.iter().for_each(|image| std::fs::remove_file(image).unwrap());
     }

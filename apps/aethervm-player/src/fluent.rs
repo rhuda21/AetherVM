@@ -362,7 +362,16 @@ impl Canvas {
             pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: alpha },
             ..Default::default()
         };
-        let place = D2D1_HWND_RENDER_TARGET_PROPERTIES { hwnd: window, ..Default::default() };
+        let place = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+            hwnd: window,
+            // What is animated over the machine's screen must not hold up its keyboard and mouse.
+            presentOptions: if transparent {
+                D2D1_PRESENT_OPTIONS_IMMEDIATELY
+            } else {
+                D2D1_PRESENT_OPTIONS_NONE
+            },
+            ..Default::default()
+        };
         Tools::with(|tools| unsafe {
             let target = tools.factory.CreateHwndRenderTarget(&properties, &place)?;
             // The usual smoothing with coloured edges needs to know the background.

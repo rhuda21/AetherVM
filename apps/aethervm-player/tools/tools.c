@@ -393,7 +393,10 @@ static int run(void) {
     known = clipboard_number(); // What was copied before is not for the host.
     SetTimer(window, 1, 250, NULL);
     thread = CreateThread(NULL, 0, receive_files, NULL, 0, &thread_id);
-    if (thread) CloseHandle(thread);
+    if (thread) {
+        SetThreadPriority(thread, THREAD_PRIORITY_BELOW_NORMAL); // The user's programs come first.
+        CloseHandle(thread);
+    }
     while (GetMessageA(&message, NULL, 0, 0) > 0) DispatchMessageA(&message);
     return 0;
 }

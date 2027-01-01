@@ -6,6 +6,7 @@ use crate::crash;
 use crate::dialog;
 use crate::androids;
 use crate::controls;
+use crate::copy_card;
 use crate::cover::{self, Cover};
 use crate::file_dialog;
 use crate::fluent;
@@ -91,7 +92,7 @@ const RESIZE_TIME: u32 = 250;
 const NOTICE_TIMER: usize = 2;
 /// Shows how far the files are.
 const FILES_TIMER: usize = 3;
-const FILES_TIME: u32 = 300;
+const FILES_TIME: u32 = 100;
 /// How long to tell that something was done, in ms.
 const NOTICE_TIME: u32 = 4000;
 
@@ -476,6 +477,7 @@ fn create(shared: Arc<Shared>, visible: bool) -> Result<HWND> {
         SetPropW(window, FOLDER_PROPERTY, androids::mark(&shared.folder))?;
         BAR.set(machine_bar::create(window, bar_state, act)?);
         cover::create(window)?;
+        copy_card::create(window, stop_files)?;
         place_bar(window);
         KNOWN_SIZE.set(client_size(window));
         FITTED_SIZE.set(shared.size());
@@ -803,8 +805,7 @@ fn act(action: Action) {
             result
         }
         Action::StopFiles => {
-            shared.tools.get().iter().for_each(|tools| tools.stop_files());
-            tell(window, &shared, "Copying was stopped. Files that were complete stay in the machine");
+            stop_files(window);
             Ok(())
         }
         Action::Usb(id) => switch_usb(window, &shared, &name, id),
@@ -927,31 +928,39 @@ fn send_files(window: HWND, shared: &Shared, files: Vec<PathBuf>) {
     }
 }
 
+fn stop_files(window: HWND) {
+    let tools = SHARED.with_borrow(|shared| shared.as_ref().and_then(|it| it.tools.get().cloned()));
+    if let Some(tools) = tools.filter(|tools| tools.files_progress().is_some()) {
+        tools.stop_files();
+        let _ = unsafe { KillTimer(window, FILES_TIMER) };
+        copy_card::show_stopped();
+    }
+}
+
 /// Shows how far the files are, until they have all arrived.
 fn show_files(window: HWND, shared: &Shared) {
     let Some(tools) = shared.tools.get() else { return };
-    let Some((sent, total)) = tools.files_progress() else {
+    let Some(progress) = tools.files_progress() else {
         let _ = unsafe { KillTimer(window, FILES_TIMER) };
         return;
     };
-    if !tools.is_running() {
+    if tools.is_lost() {
         tools.stop_files();
         let _ = unsafe { KillTimer(window, FILES_TIMER) };
-        show_state(window, shared);
+        copy_card::hide();
         let text = "The files were not copied completely: AetherVM Tools no longer answers.";
         return dialog::show_error(window, text);
     }
-    let percent = (sent * 100).checked_div(total).unwrap_or(0);
-    tell(window, shared, &format!("Copying files to the machine: {percent} %"));
+    copy_card::show(progress, shared.is_paused());
     unsafe { SetTimer(window, FILES_TIMER, FILES_TIME, None) };
 }
 
 fn show_files_result(window: HWND, shared: &Shared) {
     let result = shared.files_result.lock().unwrap().take();
     match result {
-        Some(Ok(())) => tell(window, shared, "The files are on the machine's desktop"),
+        Some(Ok(())) => copy_card::show_complete(),
         Some(Err(e)) => {
-            show_state(window, shared);
+            copy_card::hide();
             let text = format!("The files were not copied completely. {e}");
             dialog::show_error(window, &text);
         }
@@ -1356,6 +1365,7 @@ extern "system" fn screen_proc(window: HWND, message: u32, w: WPARAM, l: LPARAM)
                         key_grabber::stop();
                         LEFT.set(Some(Instant::now()));
                     }
+                    WM_WINDOWPOSCHANGED => copy_card::place(),
                     _ => {}
                 }
                 if message == WM_MOUSEMOVE {

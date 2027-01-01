@@ -13,10 +13,10 @@ const PIECE_SIZE: usize = 256 << 10;
 /// How many pieces wait for the machine
 const WAITING: usize = 8;
 
-/// What the thread sends, in this order: the size of everything, then for each folder or file its
+/// What the thread sends, in this order: how much there is, then for each folder or file its
 /// description, and after that a file's data and the end of it.
 enum Piece {
-    Total(u64),
+    Total { size: u64, count: u32 },
     Entry { name: String, header: Vec<u8> },
     Data(Vec<u8>),
     EndOfFile,
@@ -46,8 +46,20 @@ pub struct Sending {
     /// Whether `data` describes a folder or file
     has_header: bool,
     at_end: bool,
-    pub total: u64,
+    pub progress: FilesProgress,
+}
+
+/// How far the files are
+#[derive(Clone, Default)]
+pub struct FilesProgress {
+    /// The folder or file that is being copied, or the last one
+    pub name: String,
+    /// In bytes
     pub sent: u64,
+    pub total: u64,
+    /// The number of complete files, without folders
+    pub done: u32,
+    pub count: u32,
 }
 
 impl Sending {
@@ -67,8 +79,7 @@ impl Sending {
             current: None,
             has_header: false,
             at_end: false,
-            total: 0,
-            sent: 0,
+            progress: FilesProgress::default(),
         })
     }
 
@@ -79,9 +90,13 @@ impl Sending {
         }
         while !self.has_header {
             match self.pieces.try_recv() {
-                Ok(Piece::Total(total)) => self.total = total,
+                Ok(Piece::Total { size, count }) => {
+                    (self.progress.total, self.progress.count) = (size, count);
+                }
                 Ok(Piece::Entry { name, header }) => {
                     (self.data, self.at, self.has_header) = (header, 0, true);
+                    let short = name.rsplit('\\').next().unwrap_or(&name);
+                    self.progress.name = short.into();
                     self.current = Some(name);
                 }
                 Ok(Piece::End) => return Next::End,
@@ -121,7 +136,7 @@ impl Sending {
             (self.data, self.at, self.at_end) = (Vec::new(), 0, false);
         } else {
             self.at += size;
-            self.sent += size as u64;
+            self.progress.sent += size as u64;
         }
     }
 
@@ -132,7 +147,11 @@ impl Sending {
                 let reason = io::Error::from_raw_os_error(error as i32);
                 Err(format!("\"{name}\" cannot be saved in the machine: {reason}"))
             }
-            _ => Ok(()),
+            Some(_) => {
+                self.progress.done += u32::from(self.at_end);
+                Ok(())
+            }
+            None => Ok(()),
         }
     }
 }
@@ -153,7 +172,8 @@ fn read_all(paths: &[PathBuf], sender: &SyncSender<Piece>) -> Result<(), String>
     }
     // Sending only fails if the user has stopped it.
     let send = |piece| sender.send(piece).map_err(|_| String::new());
-    send(Piece::Total(total))?;
+    let count = found.iter().filter(|found| !found.is_folder).count() as u32;
+    send(Piece::Total { size: total, count })?;
     for Found { path, name, is_folder } in found {
         let explain = |e| unreadable(&path, e);
         let file = if is_folder { None } else { Some(File::open(&path).map_err(explain)?) };

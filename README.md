@@ -237,8 +237,8 @@ Every choice can also be made by hand.
   "Insert AetherVM Tools" in the Devices menu, then open the disc in the machine and confirm. Text goes
   to the machine when you click into its window, and comes back when you copy something there. "Share
   copied text" in the Devices menu turns it off. Files and folders that you drag into the window are put
-  on the machine's desktop, and "Stop copying files" ends that early. The other direction does not work
-  yet. AetherVM Tools needs a start with the firmware or BIOS. It is made
+  on the machine's desktop. A small card in the corner shows how far that is and can stop it, and you
+  can go on working in the machine meanwhile. The other direction does not work yet. AetherVM Tools needs a start with the firmware or BIOS. It is made
   for Windows 95 and newer, but has only been tested in Windows Vista so far.
 - **Nested virtualisation (new):** a switch under System lets the machine run virtual machines itself. It
   is off by default. It needs a processor and a Windows that allow it, and has only been tested with a

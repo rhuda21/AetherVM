@@ -7,6 +7,7 @@ mod apk;
 mod avb;
 mod clipboard;
 mod controls;
+mod copy_card;
 mod cover;
 mod crash;
 mod cuttlefish;

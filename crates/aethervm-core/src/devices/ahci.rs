@@ -2,7 +2,7 @@
 //! the small programs on a disc that start it.
 
 use super::cd_drive::{CdDrive, COMMAND_SIZE};
-use super::hard_disk::{write_text, Answer, HardDisk, Parts, ERROR_ABORTED};
+use super::hard_disk::{write_text, Answer, HardDisk, Parts, Start, ERROR_ABORTED};
 use super::pci::{ConfigSpace, Msi, PciDevice};
 use crate::memory::GuestMemory;
 
@@ -56,6 +56,7 @@ const FAILED: u32 = 1 << 30;
 
 const STATUS_READY: u8 = 0x50;
 const STATUS_ERROR: u8 = 0x01;
+const STATUS_BUSY: u8 = 0x80;
 
 pub struct Ahci {
     config: ConfigSpace,
@@ -79,19 +80,19 @@ impl Unit {
         }
     }
 
-    /// Carries out a command. Fails with the value for the error register.
-    fn execute(
+    /// Begins a command. Fails with the value for the error register.
+    fn start(
         &mut self,
         command: &[u8; 20],
         packet: &[u8; COMMAND_SIZE],
         parts: &Parts,
         mem: &GuestMemory,
-    ) -> Result<Answer, u8> {
+    ) -> Result<Start, u8> {
         let drive = match self {
-            Self::Disk(disk) => return disk.execute(command, parts, mem),
+            Self::Disk(disk) => return disk.start(command, parts, mem),
             Self::Drive(drive) => drive,
         };
-        match command[2] {
+        let answer = match command[2] {
             0xA0 => {
                 let result = drive.execute(packet).map(Answer::Data);
                 result.map_err(|sense| sense.key << 4 | ERROR_ABORTED)
@@ -99,7 +100,8 @@ impl Unit {
             0xA1 => Ok(Answer::Data(identity())),
             0xEF | 0x08 | 0xE0..=0xE3 => Ok(Answer::Done(0)), // Settings, reset, sleeping
             _ => Err(ERROR_ABORTED),
-        }
+        };
+        answer.map(Start::Done)
     }
 }
 
@@ -123,6 +125,8 @@ struct Registers {
     slot: u32,
     /// After a failure the port waits until the system has stopped and started it.
     has_failed: bool,
+    /// The disk is at the command in `slot`.
+    is_working: bool,
 }
 
 impl Default for Registers {
@@ -138,6 +142,7 @@ impl Default for Registers {
             issued: 0,
             slot: 0,
             has_failed: false,
+            is_working: false,
         }
     }
 }
@@ -152,6 +157,7 @@ impl Ahci {
         config.set_writable(0x24, &(!(WINDOW_SIZE - 1)).to_le_bytes());
         config.set(0x34, &[MSI_CAP as u8]);
         config.set_writable(0x3C, &[0xFF]);
+        config.set(0x3D, &[1]); // Interrupt line A, for systems like Windows Vista that do not use MSI
         config.add_msi(MSI_CAP, 0);
         let ports = units.into_iter().map(|unit| Port { unit, registers: Registers::default() });
         Self {
@@ -185,20 +191,50 @@ impl Ahci {
             CONTROL if val & CONTROL_RESET != 0 => {
                 self.control = CONTROL_AHCI;
                 self.interrupt_status = 0;
-                self.ports.iter_mut().for_each(|port| port.registers = Registers::default());
+                self.ports.iter_mut().for_each(Port::reset);
             }
             CONTROL => self.control = CONTROL_AHCI | val & CONTROL_INTERRUPTS,
-            INTERRUPT_STATUS => self.interrupt_status &= !val,
+            INTERRUPT_STATUS => {
+                self.interrupt_status &= !val;
+                // A command may have ended after the system looked at the port.
+                for index in 0..self.ports.len() {
+                    if self.ports[index].has_news() {
+                        self.interrupt(index as u32);
+                    }
+                }
+            }
             PORT.. => {
                 let index = (register - PORT) / PORT_SIZE;
                 let Some(port) = self.ports.get_mut(index as usize) else { return };
                 if port.write(register % PORT_SIZE, val, mem) {
-                    self.interrupt_status |= 1 << index;
-                    self.has_interrupt |= self.control & CONTROL_INTERRUPTS != 0;
+                    self.interrupt(index);
                 }
+                self.poll_port(index, mem);
             }
             _ => {}
         }
+    }
+
+    /// Whether interrupts reach the system.
+    fn is_heard(&self) -> bool {
+        const LINE_OFF: u16 = 1 << 10;
+        let has_line = self.config.read_u16(0x04) & LINE_OFF == 0;
+        self.control & CONTROL_INTERRUPTS != 0 && (has_line || self.config.msi(MSI_CAP).is_some())
+    }
+
+    /// Ends the port's command if the disk is done with it. Windows Vista first looks which commands
+    /// have ended and then clears the news, and would miss one that ends in between. So each waits
+    /// until the system has cleared the news before it.
+    fn poll_port(&mut self, index: u32, mem: &GuestMemory) {
+        let must_wait = self.is_heard() && self.ports[index as usize].has_news();
+        if !must_wait && self.ports[index as usize].poll(mem) {
+            self.interrupt(index);
+        }
+    }
+
+    fn interrupt(&mut self, port: u32) {
+        self.interrupt_status |= 1 << port;
+        self.has_interrupt |= self.control & CONTROL_INTERRUPTS != 0;
     }
 }
 
@@ -224,9 +260,13 @@ impl Port {
             SIGNATURE => self.unit.signature(),
             LINK_STATUS if port.link_control & 0xF == 0 => LINK_UP,
             LINK_CONTROL => port.link_control,
-            ISSUE => port.issued, // Each is finished at once, so these failed or came after that.
+            ISSUE => port.issued,
             _ => 0,
         }
+    }
+
+    fn has_news(&self) -> bool {
+        self.registers.status & self.registers.enable != 0
     }
 
     /// Returns whether there is something the system wants to be interrupted for.
@@ -240,11 +280,15 @@ impl Port {
             RECEIVED => port.received = low(port.received, val & !0xFF),
             RECEIVED_HIGH => port.received = high(port.received, val),
             PORT_STATUS => port.status &= !val,
-            PORT_ENABLE => port.enable = val,
+            PORT_ENABLE => {
+                port.enable = val;
+                return self.has_news();
+            }
             PORT_COMMAND => {
                 port.command = val & COMMAND_KEPT;
                 if val & COMMAND_START == 0 {
                     (port.issued, port.slot, port.has_failed) = (0, 0, false);
+                    self.abandon();
                 }
             }
             LINK_CONTROL => {
@@ -255,17 +299,7 @@ impl Port {
             }
             ISSUE if port.command & COMMAND_START != 0 => {
                 port.issued |= val;
-                let mut events = 0;
-                while self.registers.issued != 0 && !self.registers.has_failed {
-                    self.registers.slot = self.registers.issued.trailing_zeros();
-                    events |= self.run(self.registers.slot, mem);
-                    if events & FAILED != 0 {
-                        self.registers.has_failed = true;
-                    } else {
-                        self.registers.issued &= !(1 << self.registers.slot);
-                    }
-                }
-                self.registers.status |= events;
+                let events = self.go_on(mem);
                 return events & self.registers.enable != 0;
             }
             _ => {}
@@ -273,23 +307,98 @@ impl Port {
         false
     }
 
-    /// Carries out the command in a slot of the list, and returns what there is to report.
-    fn run(&mut self, slot: u32, mem: &GuestMemory) -> u32 {
+    fn reset(&mut self) {
+        self.abandon();
+        self.registers = Registers::default();
+    }
+
+    /// Forgets the command that the disk is at.
+    fn abandon(&mut self) {
+        if let (true, Unit::Disk(disk)) = (self.registers.is_working, &mut self.unit) {
+            disk.abandon();
+            self.registers.is_working = false;
+            self.registers.task_file = STATUS_READY as u32;
+        }
+    }
+
+    /// Carries out the commands that wait, until the disk needs time for one. Returns what there is
+    /// to report.
+    fn go_on(&mut self, mem: &GuestMemory) -> u32 {
+        let mut all = 0;
+        while self.registers.issued != 0 && !self.registers.has_failed && !self.registers.is_working {
+            self.registers.slot = self.registers.issued.trailing_zeros();
+            match self.run(self.registers.slot, mem) {
+                Some(events) => all |= self.end(events),
+                None => {
+                    self.registers.is_working = true;
+                    self.registers.task_file = (STATUS_READY | STATUS_BUSY) as u32;
+                }
+            }
+        }
+        all
+    }
+
+    /// Notes that the command in `slot` has ended.
+    fn end(&mut self, events: u32) -> u32 {
+        if events & FAILED != 0 {
+            self.registers.has_failed = true;
+        } else {
+            self.registers.issued &= !(1 << self.registers.slot);
+        }
+        self.registers.status |= events;
+        events
+    }
+
+    /// Ends the disk's command if it is done, and goes on. Returns whether there is something the
+    /// system wants to be interrupted for.
+    fn poll(&mut self, mem: &GuestMemory) -> bool {
+        let Unit::Disk(disk) = &mut self.unit else { return false };
+        let Some(result) = disk.finish(mem) else { return false };
+        self.registers.is_working = false;
+        let header = self.registers.list + self.registers.slot as u64 * 32;
+        let events = self.report(result, header, &Vec::new(), mem);
+        let events = self.end(events) | self.go_on(mem);
+        events & self.registers.enable != 0
+    }
+
+    /// Carries out the command in a slot of the list, and returns what there is to report, or
+    /// nothing if the disk is still at it.
+    fn run(&mut self, slot: u32, mem: &GuestMemory) -> Option<u32> {
         let header = self.registers.list + slot as u64 * 32;
         let Some((command, packet, parts)) = read_command(header, mem) else {
             eprintln!("[AetherVM] A command for a SATA drive is not in memory.");
-            return FAILED;
+            return Some(FAILED);
         };
         const IS_COMMAND: u8 = 0x80;
         if command[1] & IS_COMMAND == 0 {
             // Only used to reset the drive, which then introduces itself.
-            return self.finish(mem, 1, 0, None);
+            return Some(self.finish(mem, 1, 0, None));
         }
-        let result = self.unit.execute(&command, &packet, &parts, mem);
-        let moved = |count: u32| mem.write_u32(header as usize + 4, count);
+        let result = match self.unit.start(&command, &packet, &parts, mem) {
+            Ok(Start::Running) => return None,
+            Ok(Start::Done(answer)) => Ok(answer),
+            Err(error) => Err(error),
+        };
+        Some(self.report(result, header, &parts, mem))
+    }
+
+    /// Tells the system how a command went, whose header is there.
+    fn report(
+        &mut self,
+        result: Result<Answer, u8>,
+        header: u64,
+        parts: &Parts,
+        mem: &GuestMemory,
+    ) -> u32 {
+        // The system may have moved the list since the command began.
+        let moved = |count: u32| {
+            if mem.contains(header, 32) {
+                mem.write_u32(header as usize + 4, count);
+            }
+        };
         match result {
             Ok(Answer::Data(data)) => {
-                let count = write_parts(&parts, &data, mem);
+                let count = write_parts(parts, &data, mem);
                 moved(count);
                 let events = if data.is_empty() { 0 } else { self.send_data_setup(mem, count) };
                 events | self.finish(mem, 0, 0, Some(0))
@@ -444,10 +553,18 @@ impl PciDevice for Ahci {
         }
     }
 
-    fn poll(&mut self, _mem: &GuestMemory) {}
+    fn poll(&mut self, mem: &GuestMemory) {
+        for index in 0..self.ports.len() {
+            self.poll_port(index as u32, mem);
+        }
+    }
 
     fn take_msi(&mut self) -> Option<Msi> {
         std::mem::take(&mut self.has_interrupt).then(|| self.config.msi(MSI_CAP)).flatten()
+    }
+
+    fn pulls_line(&self) -> bool {
+        self.interrupt_status != 0 && self.is_heard() && self.config.msi(MSI_CAP).is_none()
     }
 }
 
@@ -479,7 +596,12 @@ mod tests {
         set(PORT + ISSUE, 2);
         assert_eq!((mem.read_u32(0x1024), mem.read_u32(0x51FC)), (2048, 0x0707_0707));
         assert_eq!((mem.read_u32(0x4200), mem.read_u16(0x2040)), (0, 0x4034));
-        assert!(ahci.has_interrupt);
+        assert!(ahci.has_interrupt && ahci.pulls_line());
+        ahci.write(INTERRUPT_STATUS, 4, 1, &mem);
+        assert!(ahci.pulls_line()); // The port still has news.
+        ahci.write(PORT + PORT_STATUS, 4, u32::MAX as u64, &mem);
+        ahci.write(INTERRUPT_STATUS, 4, 1, &mem);
+        assert!(!ahci.pulls_line());
         assert_eq!(ahci.read(PORT + ISSUE, 4), 0);
         assert_eq!(ahci.read(PORT + TASK_FILE, 1) as u8, STATUS_READY);
         std::fs::remove_file(image).unwrap();
@@ -489,7 +611,7 @@ mod tests {
     fn a_disk_keeps_what_is_written_and_stops_after_a_failure() {
         let image = std::env::temp_dir().join(format!("aethervm disk {}", std::process::id()));
         std::fs::write(&image, vec![0; 512 * 8]).unwrap();
-        let mut ahci = Ahci::new(vec![Unit::Disk(HardDisk::open(&image).unwrap())]);
+        let mut ahci = Ahci::new(vec![Unit::Disk(HardDisk::open(&image, || {}).unwrap())]);
         let mem = GuestMemory::for_tests(0x10000);
         ahci.write(PORT + LIST, 4, 0x1000, &mem);
         ahci.write(PORT + PORT_COMMAND, 4, COMMAND_START as u64, &mem);
@@ -506,11 +628,29 @@ mod tests {
         }
         mem.write_bytes(0x8000, &[9; 512]);
         ahci.write(PORT + ISSUE, 4, 0b111, &mem);
+        assert_eq!((ahci.read(PORT + ISSUE, 4), ahci.read(PORT + TASK_FILE, 4)), (0b111, 0xD0));
+        while ahci.read(PORT + TASK_FILE, 4) & STATUS_BUSY as u64 != 0 {
+            std::thread::yield_now();
+            ahci.poll(&mem);
+        }
         assert_eq!((mem.read_u32(0x91FC), mem.read_u32(0x1024)), (0x0909_0909, 512));
         assert_eq!(ahci.read(PORT + ISSUE, 4), 0b100);
         assert_eq!(ahci.read(PORT + TASK_FILE, 4), 0x1051);
         ahci.write(PORT + PORT_COMMAND, 4, 0, &mem);
         assert_eq!(ahci.read(PORT + ISSUE, 4), 0);
+
+        // A command does not end before the system has cleared the news of the last one.
+        ahci.write(PORT + PORT_ENABLE, 4, GOT_REGISTERS as u64, &mem);
+        ahci.write(CONTROL, 4, CONTROL_INTERRUPTS as u64, &mem);
+        ahci.write(PORT + PORT_COMMAND, 4, COMMAND_START as u64, &mem);
+        ahci.write(PORT + ISSUE, 4, 0b10, &mem);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        ahci.poll(&mem);
+        assert_eq!(ahci.read(PORT + ISSUE, 4), 0b10);
+        ahci.write(PORT + PORT_STATUS, 4, u32::MAX as u64, &mem);
+        assert_eq!(ahci.read(PORT + ISSUE, 4), 0);
+        ahci.write(INTERRUPT_STATUS, 4, 1, &mem);
+        assert!(ahci.pulls_line());
         drop(ahci);
         assert_eq!(std::fs::read(&image).unwrap()[1024..1536], [9; 512]);
         std::fs::remove_file(image).unwrap();

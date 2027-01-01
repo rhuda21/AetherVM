@@ -4,6 +4,7 @@
 //!
 //! The program is in `apps/aethervm-player/tools`.
 
+pub use super::tools_files::FilesProgress;
 use super::tools_files::{Next, Sending};
 use crate::clock;
 use std::path::PathBuf;
@@ -113,6 +114,12 @@ impl Tools {
         self.0.lock().unwrap().heard.is_some_and(|time| clock::elapsed(time) < SILENCE)
     }
 
+    /// Whether the program has probably ended. While files are copied it can be slow to answer.
+    pub fn is_lost(&self) -> bool {
+        const LONG: Duration = Duration::from_secs(30);
+        self.0.lock().unwrap().heard.is_none_or(|time| clock::elapsed(time) > LONG)
+    }
+
     /// Whether the program in the machine is new enough for `send_files`.
     pub fn takes_files(&self) -> bool {
         self.0.lock().unwrap().version >= WITH_FILES
@@ -129,9 +136,9 @@ impl Tools {
         Ok(())
     }
 
-    /// How many of how many bytes the machine has, or nothing if no files are on their way.
-    pub fn files_progress(&self) -> Option<(u64, u64)> {
-        self.0.lock().unwrap().files.as_ref().map(|files| (files.sent, files.total))
+    /// How far the files are, or nothing if none are on their way.
+    pub fn files_progress(&self) -> Option<FilesProgress> {
+        self.0.lock().unwrap().files.as_ref().map(|files| files.progress.clone())
     }
 
     /// Stops sending files. What the machine has already stays there. `on_files_done` is not called.
@@ -328,12 +335,14 @@ mod tests {
             ("nothing.txt".into(), Some(Vec::new())),
         ];
         assert!(found == expected);
-        assert_eq!(tools.files_progress(), None);
+        assert!(tools.files_progress().is_none());
         assert_eq!(results.lock().unwrap().pop(), Some(Ok(())));
 
         // The user stops it, and sends something else while the program still has the old file.
         tools.send_files(vec![inner.join("large.bin")]).unwrap();
         while ask(&tools, &memory, [NEXT_FILE, 16, 1000]) == WAIT {}
+        let progress = tools.files_progress().unwrap();
+        assert_eq!((progress.name.as_str(), progress.total, progress.count), ("large.bin", 600_000, 1));
         tools.stop_files();
         assert_eq!(ask(&tools, &memory, [READ_FILE, 16, 1000]), STOPPED);
         tools.send_files(paths).unwrap();

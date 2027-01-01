@@ -416,7 +416,7 @@ impl VirtualMachine {
     /// a machine with a BIOS has it.
     pub fn attach_ide(&mut self, drive: Option<CdDrive>, disk: Option<&Path>) -> std::io::Result<()> {
         assert!(self.has_bios());
-        let disk = disk.map(HardDisk::open).transpose()?;
+        let disk = disk.map(|path| self.open_hard_disk(path)).transpose()?;
         // Each has a cable of its own, as usual.
         let place = |channel: u32| format!("/pci@i0cf8/ide@1,1/drive@{channel}/disk@0");
         if disk.is_some() {
@@ -428,6 +428,15 @@ impl VirtualMachine {
         let controller = Ide::new([disk.map(ide::Unit::Disk), drive.map(ide::Unit::Drive)]);
         self.pci.attach_to_i440fx(I440FX_IDE, controller);
         Ok(())
+    }
+
+    /// Opens a disk for the controller that is attached next.
+    fn open_hard_disk(&mut self, path: &Path) -> std::io::Result<HardDisk> {
+        let queue = Arc::new(WakeQueue::default());
+        let waker = Waker::new(&queue, self.pci.device_count());
+        let disk = HardDisk::open(path, move || waker.wake())?;
+        self.device_queues.push(queue);
+        Ok(disk)
     }
 
     /// Attaches a raw disk image as the next virtio-blk device (`/dev/vda`, `/dev/vdb`, ...).
@@ -448,7 +457,7 @@ impl VirtualMachine {
     ) -> std::io::Result<()> {
         const FUNCTION: u32 = 2;
         let drive = drive.map(|drive| (BootDevice::Disc, Unit::Drive(drive)));
-        let disk = disk.map(HardDisk::open).transpose()?;
+        let disk = disk.map(|path| self.open_hard_disk(path)).transpose()?;
         let disk = disk.map(|disk| (BootDevice::Disk, Unit::Disk(disk)));
         let (kinds, units): (Vec<_>, Vec<_>) = [drive, disk].into_iter().flatten().unzip();
         if units.is_empty() {
