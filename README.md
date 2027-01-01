@@ -82,11 +82,15 @@ for switching on the Windows feature. It offers to download:
 - Android, from Google's build server
 - Teto, for ARM apps, from GitHub
 - The graphics renderer, from Google's Android SDK. Its licence is shown first and must be accepted.
+- iPXE, for starting virtual machines from the network with the Intel and AMD cards, from Ubuntu
 
-Uninstalling asks before it deletes Androids and virtual machines. The firmware for Windows machines is
-not included and must be [added by hand](#2-add-the-images), in `images\firmware` beside the programs.
+The firmware, the BIOS and the TPM for virtual machines are included, with their licences in
+`images\firmware` beside the programs.
 
-To make the installer, install [Inno Setup 6.7](https://jrsoftware.org/isinfo.php) and run:
+Uninstalling asks before it deletes Androids and virtual machines.
+
+To make the installer, [add the files for `images/firmware`](#2-add-the-images), install
+[Inno Setup 6.7](https://jrsoftware.org/isinfo.php) and run:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File installer\build.ps1
@@ -125,6 +129,8 @@ needs them put in by hand.
 | `images/cuttlefish/image` | An unpacked Cuttlefish x86_64 phone image | Android |
 | `images/cuttlefish/translator` | An unpacked build of Teto | 64-bit ARM apps |
 | `images/firmware` | `OVMF_CODE_4M.fd`, `OVMF_VARS_4M.fd` | Machines that start with firmware, such as Windows |
+| `images/firmware` | `aethervm-uefi.fd`, `OVMF_VARS_4M.ms.fd` | Secure Boot, and AetherVM's logo at the start |
+| `images/firmware` | `aethervm_tpm.dll` | A TPM 2.0 |
 | `images/firmware` | `bios-256k.bin`, `vgabios-stdvga.bin`, `vgabios-vmware.bin`, `vgabios-virtio.bin` | Machines that start with a BIOS, such as Windows XP |
 | `images/firmware` | `efi-e1000e.rom`, `efi-e1000.rom`, `efi-pcnet.rom` | Network start with the Intel and AMD cards |
 
@@ -136,7 +142,13 @@ needs them put in by hand.
 - **ARM translator:** [Teto's builds](https://denialwm.github.io/droidloom/teto/). Its `system` folder
   must lie directly in `translator`. Without it, AetherVM refuses apps that are only made for ARM.
   The [translator](translator/README.md) folder has changes that make it faster, to build yourself.
-- **Firmware:** the files come from Ubuntu's packages `ovmf`, `seabios` and `ipxe-qemu`.
+- **Firmware:** the files come from Ubuntu's packages `ovmf`, `seabios` and `ipxe-qemu`. Only
+  `aethervm-uefi.fd` is our own build of EDK II: `wsl -d Ubuntu -- bash firmware/build.sh` in Ubuntu
+  24.04 downloads about 23 MB and makes it in some minutes. Without it, machines start with Ubuntu's.
+- **TPM:** `crates\aethervm-tpm\build.ps1` builds it from
+  [Microsoft's TPM 2.0](https://github.com/microsoft/ms-tpm-20-ref) and OpenSSL, and puts it there. Only
+  this needs a [Perl for Windows](https://strawberryperl.com) such as Strawberry Perl; the one that comes
+  with Git will not do.
 
 ### 3. Start
 
@@ -270,6 +282,14 @@ Every choice can also be made by hand.
   the Virtio graphics card or disk, and not the BIOS. Links cannot be created in the folder, and the few
   programs that write to files through memory (shared `mmap`) cannot do that there. Tested in Bodhi 7
   and Q4OS 6.
+- **TPM 2.0 (new):** a switch under System gives a machine that starts with firmware a TPM of its own, which
+  Windows 11 asks for. It is Microsoft's TPM in software, and its keys are in the file `tpm.bin` in the
+  machine's folder. So it is there for compatibility and to try things such as BitLocker, and does not
+  protect the keys from anyone who can read your files. Without that file, BitLocker asks for its recovery key. Snapshots and copies include it.
+- **Secure Boot (new):** a switch under System lets the firmware start only systems with a signature
+  that Microsoft's keys fit. It is off by default. AetherVM's switch counts, not the one in the
+  firmware's own menu. It is there for compatibility: Windows' hypervisor offers no SMM, which on other
+  PCs protects the keys from a system that has been taken over.
 - **Nested virtualisation (new):** a switch under System lets the machine run virtual machines itself. It
   is off by default. It needs a processor and a Windows that allow it, and has only been tested with a
   tiny machine inside Linux on an AMD processor.

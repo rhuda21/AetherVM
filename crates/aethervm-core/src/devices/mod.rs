@@ -29,6 +29,7 @@ mod svga_buffers;
 mod svga_memory;
 mod svga_trace;
 pub mod tools;
+pub(crate) mod tpm;
 mod tools_files;
 mod tools_share;
 pub(crate) mod uhci;

@@ -13,6 +13,7 @@ use crate::gpu;
 use crate::linux_boot::{self, Linux};
 use crate::machine_screen::Screen;
 use crate::manager::start_with_output;
+use crate::secure_boot;
 use aethervm_core::boot::load_linux_bzimage;
 use aethervm_core::devices::cd_drive::CdDrive;
 use aethervm_core::devices::tools::SharedFolder;
@@ -37,8 +38,13 @@ const LINUX_FOLDER_OPTIONS: &str = "trans=virtio,version=9p2000.L,msize=512000,n
 const GRAPHICS_FILE: &str = "graphics.rec";
 /// The firmware: its program, and the settings it has in a new machine
 const FIRMWARE_FOLDER: &str = "firmware";
-const FIRMWARE_CODE: &str = "OVMF_CODE_4M.fd";
+/// Our own build, with Secure Boot and AetherVM's logo. See firmware/build.sh.
+const FIRMWARE_CODE: &str = "aethervm-uefi.fd";
+/// Ubuntu's build, which also does for machines without Secure Boot
+const OLDER_FIRMWARE_CODE: &str = "OVMF_CODE_4M.fd";
 const FIRMWARE_SETTINGS: &str = "OVMF_VARS_4M.fd";
+/// The same with Microsoft's keys for Secure Boot
+const FIRMWARE_KEYS: &str = "OVMF_VARS_4M.ms.fd";
 /// The BIOS and its part for the graphics card, from SeaBIOS
 const BIOS_CODE: &str = "bios-256k.bin";
 const BIOS_SCREEN: &str = "vgabios-stdvga.bin";
@@ -52,6 +58,10 @@ const NETWORK_ROMS: [(NetworkCard, &str); 3] = [
 ];
 /// The settings of a machine's own firmware
 pub const OWN_FIRMWARE_SETTINGS: &str = "firmware settings.fd";
+/// Microsoft's TPM, beside the firmware. See crates/aethervm-tpm.
+const TPM_LIBRARY: &str = "aethervm_tpm.dll";
+/// The keys of a machine's own TPM
+pub const OWN_TPM: &str = "tpm.bin";
 /// Lists the discs that were used last, beside the machines.
 const DISCS_FILE: &str = "discs.txt";
 const MOST_DISCS: usize = 6;
@@ -286,6 +296,10 @@ pub struct Config {
     pub shared_read_only: bool,
     /// Whether there can be virtual machines inside
     pub nested: bool,
+    /// Whether it has a TPM 2.0 if it starts with firmware
+    pub tpm: bool,
+    /// Whether its firmware only starts systems with a signature that Microsoft's keys fit
+    pub secure_boot: bool,
     /// The image of the CD or DVD in the drive
     pub disc: Option<PathBuf>,
     pub adapters: [Adapter; MOST_ADAPTERS],
@@ -324,6 +338,8 @@ impl Default for Config {
             shared_folder: None,
             shared_read_only: false,
             nested: false,
+            tpm: false,
+            secure_boot: false,
             at_start: AtStart::Window,
             disc: None,
             adapters: [
@@ -422,6 +438,8 @@ impl Config {
                 "shared_folder" => config.shared_folder = (!value.is_empty()).then(|| value.into()),
                 "shared_read_only" => config.shared_read_only = value == "on",
                 "nested" => config.nested = value == "on",
+                "tpm" => config.tpm = value == "on",
+                "secure_boot" => config.secure_boot = value == "on",
                 "share_clipboard" => config.share_clipboard = value != "off",
                 "disc" => config.disc = (!value.is_empty()).then(|| value.into()),
                 "sound" => sound = named(&SOUND_CARDS, value),
@@ -499,11 +517,13 @@ impl Config {
             self.grab_keys,
             self.share_clipboard,
             self.nested,
+            self.tpm,
+            self.secure_boot,
             self.gpu,
             self.opengl,
             self.custom,
         ];
-        let [has_disk, follow, stretch, grab_keys, share_clipboard, nested, gpu, opengl, custom] =
+        let [has_disk, follow, stretch, grab_keys, share_clipboard, nested, tpm, secure_boot, gpu, opengl, custom] =
             switches.map(|on| if on { "on" } else { "off" });
         let newer = match self.newer_vmware {
             SvgaLevel::DirectX9 => "",
@@ -516,7 +536,7 @@ impl Config {
         format!(
             "start = {start}\nboot_order = {order}\ncores = {cores}\nmemory_mb = {memory_mb}\n\
              disk = {has_disk}\ndisk_gb = {disk_gb}\ndisk_type = {disk_type}\ngraphics = {graphics}\n\
-             screen = {width}x{height}\nfollow_window = {follow}\ncustom = {custom}\nstretch = {stretch}\ngrab_keys = {grab_keys}\nshare_clipboard = {share_clipboard}\nnested = {nested}\nat_start = {at_start}\ndisc = {disc}\n\
+             screen = {width}x{height}\nfollow_window = {follow}\ncustom = {custom}\nstretch = {stretch}\ngrab_keys = {grab_keys}\nshare_clipboard = {share_clipboard}\nnested = {nested}\ntpm = {tpm}\nsecure_boot = {secure_boot}\nat_start = {at_start}\ndisc = {disc}\n\
              {adapters}sound = {sound}\nusb = {usb}\ngpu = {gpu}\nopengl = {opengl}\n\
              shared_folder = {shared}\nshared_read_only = {read_only}\n{usb_device}{newer}"
         )
@@ -641,7 +661,10 @@ pub fn run(folder: &Path) -> Result<(), Box<dyn Error>> {
     if has_bios {
         install_bios(&mut vm, config.graphics)?;
     } else if has_firmware {
-        install_firmware(&mut vm, folder)?;
+        install_firmware(&mut vm, folder, config.secure_boot)?;
+        if config.tpm {
+            attach_tpm(&mut vm, folder)?;
+        }
         if config.disk_type == DiskType::Ide {
             config.disk_type = DiskType::Sata; // The closest that newer boards have
         }
@@ -869,16 +892,59 @@ fn own_hash(folder: &Path, purpose: &str) -> [u8; 8] {
 }
 
 /// Lets the machine start with firmware, which finds the system by itself.
-fn install_firmware(vm: &mut VirtualMachine, folder: &Path) -> Result<(), String> {
+fn install_firmware(vm: &mut VirtualMachine, folder: &Path, secure_boot: bool) -> Result<(), String> {
     let source = home().with_file_name(FIRMWARE_FOLDER);
     let fail = |e| format!("The firmware in {} cannot be used: {e}", source.display());
-    let code = fs::read(source.join(FIRMWARE_CODE)).map_err(fail)?;
+    let own = source.join(FIRMWARE_CODE);
+    let missing = [FIRMWARE_CODE, FIRMWARE_KEYS].map(|name| source.join(name)).into_iter().find(|it| !it.exists());
+    if let (true, Some(missing)) = (secure_boot, missing) {
+        return Err(format!(
+            "Secure Boot needs a file that is missing: {}. Turn it off in the settings, under System, or \
+             add the file as the README says.",
+            missing.display()
+        ));
+    }
+    let code = if own.exists() { own } else { source.join(OLDER_FIRMWARE_CODE) };
+    let code = fs::read(code).map_err(fail)?;
     let settings = folder.join(OWN_FIRMWARE_SETTINGS);
     if !settings.exists() {
         fs::copy(source.join(FIRMWARE_SETTINGS), &settings).map_err(fail)?;
     }
-    println!("[AetherVM] Starting with firmware");
+    set_secure_boot(&settings, &source.join(FIRMWARE_KEYS), secure_boot).map_err(|e| {
+        format!("Secure Boot cannot be set in the firmware's settings, {}: {e}", settings.display())
+    })?;
+    println!("[AetherVM] Starting with firmware{}", if secure_boot { " and Secure Boot" } else { "" });
     vm.install_firmware(&code, &settings).map_err(fail)
+}
+
+/// Makes the firmware's own setting fit the one in AetherVM, which counts.
+fn set_secure_boot(settings: &Path, keys: &Path, on: bool) -> Result<(), String> {
+    let mut flash = fs::read(settings).map_err(|e| e.to_string())?;
+    let keys = if on { fs::read(keys).map_err(|e| e.to_string())? } else { Vec::new() };
+    match secure_boot::switch(&mut flash, &keys, on) {
+        Ok(false) => Ok(()),
+        Ok(true) => {
+            let new = settings.with_extension("new");
+            fs::write(&new, flash).and_then(|()| fs::rename(&new, settings)).map_err(|e| e.to_string())
+        }
+        // Without Secure Boot, such settings worked before and still do.
+        Err(_) if !on => Ok(()),
+        Err(problem) => Err(problem.into()),
+    }
+}
+
+/// Gives the machine its own TPM, which it keeps for as long as its folder exists.
+fn attach_tpm(vm: &mut VirtualMachine, folder: &Path) -> Result<(), String> {
+    let library = home().with_file_name(FIRMWARE_FOLDER).join(TPM_LIBRARY);
+    if !library.exists() {
+        return Err(format!(
+            "The TPM is missing: {}. Turn it off in the settings, under System, or build it as the \
+             README says.",
+            library.display()
+        ));
+    }
+    println!("[AetherVM] The machine has a TPM 2.0");
+    vm.attach_tpm(&library, &folder.join(OWN_TPM)).map_err(|e| format!("The TPM cannot be used: {e}"))
 }
 
 /// Lets the machine start with a BIOS, like older PCs.
@@ -971,6 +1037,8 @@ mod tests {
             shared_folder: Some("D:\\Shared = files".into()),
             shared_read_only: true,
             nested: true,
+            tpm: true,
+            secure_boot: true,
             at_start: AtStart::Hidden,
             disc: Some("C:\\My discs\\a=b.iso".into()),
             adapters: [

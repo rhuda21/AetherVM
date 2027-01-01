@@ -1,0 +1,24 @@
+These files belong to other projects, and come with AetherVM under their own licences.
+
+aethervm-uefi.fd, OVMF_VARS_4M.fd, OVMF_VARS_4M.ms.fd
+    EDK II, the UEFI firmware, with Ubuntu's fixes. The first is AetherVM's own build with its logo and
+    Secure Boot, made by firmware/build.sh in https://github.com/rhuda21/AetherVM
+    Licences: "copyright.txt"
+    Source:   https://launchpad.net/ubuntu/+source/edk2/2024.02-2ubuntu0.10
+
+aethervm_tpm.dll
+    Microsoft's TPM 2.0 reference implementation, and OpenSSL
+    Licences: "tpm copyright.txt"
+    Source:   https://github.com/microsoft/ms-tpm-20-ref, https://github.com/openssl/openssl
+              and crates/aethervm-tpm in https://github.com/rhuda21/AetherVM
+
+bios-256k.bin, vgabios-stdvga.bin, vgabios-virtio.bin, vgabios-vmware.bin
+    SeaBIOS 1.16.3-2, unchanged from Ubuntu's package "seabios". You may pass it on and change it under
+    the GNU Lesser General Public License, version 3 (one file: version 2). It comes without any warranty.
+    Licences: "seabios copyright.txt", "LGPL 3.txt", "LGPL 2.txt", "GPL 3.txt"
+    Source:   https://launchpad.net/ubuntu/+source/seabios/1.16.3-2
+
+efi-e1000.rom, efi-e1000e.rom, efi-pcnet.rom (if you let the installer download them)
+    iPXE, unchanged from Ubuntu's package "ipxe-qemu" 1.21.1+git-20220113.fbbdc3926-0ubuntu2
+    Licences: "ipxe copyright.txt"
+    Source:   https://launchpad.net/ubuntu/+source/ipxe/1.21.1+git-20220113.fbbdc3926-0ubuntu2

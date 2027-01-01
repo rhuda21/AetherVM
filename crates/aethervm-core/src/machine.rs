@@ -13,6 +13,7 @@ use crate::devices::ps2::{Ps2Controller, Ps2Keyboard};
 use crate::devices::rtc::{Rtc, Ticker};
 use crate::devices::serial::SerialConsole;
 use crate::devices::sound_blaster::SoundBlaster;
+use crate::devices::tpm::Tpm;
 use crate::devices::vmware::HostClocks;
 use crate::memory::GuestMemory;
 use crate::wake::{Alarm, WakeQueue, Waker};
@@ -86,6 +87,7 @@ pub struct FirmwareDevices<'a> {
     pub config: Mutex<FwCfg>,
     pub keyboard: &'a Ps2Keyboard,
     pub sound: Option<&'a Mutex<SoundBlaster>>,
+    pub tpm: Option<&'a Mutex<Tpm>>,
 }
 
 /// Rarely used devices, all behind one lock.
@@ -346,9 +348,16 @@ impl<'a> Machine<'a> {
         self.pci.io_apic().lock().unwrap().end_of_interrupt(vector);
     }
 
+    fn tpm(&self) -> Option<&Mutex<Tpm>> {
+        self.firmware.as_ref().and_then(|firmware| firmware.tpm)
+    }
+
     pub fn mmio_read(&self, gpa: u64, size: u8) -> u64 {
         if let Some(offset) = ioapic_offset(gpa) {
             return self.pci.io_apic().lock().unwrap().read(offset) as u64;
+        }
+        if let Some((offset, tpm)) = Tpm::offset(gpa).zip(self.tpm()) {
+            return tpm.lock().unwrap().read(offset, size);
         }
         if let Some(flash) = self.firmware.as_ref().and_then(|firmware| firmware.flash) {
             let flash = flash.lock().unwrap();
@@ -363,6 +372,9 @@ impl<'a> Machine<'a> {
     pub fn mmio_write(&self, gpa: u64, size: u8, val: u64) {
         if let Some(offset) = ioapic_offset(gpa) {
             return self.pci.io_apic().lock().unwrap().write(offset, val as u32);
+        }
+        if let Some((offset, tpm)) = Tpm::offset(gpa).zip(self.tpm()) {
+            return tpm.lock().unwrap().write(offset, size, val);
         }
         if let Some(flash) = self.firmware.as_ref().and_then(|firmware| firmware.flash) {
             let mut flash = flash.lock().unwrap();

@@ -1,0 +1,18 @@
+# Not part of the workspace, as OpenSSL needs Perl to be built. See build.ps1.
+[workspace]
+
+[package]
+name = "aethervm-tpm"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "aethervm_tpm"
+crate-type = ["cdylib"]
+
+[dependencies]
+getrandom = "0.3"
+ms-tpm-20-ref = { git = "https://github.com/microsoft/ms-tpm-20-ref-rs", rev = "9a24154df7b09cd1a0b90f25a7bf9cbb16e24c7d", features = ["vendored"] }
+
+[profile.release]
+strip = true

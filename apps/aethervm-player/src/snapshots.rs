@@ -25,8 +25,13 @@ const LAYER_FILE: &str = "layer.txt";
 /// The disk's next file, before it takes its place
 const NEXT_DISK: &str = "disk.next";
 /// What belongs to the disk. Key maps are not taken back.
-const FILES: [&str; 4] =
-    [settings::FILE_NAME, "sent files.txt", machines::CONFIG_FILE, machines::OWN_FIRMWARE_SETTINGS];
+const FILES: [&str; 5] = [
+    settings::FILE_NAME,
+    "sent files.txt",
+    machines::CONFIG_FILE,
+    machines::OWN_FIRMWARE_SETTINGS,
+    machines::OWN_TPM,
+];
 /// Windows itself needs some space.
 const SPARE_SPACE: u64 = 1 << 30;
 

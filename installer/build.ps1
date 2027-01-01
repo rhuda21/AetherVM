@@ -1,5 +1,6 @@
 # Builds AetherVM and its installer, target\installer\AetherVM-<version>-setup.exe.
 # Needs Inno Setup 6.7: winget install JRSoftware.InnoSetup
+# The firmware, the BIOS and the TPM in images\firmware go into the installer, see the README.
 # Also makes target\installer\update.txt. A release on GitHub needs both files, as AetherVM finds its
 # updates through the text.
 # While AetherVM runs, give another build folder: build.ps1 -BuildFolder target\test-build

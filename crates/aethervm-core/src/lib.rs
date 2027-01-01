@@ -19,6 +19,7 @@ pub type Result<T> = windows::core::Result<T>;
 
 use cpu::Vcpu;
 use devices::flash::Flash;
+use devices::tpm::Tpm;
 use devices::fw_cfg::FwCfg;
 use devices::hard_disk::HardDisk;
 use devices::ioapic::OldController;
@@ -198,6 +199,7 @@ pub struct VirtualMachine {
     needs_usb_port: bool,
     usb_port: Option<UsbPort>,
     old_sound: Option<Mutex<SoundBlaster>>,
+    tpm: Option<Mutex<Tpm>>,
     /// The devices it can start from, by their place
     boot_places: Vec<(BootDevice, String)>,
     /// How many bridged network cards there are, whose places come first
@@ -364,6 +366,7 @@ impl VirtualMachine {
                 needs_usb_port: false,
                 usb_port: None,
                 old_sound: None,
+            tpm: None,
                 boot_places: Vec::new(),
                 bridged_count: 0,
                 clocks,
@@ -384,6 +387,13 @@ impl VirtualMachine {
         let flash = Mutex::new(Flash::new(&self.memory, code, settings)?);
         let keyboard = Ps2Keyboard::new(Waker::new(&self.wake_queue, machine::LEGACY_SOURCE));
         self.firmware = Some(Firmware { kind: FirmwareKind::Uefi(flash), keyboard });
+        Ok(())
+    }
+
+    /// Gives a machine with UEFI firmware a TPM 2.0. `library` is the path of `aethervm_tpm.dll`,
+    /// and `state` the file that keeps the keys.
+    pub fn attach_tpm(&mut self, library: &Path, state: &Path) -> std::io::Result<()> {
+        self.tpm = Some(Mutex::new(Tpm::open(library, state)?));
         Ok(())
     }
 
@@ -937,8 +947,11 @@ impl VirtualMachine {
             ("etc/boot-menu-wait", FIRMWARE_WAIT.to_le_bytes().to_vec()),
         ];
         let reader = if self.has_bios() { acpi::Reader::Bios } else { acpi::Reader::Uefi };
-        let has_old_sound = self.old_sound.is_some();
-        files.extend(acpi::firmware_files(&self.memory, cpu_count, reader, has_old_sound));
+        let devices = acpi::Devices {
+            sound_blaster: self.old_sound.is_some(),
+            tpm: self.tpm.is_some(),
+        };
+        files.extend(acpi::firmware_files(&self.memory, cpu_count, reader, devices));
         if let Some(Firmware { kind: FirmwareKind::Bios { screen, .. }, .. }) = &self.firmware {
             files.push((self.screen_file, screen.clone()));
         }
@@ -959,6 +972,7 @@ impl VirtualMachine {
             config: Mutex::new(self.describe_to_firmware()),
             keyboard: &firmware.keyboard,
             sound: self.old_sound.as_ref(),
+            tpm: self.tpm.as_ref(),
         });
         let machine = Machine::new(
             &self.memory,

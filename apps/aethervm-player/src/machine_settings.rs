@@ -32,7 +32,7 @@ const CLASS: PCWSTR = w!("AetherVM machine settings");
 
 // In units of 1/96 inch
 const WIDTH: f32 = 740.0;
-const HEIGHT: f32 = 536.0;
+const HEIGHT: f32 = 672.0;
 const SECTIONS_WIDTH: f32 = 188.0;
 const LEFT: f32 = SECTIONS_WIDTH + 24.0;
 const RIGHT: f32 = WIDTH - 24.0;
@@ -76,6 +76,8 @@ enum Control {
     Memory,
     Cores,
     Nested,
+    Tpm,
+    SecureBoot,
     Start,
     BootOrder,
     Usb,
@@ -105,7 +107,7 @@ enum Control {
 }
 
 /// The cards with their section, icon, title and explanation.
-const CARDS: [(Section, Control, char, &str, &str); 24] = [
+const CARDS: [(Section, Control, char, &str, &str); 26] = [
     (Section::General, Control::Name, '\u{E8AC}', "Name", "Shown in the list and on its window"),
     (
         Section::General,
@@ -129,6 +131,14 @@ const CARDS: [(Section, Control, char, &str, &str); 24] = [
         '\u{E81E}',
         "Nested virtualisation",
         "For virtual machines inside this one. It may get slower",
+    ),
+    (Section::System, Control::Tpm, '\u{E8D7}', "TPM 2.0", "Windows 11 asks for one. Needs the firmware"),
+    (
+        Section::System,
+        Control::SecureBoot,
+        '\u{E72E}',
+        "Secure Boot",
+        "Starts only signed systems. Needs the firmware",
     ),
     (
         Section::System,
@@ -763,11 +773,18 @@ impl Page {
         match control {
             Control::Follow => Some(self.can_follow() && self.config.follow_window),
             Control::Nested => Some(self.config.nested),
+            Control::Tpm => Some(self.has_new_firmware() && self.config.tpm),
+            Control::SecureBoot => Some(self.has_new_firmware() && self.config.secure_boot),
             Control::ReadOnly => Some(self.config.shared_read_only),
             Control::Gpu => Some(self.knows_3d() && self.config.gpu),
             Control::OpenGl => Some(self.can_use_opengl() && self.config.opengl),
             _ => None,
         }
+    }
+
+    /// Whether it may start with UEFI, which a TPM and Secure Boot need.
+    fn has_new_firmware(&self) -> bool {
+        matches!(self.config.start, Start::Firmware | Start::Automatic)
     }
 
     /// Only one graphics card can do no 3D at all.
@@ -820,6 +837,7 @@ impl Page {
             Control::Network => !self.running || self.adapter().is_there(),
             _ if self.running => false,
             Control::DiskType => self.config.has_disk,
+            Control::Tpm | Control::SecureBoot => self.has_new_firmware(),
             Control::Follow => self.can_follow(),
             // Can always be turned off.
             Control::Gpu => self.can_do_3d() || (self.knows_3d() && self.config.gpu),
@@ -925,6 +943,8 @@ impl Page {
                 self.config.opengl = false;
             }
             Control::Nested => self.config.nested ^= true,
+            Control::Tpm => self.config.tpm ^= true,
+            Control::SecureBoot => self.config.secure_boot ^= true,
             Control::ReadOnly => self.config.shared_read_only ^= true,
             Control::OpenGl => self.config.opengl ^= true,
             Control::Eject => self.config.disc = None,
@@ -1547,6 +1567,8 @@ mod tests {
         let mut page = page();
         pick(&mut page, Control::Memory, "4 GB");
         pick(&mut page, Control::Cores, "1 core");
+        visit(&mut page, Control::Tpm);
+        visit(&mut page, Control::SecureBoot);
         pick(&mut page, Control::Start, "Fast start");
         pick(&mut page, Control::BootOrder, "Network, Disc, Disk");
         pick(&mut page, Control::Usb, "USB 1.1 (older)");
@@ -1591,6 +1613,8 @@ mod tests {
             shared_folder: Some("C:\\Users\\Me\\Documents".into()),
             shared_read_only: true,
             nested: true,
+            tpm: true,
+            secure_boot: true,
             at_start: AtStart::Window,
             disc: Some("C:\\a\\linux.iso".into()),
             adapters: [
@@ -1650,7 +1674,8 @@ mod tests {
         assert_eq!((config.start, config.disk_type), (Start::Bios, DiskType::Ide));
         assert_eq!((config.graphics, config.sound), (Graphics::Basic, SoundCard::Usb));
         assert_eq!(page.guest(), Guest::WindowsXp);
-        assert!(!page.is_enabled(Control::OpenGl));
+        assert!(!page.is_enabled(Control::OpenGl) && !page.is_enabled(Control::Tpm));
+        assert!(!page.is_enabled(Control::SecureBoot));
         assert_eq!(page.config.graphics, Graphics::Basic);
         assert_eq!(page.lines(Control::DiskType).0, ["Virtio (fastest)", "SATA", "IDE (older)"]);
         pick(&mut page, Control::DiskType, "Virtio (fastest)");
@@ -1819,7 +1844,7 @@ mod tests {
             page.press_key(key, false);
         }
         assert_eq!(page.config.memory_mb, 3072);
-        for _ in 0..6 {
+        for _ in 0..8 {
             page.press_key(VK_TAB, false);
         }
         assert_eq!(page.press_key(VK_RETURN, false), Outcome::Save);

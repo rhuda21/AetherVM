@@ -2,12 +2,14 @@ use crate::devices::dma::Dma;
 use crate::devices::fw_cfg::TableLoader;
 use crate::devices::pci;
 use crate::devices::sound_blaster;
+use crate::devices::tpm;
 use crate::memory::{GuestMemory, OLD_SCREEN};
 
 const TABLES_ADDR: usize = 0x000E_0000;
 // Relative to the first table
 const RSDP: usize = 0x0;
 const RSDT: usize = 0x100;
+const TPM2: usize = 0x180;
 const MADT: usize = 0x200;
 const FADT: usize = 0x300;
 const FACS: usize = 0x400;
@@ -22,6 +24,13 @@ pub enum Reader {
     Uefi,
     /// Any system that a BIOS starts, which may be old
     Bios,
+}
+
+/// Devices that only some machines have
+#[derive(Clone, Copy, Default)]
+pub struct Devices {
+    pub sound_blaster: bool,
+    pub tpm: bool,
 }
 
 /// Where PCI devices may be placed in memory: from the first up to, not including, the second address.
@@ -59,7 +68,7 @@ fn aml_package(body: &[u8]) -> Vec<u8> {
 /// }
 /// Scope (\_PR) { Processor (CP00, 0, 0, 0) {}... }
 /// ```
-fn windows_aml(cpu_count: u32, reader: Reader, has_sound_blaster: bool) -> Vec<u8> {
+fn windows_aml(cpu_count: u32, reader: Reader, devices: Devices) -> Vec<u8> {
     let keyboard = old_device_aml("KBD0", 0x0303, &[(0x60, 1), (0x64, 1)], Some(1), &[]);
     let system = if reader == Reader::Bios {
         // Windows XP's ACPI driver crashes if a device with an interrupt starts before the PCI bus.
@@ -71,7 +80,7 @@ fn windows_aml(cpu_count: u32, reader: Reader, has_sound_blaster: bool) -> Vec<u
         // Not to be used for anything else
         let taken = [(PM1_STATUS, 64), (0x510, 12), (0x4D0, 2)];
         old.extend(old_device_aml("RES0", 0x0C02, &taken, None, &[]));
-        if has_sound_blaster {
+        if devices.sound_blaster {
             // The number that Microsoft gave to cards that work like a Sound Blaster 16
             const NUMBER: u16 = 0xB003;
             let ports = [(sound_blaster::FIRST_PORT, sound_blaster::PORT_COUNT)];
@@ -81,7 +90,8 @@ fn windows_aml(cpu_count: u32, reader: Reader, has_sound_blaster: bool) -> Vec<u
         }
         [b"\\\x2E_SB_PCI0\x5B\x82", &aml_package(&old)[..]].concat()
     } else {
-        [b"\\_SB_", &keyboard[..]].concat()
+        let tpm = if devices.tpm { tpm_aml() } else { Vec::new() };
+        [b"\\_SB_", &keyboard[..], &tpm].concat()
     };
 
     let mut processors = b"\\_PR_".to_vec();
@@ -93,6 +103,24 @@ fn windows_aml(cpu_count: u32, reader: Reader, has_sound_blaster: bool) -> Vec<u
     }
     let scope = |body: &[u8]| [&[0x10], &aml_package(body)[..]].concat();
     [scope(&system), scope(&processors)].concat()
+}
+
+/// AML for the TPM, equivalent to:
+///
+/// ```text
+/// Device (TPM0) {
+///     Name (_HID, "MSFT0101")
+///     Name (_CRS, ResourceTemplate () { Memory32Fixed (ReadWrite, its registers) })
+/// }
+/// ```
+fn tpm_aml() -> Vec<u8> {
+    let mut buffer = vec![0x0A, 14, 0x86, 9, 0, 1];
+    buffer.extend(tpm::BASE.to_le_bytes());
+    buffer.extend(tpm::SIZE.to_le_bytes());
+    buffer.extend([0x79, 0]);
+    let mut device = b"TPM0\x08_HID\x0DMSFT0101\0\x08_CRS\x11".to_vec();
+    device.extend(aml_package(&buffer));
+    [&[0x5B, 0x82], &aml_package(&device)[..]].concat()
 }
 
 /// AML for a device from the time before PCI, with its PNP number, its ports, its interrupt
@@ -226,7 +254,7 @@ pub fn write_acpi_tables(mem: &GuestMemory, cpu_count: u32) {
         low: (pci::MMIO_BASE, pci::MMIO_BASE + pci::MMIO_SIZE),
         high: (pci::SHARED_MEMORY_BASE, pci::SHARED_MEMORY_BASE + pci::SHARED_MEMORY_SIZE),
     };
-    mem.write_bytes(TABLES_ADDR, &build_tables(TABLES_ADDR as u32, cpu_count, &windows, Reader::Linux, false));
+    mem.write_bytes(TABLES_ADDR, &build_tables(TABLES_ADDR as u32, cpu_count, &windows, Reader::Linux, Devices::default()));
 }
 
 /// The files with which the firmware makes the tables. It places the devices itself, and the tables
@@ -235,7 +263,7 @@ pub fn firmware_files(
     mem: &GuestMemory,
     cpu_count: u32,
     reader: Reader,
-    has_sound_blaster: bool,
+    devices: Devices,
 ) -> Vec<(&'static str, Vec<u8>)> {
     const FIRST: &str = "etc/acpi/rsdp";
     const TABLES: &str = "etc/acpi/tables";
@@ -252,10 +280,14 @@ pub fn firmware_files(
         low: (low_end, end),
         high: (pci::SHARED_MEMORY_BASE, 1 << address_bits.clamp(36, 46)),
     };
-    let mut tables = build_tables(0, cpu_count, &windows, reader, has_sound_blaster);
+    let mut tables = build_tables(0, cpu_count, &windows, reader, devices);
     let first = tables[RSDP..RSDP + RSDP_SIZE].to_vec();
     let mut loader = TableLoader::default().load(FIRST, 16, true).load(TABLES, 64, false);
-    let pointers = [(FADT + 36, FACS), (FADT + 40, DSDT), (RSDT + 36, MADT), (RSDT + 40, FADT)];
+    let mut pointers =
+        vec![(FADT + 36, FACS), (FADT + 40, DSDT), (RSDT + 36, MADT), (RSDT + 40, FADT)];
+    if devices.tpm {
+        pointers.push((RSDT + 44, TPM2));
+    }
     for (offset, target) in pointers {
         debug_assert_eq!(tables[offset..offset + 4], (target as u32).to_le_bytes());
         loader = loader.point(TABLES, offset as u32, TABLES);
@@ -280,7 +312,7 @@ fn build_tables(
     cpu_count: u32,
     windows: &Windows,
     reader: Reader,
-    has_sound_blaster: bool,
+    devices: Devices,
 ) -> Vec<u8> {
     let complete = reader != Reader::Linux;
     // Windows XP knows version 3 too, but older ones only the first.
@@ -345,7 +377,7 @@ fn build_tables(
     dsdt.extend(pci_root_aml(windows, reader));
     dsdt.extend(POWER_OFF_AML);
     if complete {
-        dsdt.extend(windows_aml(cpu_count, reader, has_sound_blaster));
+        dsdt.extend(windows_aml(cpu_count, reader, devices));
     }
     let dsdt_len = dsdt.len() as u32;
     dsdt[0..4].copy_from_slice(b"DSDT");
@@ -411,8 +443,23 @@ fn build_tables(
     fadt[9] = acpi_checksum(&fadt);
     place(FADT, &fadt);
 
-    // 5. RSDT (Header 36 + 2 pointers * 4 = 44 bytes)
-    let mut rsdt = vec![0u8; 44];
+    // 5. TPM2: where the registers are is only in the DSDT.
+    if devices.tpm {
+        const USES_REGISTERS: u32 = 6;
+        let mut table = vec![0u8; 52];
+        table[0..4].copy_from_slice(b"TPM2");
+        table[4..8].copy_from_slice(&52u32.to_le_bytes());
+        table[8] = 3; // Revision
+        table[10..16].copy_from_slice(b"AETHER");
+        table[16..24].copy_from_slice(b"AETHERVM");
+        table[24..28].copy_from_slice(&1u32.to_le_bytes());
+        table[48..52].copy_from_slice(&USES_REGISTERS.to_le_bytes());
+        table[9] = acpi_checksum(&table);
+        place(TPM2, &table);
+    }
+
+    // 6. RSDT (Header 36 + 2 or 3 pointers * 4)
+    let mut rsdt = vec![0u8; if devices.tpm { 48 } else { 44 }];
     let rsdt_len = rsdt.len() as u32;
     rsdt[0..4].copy_from_slice(b"RSDT");
     rsdt[4..8].copy_from_slice(&rsdt_len.to_le_bytes());
@@ -422,10 +469,13 @@ fn build_tables(
     rsdt[24..28].copy_from_slice(&1u32.to_le_bytes());
     rsdt[36..40].copy_from_slice(&address(MADT));
     rsdt[40..44].copy_from_slice(&address(FADT));
+    if devices.tpm {
+        rsdt[44..48].copy_from_slice(&address(TPM2));
+    }
     rsdt[9] = acpi_checksum(&rsdt);
     place(RSDT, &rsdt);
 
-    // 6. RSDP (20 bytes for ACPI 1.0)
+    // 7. RSDP (20 bytes for ACPI 1.0)
     let mut rsdp = [0u8; RSDP_SIZE];
     rsdp[0..8].copy_from_slice(b"RSD PTR ");
     rsdp[9..15].copy_from_slice(b"AETHER");

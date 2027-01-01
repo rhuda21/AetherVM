@@ -23,7 +23,8 @@ const OTHERS_FOLDER: &str = "androids";
 pub const NAME_FILE: &str = "name.txt";
 const LOCK_FILE: &str = "lock";
 /// What a copy takes along besides the disk
-const COPIED: [&str; 3] = [settings::FILE_NAME, "sent files.txt", machines::CONFIG_FILE];
+const COPIED: [&str; 4] =
+    [settings::FILE_NAME, "sent files.txt", machines::CONFIG_FILE, machines::OWN_TPM];
 const KEYS_FOLDER: &str = "keys";
 /// The most characters a name can have
 pub const LONGEST_NAME: usize = 40;

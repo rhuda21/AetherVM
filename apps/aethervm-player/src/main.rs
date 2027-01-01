@@ -40,6 +40,7 @@ mod pointer;
 mod ramdisk;
 mod rotation;
 mod screenshot;
+mod secure_boot;
 mod sensors;
 mod settings;
 mod settings_window;

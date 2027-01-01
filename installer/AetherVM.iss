@@ -3,6 +3,10 @@
 ; Android, the ARM translator and the renderer are other projects' work. The installer does not contain
 ; them, but downloads them from where those projects publish them. The renderer is a part of the Android
 ; SDK, so its licence must be accepted first.
+;
+; The firmware, the BIOS and the TPM are in the installer, with their licences. iPXE's drivers for network
+; start are downloaded from Ubuntu: its licence, the GPL, asks whoever passes them on to offer their
+; source, too, as Ubuntu does.
 
 #ifndef Version
   #define Version "0.1.0"
@@ -10,6 +14,7 @@
 #ifndef Programs
   #define Programs "..\target\release"
 #endif
+#define Firmware "..\images\firmware"
 ; Tests can name another page, and ask for what is already there.
 #ifndef ImagePage
   #define ImagePage "https://ci.android.com/builds/submitted/17174557/aosp_cf_x86_64_only_phone-userdebug/latest/view/aosp_cf_x86_64_only_phone-img-17174557.zip"
@@ -42,6 +47,7 @@ Name: hypervisor; Description: "Switch on the Windows Hypervisor Platform, which
 Name: android; Description: "Download Android 17 from Google's build server (1.3 GB, needs 5 GB on the disk)"; GroupDescription: "Android:"; Check: not HasAndroid
 Name: translator; Description: "Download Teto, which runs apps made for ARM phones (6 MB)"; GroupDescription: "Android:"; Check: not HasTranslator
 Name: renderer; Description: "Download the graphics renderer from Google's Android Emulator (460 MB)"; GroupDescription: "Android:"; Check: not HasRenderer
+Name: networkstart; Description: "Download iPXE, which starts machines from the network with Intel and AMD cards (2 MB)"; GroupDescription: "Virtual machines:"; Check: not IsUpdate and not HasNetworkStart
 Name: desktop; Description: "Put AetherVM on the desktop"; GroupDescription: "Shortcuts:"; Flags: unchecked
 
 [Files]
@@ -49,6 +55,18 @@ Source: "{#Programs}\AetherVM.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Programs}\AetherVMManager.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Programs}\aethervm-player.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Programs}\aethervm_vulkan.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#Firmware}\aethervm-uefi.fd"; DestDir: "{app}\images\firmware"; Flags: ignoreversion
+Source: "{#Firmware}\OVMF_VARS_4M.fd"; DestDir: "{app}\images\firmware"; Flags: ignoreversion
+Source: "{#Firmware}\OVMF_VARS_4M.ms.fd"; DestDir: "{app}\images\firmware"; Flags: ignoreversion
+Source: "{#Firmware}\copyright.txt"; DestDir: "{app}\images\firmware"; Flags: ignoreversion
+Source: "{#Firmware}\aethervm_tpm.dll"; DestDir: "{app}\images\firmware"; Flags: ignoreversion
+Source: "{#Firmware}\tpm copyright.txt"; DestDir: "{app}\images\firmware"; Flags: ignoreversion
+Source: "{#Firmware}\bios-256k.bin"; DestDir: "{app}\images\firmware"; Flags: ignoreversion
+Source: "{#Firmware}\vgabios-stdvga.bin"; DestDir: "{app}\images\firmware"; Flags: ignoreversion
+Source: "{#Firmware}\vgabios-virtio.bin"; DestDir: "{app}\images\firmware"; Flags: ignoreversion
+Source: "{#Firmware}\vgabios-vmware.bin"; DestDir: "{app}\images\firmware"; Flags: ignoreversion
+Source: "{#Firmware}\seabios copyright.txt"; DestDir: "{app}\images\firmware"; Flags: ignoreversion
+Source: "firmware\*.txt"; DestDir: "{app}\images\firmware"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\AetherVM"; Filename: "{app}\AetherVM.exe"; Comment: "Android"
@@ -61,6 +79,10 @@ Filename: "{app}\AetherVM.exe"; Description: "Start AetherVM"; Flags: postinstal
 Filename: "{app}\AetherVM.exe"; Parameters: "--updated"; Flags: nowait; Check: IsUpdate
 
 [UninstallDelete]
+Type: files; Name: "{app}\images\firmware\efi-*.rom"
+Type: files; Name: "{app}\images\firmware\ipxe copyright.txt"
+Type: dirifempty; Name: "{app}\images\firmware"
+Type: dirifempty; Name: "{app}\images"
 Type: filesandordirs; Name: "{localappdata}\AetherVM\updates"
 Type: dirifempty; Name: "{localappdata}\AetherVM"
 
@@ -70,6 +92,8 @@ const
   ImageHash = '08fb01061d87741336e027e1e46cfb3c5244a484b62e07aa0550687937923d74';
   TranslatorUrl = 'https://github.com/denialwm/droidloom/releases/download/packages/teto-18e25b04619a-android17-17174557-x86_64.tar.zst';
   TranslatorHash = '0e44fd300d2678a52197079a02c7f13e788b5c4028ae9efd06082f4a420f111a';
+  NetworkStartUrl = 'https://launchpad.net/ubuntu/+archive/primary/+files/ipxe-qemu_1.21.1%2Bgit-20220113.fbbdc3926-0ubuntu2_all.deb';
+  NetworkStartHash = '1f1612934b6ddaf4dd633760dfe5ef2a79ea2507341fd5efe394ff589a044707';
   SdkPage = 'https://dl.google.com/android/repository/repository2-3.xml';
   RendererUrl = 'https://dl.google.com/android/repository/emulator-windows_x64-16970787.zip';
   { Google only publishes this kind of checksum. }
@@ -110,6 +134,11 @@ end;
 function HasTranslator: Boolean;
 begin
   Result := FileExists(ExpandConstant('{app}\images\cuttlefish\translator\system\lib64\libberberis_arm64.so'));
+end;
+
+function HasNetworkStart: Boolean;
+begin
+  Result := FileExists(ExpandConstant('{app}\images\firmware\efi-e1000e.rom'));
 end;
 
 { The places where AetherVM looks for it, see gpu.rs }
@@ -164,7 +193,7 @@ begin
   LicenceText.Anchors := [akLeft, akTop, akRight, akBottom];
   LicenceText.ScrollBars := ssVertical;
   LicenceText.ReadOnly := True;
-  DownloadPage := CreateDownloadPage('Downloading', 'Android and the renderer come from Google, the ARM translator from GitHub.', nil);
+  DownloadPage := CreateDownloadPage('Downloading', 'Android and the renderer come from Google, the ARM translator from GitHub, and iPXE from Ubuntu.', nil);
   UnpackPage := CreateOutputMarqueeProgressPage('Unpacking', 'This can take some minutes.');
 end;
 
@@ -228,7 +257,7 @@ end;
 function Download: Boolean;
 begin
   Result := True;
-  if not WizardIsTaskSelected('android') and not WizardIsTaskSelected('translator') and not WantsRenderer then
+  if not WizardIsTaskSelected('android') and not WizardIsTaskSelected('translator') and not WizardIsTaskSelected('networkstart') and not WantsRenderer then
     Exit;
   DownloadPage.Clear;
   DownloadPage.Show;
@@ -241,6 +270,8 @@ begin
           DownloadPage.Add(FindImageUrl, 'android.zip', ImageHash);
         if WizardIsTaskSelected('translator') then
           DownloadPage.Add(TranslatorUrl, 'teto.tar.zst', TranslatorHash);
+        if WizardIsTaskSelected('networkstart') then
+          DownloadPage.Add(NetworkStartUrl, 'ipxe.deb', NetworkStartHash);
         if WantsRenderer then
           DownloadPage.Add(RendererUrl, 'renderer.zip', '');
         DownloadPage.Download;
@@ -311,12 +342,40 @@ begin
     end;
 end;
 
+{ A package of Ubuntu is an archive with another one in it. }
+procedure UnpackNetworkStart;
+var
+  Code: Integer;
+  Tar, Source, Target: String;
+  Names: TArrayOfString;
+  I: Integer;
+begin
+  Tar := ExpandConstant('{sys}\tar.exe');
+  Source := ExpandConstant('{tmp}\ipxe');
+  Target := ExpandConstant('{app}\images\firmware\');
+  if not ForceDirectories(Source) or not ForceDirectories(Target) then
+    RaiseException('Cannot create ' + Target);
+  if not Exec(Tar, '-xf "' + Source + '.deb" -C "' + Source + '" data.tar.zst', '', SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0)
+    or not Exec(Tar, '-xf "' + Source + '\data.tar.zst" -C "' + Source + '" --strip-components 5 "./usr/lib/ipxe/qemu/efi-*.rom" ./usr/share/doc/ipxe-qemu/copyright', '', SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) then
+    RaiseException('Windows cannot unpack iPXE (' + IntToStr(Code) + ').');
+  Names := ['efi-e1000.rom', 'efi-pcnet.rom', 'efi-e1000e.rom'];
+  if not CopyFile(Source + '\copyright', Target + 'ipxe copyright.txt', False) then
+    RaiseException('Cannot copy the licence of iPXE.');
+  for I := 0 to GetArrayLength(Names) - 1 do
+    if not CopyFile(Source + '\' + Names[I], Target + Names[I], False) then
+      RaiseException('Cannot copy ' + Names[I]);
+end;
+
 procedure UnpackDownloads;
 begin
   UnpackPage.Show;
   try
     UnpackPage.Animate;
     try
+      if WizardIsTaskSelected('networkstart') then begin
+        UnpackPage.SetText('Network start...', '');
+        UnpackNetworkStart;
+      end;
       if WizardIsTaskSelected('android') then begin
         UnpackPage.SetText('Android...', '');
         Unpack('android.zip', 'images\cuttlefish\image', '');
