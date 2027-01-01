@@ -50,6 +50,7 @@ mod tools_disc;
 mod system_files;
 mod translator;
 mod volume;
+mod updates;
 mod usb_menu;
 mod window;
 mod zip;
@@ -95,18 +96,34 @@ const USAGE: &str = "Usage:
   Drop APK files on a Cuttlefish image's window to install them. Other files are copied to
   Android's Downloads folder.";
 
-fn main() -> Result<(), Box<dyn Error>> {
+fn main() {
+    // Returning from here would be the end that `leave` avoids, as most of this shows windows.
+    match run_as_told() {
+        Ok(()) => crash::leave(),
+        Err(e) => {
+            eprintln!("Error: {e}");
+            crash::leave_with(1)
+        }
+    }
+}
+
+/// Does what the command line says.
+fn run_as_told() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let started = match args[..] {
-        [] => Some(find_image().and_then(|image_dir| {
+        [] => Some(find_image().inspect(|_| updates::look_sometimes()).and_then(|image_dir| {
             if androids::list(&image_dir).len() > 1 {
                 return Ok(manager::run(&image_dir)?);
             }
             boot_android(&image_dir, None, Options::default())
         })),
-        ["--manager"] => Some(find_image().and_then(|dir| Ok(manager::run(&dir)?))),
+        ["--manager"] => {
+            updates::look_sometimes();
+            Some(find_image().and_then(|dir| Ok(manager::run(&dir)?)))
+        }
         ["--machines"] => {
+            updates::look_sometimes();
             return Ok(machine_manager::run().inspect_err(|e| {
                 show_error(&format!("The virtual machines cannot be shown.\n\n{e}"));
             })?);
@@ -117,6 +134,15 @@ fn main() -> Result<(), Box<dyn Error>> {
             return result.inspect_err(|e| {
                 show_error(&format!("The virtual machine cannot run.\n\n{e}"));
             });
+        }
+        ["--update", reason] => {
+            updates::run(reason == "asked");
+            return Ok(());
+        }
+        // The installer starts it like this after an update.
+        ["--updated"] => {
+            updates::tell_done(find_image().is_ok());
+            return Ok(());
         }
         ["--helper", process, guest, folder] => {
             crash::help(process, guest, Path::new(folder));

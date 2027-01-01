@@ -12,6 +12,7 @@ use crate::manager::{bring_to_front, start_program, to_pixels, window_of};
 use crate::settings;
 use crate::settings_window;
 use crate::snapshots;
+use crate::updates;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -35,7 +36,7 @@ const START_TIME: Duration = Duration::from_secs(5);
 
 // In units of 1/96 inch
 const WIDTH: f32 = 820.0;
-const HEIGHT: f32 = 550.0;
+const HEIGHT: f32 = 580.0;
 const TOOLS_HEIGHT: f32 = 56.0;
 const LIST_WIDTH: f32 = 240.0;
 const ROWS_TOP: f32 = TOOLS_HEIGHT + 8.0;
@@ -197,6 +198,8 @@ enum Target {
     /// A machine in the list
     Row(usize),
     Androids,
+    /// Looks for an update of AetherVM.
+    Updates,
     /// A card of the overview, which leads to these settings
     Card(Section),
     /// A line of the open menu
@@ -208,6 +211,7 @@ enum Outcome {
     Nothing,
     New,
     Androids,
+    Updates,
     Settings(Section),
     Do(Action),
 }
@@ -307,7 +311,8 @@ impl Page {
                 let y = ROWS_TOP + i as f32 * ROW_DISTANCE - self.scrolled;
                 Rect::new(8.0, y, LIST_WIDTH - 16.0, ROW_HEIGHT)
             }
-            Target::Androids => Rect::new(8.0, HEIGHT - 44.0, LIST_WIDTH - 16.0, 32.0),
+            Target::Androids => Rect::new(8.0, HEIGHT - 44.0, LIST_WIDTH - 56.0, 32.0),
+            Target::Updates => Rect::new(LIST_WIDTH - 44.0, HEIGHT - 44.0, 36.0, 32.0),
             Target::Card(section) => self.card_area(section),
             Target::Line(line) => {
                 let menu = self.menu_area();
@@ -330,7 +335,7 @@ impl Page {
     fn is_enabled(&self, target: Target) -> bool {
         let machine = self.machine();
         match target {
-            Target::New | Target::Androids => true,
+            Target::New | Target::Androids | Target::Updates => true,
             Target::Row(i) => i < self.machines.len(),
             Target::Main => machine.is_some_and(|machine| machine.main_action().is_some()),
             Target::More => !self.menu().is_empty(),
@@ -344,7 +349,7 @@ impl Page {
         [Target::New, Target::Settings, Target::Main, Target::More]
             .into_iter()
             .chain((0..self.machines.len()).map(Target::Row))
-            .chain([Target::Androids])
+            .chain([Target::Androids, Target::Updates])
             .chain(SECTIONS.map(|section| Target::Card(section.0)))
             .filter(|&target| self.is_enabled(target))
             .collect()
@@ -401,6 +406,7 @@ impl Page {
         match target {
             Target::New => return Outcome::New,
             Target::Androids => return Outcome::Androids,
+            Target::Updates => return Outcome::Updates,
             Target::Settings => return Outcome::Settings(Section::General),
             Target::Card(section) => return Outcome::Settings(section),
             Target::Row(i) => self.choose(i),
@@ -543,6 +549,9 @@ impl Page {
         canvas.icon('\u{E8EA}', Rect { width: 48.0, ..androids }, Font::Icon, theme.text);
         let text = Rect { x: androids.x + 48.0, width: androids.width - 52.0, ..androids };
         canvas.text("Your Androids", text, Font::Body, Align::Left, theme.text);
+        let updates = self.area(Target::Updates);
+        canvas.subtle(updates, self.look(Target::Updates), theme);
+        canvas.icon('\u{E895}', updates, Font::Icon, theme.text);
     }
 
     fn draw_overview(&self, machine: &Machine, canvas: &Canvas, theme: &Theme) {
@@ -737,6 +746,9 @@ fn carry_out(outcome: Outcome) {
     let Some((window, home, machine)) = found else { return };
     let result = match (outcome, machine) {
         (Outcome::New, _) => show_settings(window, Subject::New { home }, Section::General),
+        (Outcome::Updates, _) => {
+            updates::look_now().map_err(|e| format!("Cannot look for updates: {e}"))
+        }
         (Outcome::Androids, _) => start_program(&["--manager".as_ref()])
             .map_err(|e| format!("Cannot show the Androids: {e}")),
         (Outcome::Settings(section), Some(machine)) => {
@@ -1031,6 +1043,7 @@ mod tests {
         assert_eq!(page.open, None);
         assert_eq!(click(&mut page, Target::New), Outcome::New);
         assert_eq!(click(&mut page, Target::Androids), Outcome::Androids);
+        assert_eq!(click(&mut page, Target::Updates), Outcome::Updates);
     }
 
     #[test]
@@ -1072,7 +1085,7 @@ mod tests {
         page.update(fewer, String::new());
         assert_eq!(page.machine().unwrap().name, "Linux 2");
         page.update(Vec::new(), String::new());
-        assert_eq!((page.machine(), page.targets()), (None, vec![Target::New, Target::Androids]));
+        assert_eq!((page.machine(), page.targets()), (None, vec![Target::New, Target::Androids, Target::Updates]));
     }
 
     #[test]
@@ -1082,7 +1095,7 @@ mod tests {
         assert_eq!(page.chosen, 0);
         page.choose(11);
         assert!(page.area(Target::Row(11)).bottom() <= ROWS_BOTTOM);
-        assert!(page.card_area(Section::Sound).bottom() <= HEIGHT - 40.0);
+        assert!(page.card_area(Section::Sharing).bottom() <= HEIGHT - 40.0);
     }
 
     #[test]

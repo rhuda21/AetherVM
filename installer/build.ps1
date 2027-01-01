@@ -1,5 +1,7 @@
 # Builds AetherVM and its installer, target\installer\AetherVM-<version>-setup.exe.
 # Needs Inno Setup 6.7: winget install JRSoftware.InnoSetup
+# Also makes target\installer\update.txt. A release on GitHub needs both files, as AetherVM finds its
+# updates through the text.
 # While AetherVM runs, give another build folder: build.ps1 -BuildFolder target\test-build
 param([string]$BuildFolder = 'target')
 $ErrorActionPreference = 'Stop'
@@ -19,4 +21,9 @@ try {
 } finally {
     Pop-Location
 }
-Get-Item "$root\target\installer\AetherVM-$version-setup.exe"
+$installer = Get-Item "$root\target\installer\AetherVM-$version-setup.exe"
+$hash = (Get-FileHash $installer -Algorithm SHA256).Hash.ToLower()
+$about = Join-Path $installer.DirectoryName 'update.txt'
+[IO.File]::WriteAllText($about, "version = $version`nsha256 = $hash`n")
+$installer
+Get-Item $about

@@ -57,6 +57,12 @@ Name: "{userdesktop}\AetherVM"; Filename: "{app}\AetherVM.exe"; Tasks: desktop
 
 [Run]
 Filename: "{app}\AetherVM.exe"; Description: "Start AetherVM"; Flags: postinstall nowait skipifsilent; Check: CanStart
+; AetherVM installs its updates silently, and then tells about it.
+Filename: "{app}\AetherVM.exe"; Parameters: "--updated"; Flags: nowait; Check: IsUpdate
+
+[UninstallDelete]
+Type: filesandordirs; Name: "{localappdata}\AetherVM\updates"
+Type: dirifempty; Name: "{localappdata}\AetherVM"
 
 [Code]
 const
@@ -128,6 +134,11 @@ end;
 function WantsRenderer: Boolean;
 begin
   Result := WizardIsTaskSelected('renderer') and LicenceAccepted.Checked;
+end;
+
+function IsUpdate: Boolean;
+begin
+  Result := ExpandConstant('{param:UPDATE|0}') = '1';
 end;
 
 function CanStart: Boolean;

@@ -52,6 +52,11 @@ static MESSAGE: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 /// then if other threads are still drawing, and Windows writes a report of all the machine's memory,
 /// which can take a minute.
 pub fn leave() -> ! {
+    leave_with(0)
+}
+
+/// Does the same with another exit code, such as 1 for an error that was told already.
+pub fn leave_with(code: u32) -> ! {
     aethervm_core::disk::save_all();
     if let Ok(mut helper) = HELPER.try_lock()
         && let Some(helper) = helper.as_mut()
@@ -60,7 +65,7 @@ pub fn leave() -> ! {
     }
     let _ = io::stdout().flush();
     unsafe {
-        let _ = TerminateProcess(GetCurrentProcess(), 0);
+        let _ = TerminateProcess(GetCurrentProcess(), code);
     }
     exit(0) // Never reached
 }

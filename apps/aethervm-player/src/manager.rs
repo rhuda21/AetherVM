@@ -9,6 +9,7 @@ use crate::settings::{self, Settings};
 use crate::settings_window;
 use crate::snapshots;
 use crate::toolbar::{self, Tool};
+use crate::updates;
 use std::cell::RefCell;
 use std::ffi::OsStr;
 use std::os::windows::process::CommandExt;
@@ -127,6 +128,8 @@ enum Target {
     New,
     /// Opens the list of other virtual machines.
     Machines,
+    /// Looks for an update of AetherVM.
+    Updates,
     Main(usize),
     More(usize),
     /// A line of the open menu
@@ -138,6 +141,7 @@ enum Outcome {
     Nothing,
     New,
     Machines,
+    Updates,
     Do(usize, Action),
 }
 
@@ -213,6 +217,7 @@ impl Page {
         match target {
             Target::New => Rect::new(WIDTH - MARGIN - 136.0, 20.0, 136.0, BUTTON.1),
             Target::Machines => Rect::new(WIDTH - MARGIN - 152.0, FOOTER + 4.0, 152.0, BUTTON.1),
+            Target::Updates => Rect::new(WIDTH - MARGIN - 192.0, FOOTER + 4.0, 36.0, BUTTON.1),
             Target::Main(i) => on_card(i, 56.0, BUTTON.0),
             Target::More(i) => on_card(i, 16.0, BUTTON.1),
             Target::Line(line) => {
@@ -242,7 +247,7 @@ impl Page {
 
     fn is_enabled(&self, target: Target) -> bool {
         match target {
-            Target::New | Target::Machines => true,
+            Target::New | Target::Machines | Target::Updates => true,
             Target::Main(i) => self.items.get(i).is_some_and(|item| item.main_action().is_some()),
             Target::More(i) => self.items.get(i).is_some_and(|item| !item.menu().is_empty()),
             Target::Line(_) => self.menu.is_some(),
@@ -252,7 +257,7 @@ impl Page {
     /// Everything that can be operated while no menu is open.
     fn targets(&self) -> Vec<Target> {
         let on_cards = (0..self.items.len()).flat_map(|i| [Target::Main(i), Target::More(i)]);
-        on_cards.chain([Target::New, Target::Machines]).filter(|&target| self.is_enabled(target)).collect()
+        on_cards.chain([Target::New, Target::Machines, Target::Updates]).filter(|&target| self.is_enabled(target)).collect()
     }
 
     fn target_at(&self, point: (f32, f32)) -> Option<Target> {
@@ -263,7 +268,7 @@ impl Page {
         let in_list = (TOP..FOOTER).contains(&point.1);
         self.targets()
             .into_iter()
-            .find(|&t| (matches!(t, Target::New | Target::Machines) || in_list) && self.area(t).contains(point))
+            .find(|&t| (matches!(t, Target::New | Target::Machines | Target::Updates) || in_list) && self.area(t).contains(point))
     }
 
     fn press(&mut self, point: (f32, f32)) {
@@ -292,6 +297,7 @@ impl Page {
         match target {
             Target::New => return Outcome::New,
             Target::Machines => return Outcome::Machines,
+            Target::Updates => return Outcome::Updates,
             Target::Main(i) => {
                 if let Some(action) = self.items[i].main_action() {
                     return Outcome::Do(i, action);
@@ -385,6 +391,9 @@ impl Page {
         let machines = self.area(Target::Machines);
         canvas.subtle(machines, self.look(Target::Machines), theme);
         canvas.text("Virtual machines", machines, Font::Body, Align::Centre, theme.text);
+        let updates = self.area(Target::Updates);
+        canvas.subtle(updates, self.look(Target::Updates), theme);
+        canvas.icon('\u{E895}', updates, Font::Icon, theme.text);
         let note = Rect::new(MARGIN, FOOTER, WIDTH - 2.0 * MARGIN, HEIGHT - FOOTER);
         canvas.text(&self.note, note, Font::Caption, Align::Left, theme.text_secondary);
         if self.show_focus && self.menu.is_none() {
@@ -650,6 +659,9 @@ fn carry_out(outcome: Outcome) {
         Outcome::Machines => {
             start_program(&["--machines".as_ref()])
                 .map_err(|e| format!("Cannot show the virtual machines: {e}"))
+        }
+        Outcome::Updates => {
+            updates::look_now().map_err(|e| format!("Cannot look for updates: {e}"))
         }
         Outcome::New => {
             let image_dir = MANAGER.with_borrow(|m| m.as_ref().map(|m| m.image_dir.clone()));
@@ -1030,6 +1042,8 @@ mod tests {
         assert_eq!(page.press_key(VK_SPACE, false), Outcome::New);
         page.press_key(VK_TAB, false);
         assert_eq!(page.press_key(VK_SPACE, false), Outcome::Machines);
+        page.press_key(VK_TAB, false);
+        assert_eq!(page.press_key(VK_SPACE, false), Outcome::Updates);
         page.press_key(VK_TAB, false);
         assert_eq!(page.press_key(VK_RETURN, false), Outcome::Do(0, Action::Start));
     }

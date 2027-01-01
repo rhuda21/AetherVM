@@ -7,6 +7,7 @@ use crate::fluent::{self, Align, Canvas, Font, Look, RADIUS, Rect, Theme};
 use crate::phone::{PHONES, Phone};
 use crate::settings::{self, Settings};
 use crate::toolbar::{self, Tool};
+use crate::updates;
 use aethervm_core::VirtualMachine;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -59,14 +60,16 @@ enum Tab {
     Display,
     Controls,
     Integration,
+    Updates,
 }
 
 /// The tabs with their icon and title.
-const TABS: [(Tab, char, &str); 4] = [
+const TABS: [(Tab, char, &str); 5] = [
     (Tab::Performance, '\u{EC4A}', "Performance"),
     (Tab::Display, '\u{E7F4}', "Display"),
     (Tab::Controls, '\u{E7FC}', "Controls"),
     (Tab::Integration, '\u{E71B}', "Integration"),
+    (Tab::Updates, '\u{E895}', "Updates"),
 ];
 
 /// What the user can operate, in the order of the Tab key.
@@ -84,15 +87,17 @@ enum Control {
     Files,
     Screenshots,
     Clipboard,
+    Update,
     Later,
     Restart,
 }
 
-const CONTROLS: [Control; 17] = [
+const CONTROLS: [Control; 19] = [
     Control::Tab(Tab::Performance),
     Control::Tab(Tab::Display),
     Control::Tab(Tab::Controls),
     Control::Tab(Tab::Integration),
+    Control::Tab(Tab::Updates),
     Control::Cores,
     Control::Memory,
     Control::Graphics,
@@ -104,13 +109,14 @@ const CONTROLS: [Control; 17] = [
     Control::Files,
     Control::Screenshots,
     Control::Clipboard,
+    Control::Update,
     Control::Later,
     Control::Restart,
 ];
 
 /// The cards with their tab, position, icon, title and explanation.
 /// The icons exist in the icon fonts of both Windows 10 and 11.
-const CARDS: [(Tab, Control, f32, char, &str, &str); 11] = [
+const CARDS: [(Tab, Control, f32, char, &str, &str); 12] = [
     (Tab::Performance, Control::Cores, 64.0, '\u{E950}', "Processor cores", "More cores help with heavy games"),
     (Tab::Performance, Control::Memory, 132.0, '\u{E964}', "Memory", "Taken from Windows while Android runs"),
     (Tab::Performance, Control::Graphics, 200.0, '\u{F211}', "Graphics card", "Turn off only if the picture is wrong"),
@@ -123,6 +129,7 @@ const CARDS: [(Tab, Control, f32, char, &str, &str); 11] = [
     (Tab::Integration, Control::Files, 64.0, '\u{E8B7}', "Files from Android", ""),
     (Tab::Integration, Control::Screenshots, 132.0, '\u{E722}', "Screenshots", ""),
     (Tab::Integration, Control::Clipboard, 200.0, '\u{E8C8}', "Clipboard", "Copy here, paste there"),
+    (Tab::Updates, Control::Update, 64.0, '\u{E896}', "AetherVM", concat!("This is version ", env!("CARGO_PKG_VERSION"))),
 ];
 
 /// Something under the mouse.
@@ -141,6 +148,7 @@ enum Outcome {
     Save { restart: bool },
     PickFolder(Control),
     EditKeys,
+    Update,
 }
 
 /// The window's contents, independent of Windows.
@@ -299,7 +307,7 @@ impl Page {
             Control::Memory | Control::Phone | Control::Screen | Control::Density => {
                 on_card(BOX.0, BOX.1)
             }
-            Control::EditKeys | Control::Files | Control::Screenshots => on_card(96.0, BOX.1),
+            Control::EditKeys | Control::Files | Control::Screenshots | Control::Update => on_card(96.0, BOX.1),
             Control::Later => Rect::new(WIDTH - MARGIN - 296.0, FOOTER, 144.0, 32.0),
             Control::Restart => Rect::new(WIDTH - MARGIN - 144.0, FOOTER, 144.0, 32.0),
         }
@@ -402,6 +410,7 @@ impl Page {
                 self.open = self.list(control).map(|(_, selected)| (control, selected));
             }
             Control::EditKeys => return Outcome::EditKeys,
+            Control::Update => return Outcome::Update,
             Control::Files | Control::Screenshots => return Outcome::PickFolder(control),
             Control::Later => return Outcome::Save { restart: false },
             Control::Restart => return Outcome::Save { restart: true },
@@ -506,6 +515,7 @@ impl Page {
                 Control::Graphics | Control::MapKeys | Control::Clipboard => {
                     self.draw_switch(control, canvas, theme)
                 }
+                Control::Update => self.draw_button(control, "Check", false, canvas, theme),
                 Control::EditKeys => self.draw_button(control, "Edit", false, canvas, theme),
                 Control::Files | Control::Screenshots => {
                     self.draw_button(control, "Change", false, canvas, theme)
@@ -734,6 +744,12 @@ fn carry_out(window: HWND, outcome: Outcome) {
             }
             return;
         }
+        Outcome::Update => {
+            if let Err(e) = updates::look_now() {
+                dialog::show_error(window, &format!("Cannot look for updates.\n\n{e}"));
+            }
+            return;
+        }
         Outcome::EditKeys => {
             let state = STATE.with_borrow(|state| {
                 state.as_ref().map(|state| (state.owner, state.page.is_changed()))
@@ -901,6 +917,14 @@ mod tests {
         assert!(!page.is_enabled(Control::Restart));
         let outcome = click(&mut page, Page::area(Control::Later));
         assert_eq!(outcome, Outcome::Save { restart: false });
+    }
+
+    #[test]
+    fn updates_can_be_looked_for() {
+        let mut page = page();
+        click(&mut page, Page::area(Control::Tab(Tab::Updates)));
+        assert_eq!(click(&mut page, Page::area(Control::Update)), Outcome::Update);
+        assert!(!page.is_changed());
     }
 
     #[test]

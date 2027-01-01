@@ -94,6 +94,16 @@ powershell -ExecutionPolicy Bypass -File installer\build.ps1
 
 It ends up in `target\installer`. It is not signed, so Windows may warn about it.
 
+**Updates (new):** once a day, AetherVM looks at its newest release on GitHub. If that is newer, it
+downloads the installer, checks it and asks. The update is installed once AetherVM's windows are closed and
+all Androids and machines are off; they stay as they are. The round arrows in the two managers, and "Updates"
+in Android's settings, look at once and can turn the daily look off. Copies that were not installed with the
+installer only point to the website.
+
+To publish an update, raise the `version` in `apps\aethervm-player\Cargo.toml`, run the build above, and
+attach both `AetherVM-<version>-setup.exe` and `update.txt` to a new release on GitHub. Drafts and
+pre-releases do not count.
+
 ## Getting started
 
 ### 1. Build
