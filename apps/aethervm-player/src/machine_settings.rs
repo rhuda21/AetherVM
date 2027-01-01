@@ -550,8 +550,8 @@ impl Page {
         }
     }
 
-    /// Chooses a way to start. The BIOS and the firmware each know only some disks, and older
-    /// systems have no driver for the Virtio graphics card.
+    /// Chooses a way to start. The firmware knows no IDE disks, and older systems have no driver for
+    /// Virtio disks and graphics cards.
     fn set_start(&mut self, start: Start) {
         let config = &mut self.config;
         if start == Start::Bios && config.start != start {
@@ -570,8 +570,8 @@ impl Page {
 
     fn disk_types(&self) -> Vec<DiskType> {
         let has_bios = self.config.start == Start::Bios;
-        let odd = if has_bios { DiskType::Virtio } else { DiskType::Ide };
-        DISK_TYPES.map(|known| known.0).into_iter().filter(|&kind| kind != odd).collect()
+        let fits = |kind: &DiskType| has_bios || *kind != DiskType::Ide;
+        DISK_TYPES.map(|known| known.0).into_iter().filter(fits).collect()
     }
 
     /// Newer boards have no place for the oldest card.
@@ -1652,7 +1652,10 @@ mod tests {
         assert_eq!(page.guest(), Guest::WindowsXp);
         assert!(!page.is_enabled(Control::OpenGl));
         assert_eq!(page.config.graphics, Graphics::Basic);
-        assert_eq!(page.lines(Control::DiskType).0, ["SATA", "IDE (older)"]);
+        assert_eq!(page.lines(Control::DiskType).0, ["Virtio (fastest)", "SATA", "IDE (older)"]);
+        pick(&mut page, Control::DiskType, "Virtio (fastest)");
+        assert_eq!(page.guest(), Guest::Custom); // XP has no driver for it.
+        pick(&mut page, Control::DiskType, "IDE (older)");
         assert_eq!(page.config.adapters[0].card, NetworkCard::Pcnet);
         pick(&mut page, Control::Usb, "USB 3.0");
         assert_eq!(page.guest(), Guest::Custom); // XP has no driver for it.

@@ -644,8 +644,8 @@ static BOOL ask_driver(DriverCall escape, DWORD adapter, DWORD *data, DWORD size
 typedef enum { OTHER_DRIVER, VISTA_DRIVER, NEW_DRIVER, EITHER_DRIVER } Driver;
 typedef LONG(WINAPI *ToVersion)(OSVERSIONINFOW *);
 
-// Which of VMware's drivers this is. Nobody has looked at the one in Windows 7 yet, which should be
-// like one of the others, nor at the one in Windows 8.
+// Which of VMware's drivers this is. Nobody has looked at those in Windows 7 and 8 yet, which should
+// be like one of the others.
 static Driver find_driver(void) {
     static const char wanted[] = "VMware SVGA 3D";
     DISPLAY_DEVICEA card = {0};
@@ -657,7 +657,7 @@ static Driver find_driver(void) {
     version.dwOSVersionInfoSize = sizeof(version);
     if (!to_version || to_version(&version) < 0) return OTHER_DRIVER;
     if (version.dwMajorVersion == 6 && version.dwMinorVersion == 0) driver = VISTA_DRIVER;
-    if (version.dwMajorVersion == 6 && version.dwMinorVersion == 1) driver = EITHER_DRIVER;
+    if (version.dwMajorVersion == 6 && version.dwMinorVersion >= 1) driver = EITHER_DRIVER;
     if (version.dwMajorVersion >= 10) driver = NEW_DRIVER;
     if (driver == OTHER_DRIVER) return OTHER_DRIVER;
     card.cb = sizeof(card);
