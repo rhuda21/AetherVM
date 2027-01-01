@@ -14,8 +14,8 @@
 #include <winnetwk.h>
 
 #define NAME "AetherVM Tools"
-#define VERSION "1.2"
-#define VERSION_NUMBER 3 // For AetherVM
+#define VERSION "1.3"
+#define VERSION_NUMBER 4 // For AetherVM
 #define CLASS_NAME "AetherVMTools"
 #define FILE_NAME "AetherVMTools.exe"
 #define CURRENT "Software\\Microsoft\\Windows\\CurrentVersion"
@@ -610,25 +610,136 @@ static DWORD WINAPI keep_drive(void *unused) {
 
 // ---- The screen ----
 
+typedef LONG(WINAPI *DriverCall)(void *);
+typedef struct {
+    HDC screen;
+    DWORD adapter;
+    LUID id;
+    DWORD source;
+} OpenAdapter;
+typedef struct {
+    DWORD adapter, device, type, flags;
+    void *data;
+    DWORD size, context;
+} DriverQuestion;
+typedef struct {
+    DWORD adapter;
+    void *data;
+    DWORD size;
+} ScreenMessage;
+
+// What VMware's driver understands, as its own Tools were seen to use it
+#define START_CHANGE 11 // With an event of this program, which it insists on
+#define END_CHANGE 12
+
+static BOOL ask_driver(DriverCall escape, DWORD adapter, DWORD *data, DWORD size) {
+    DriverQuestion question = {0};
+    question.adapter = adapter;
+    question.data = data;
+    question.size = size;
+    return escape(&question) >= 0;
+}
+
+static BOOL is_vmware_on_vista(void) {
+    static const char wanted[] = "VMware SVGA 3D";
+    DISPLAY_DEVICEA card = {0};
+    DWORD version = GetVersion(), i;
+    // Other versions of Windows get other versions of the driver. The one in Windows 11 refuses the
+    // message with the size.
+    if (LOBYTE(version) != 6 || HIBYTE(version) != 0) return FALSE;
+    card.cb = sizeof(card);
+    for (i = 0; EnumDisplayDevicesA(NULL, i, &card, 0); i++) {
+        if (!(card.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE)) continue;
+        card.DeviceString[sizeof(wanted) - 1] = 0;
+        return !lstrcmpiA(card.DeviceString, wanted);
+    }
+    return FALSE;
+}
+
+static DEVMODEA find_mode(DWORD width, DWORD height, DWORD bits);
+
+static BOOL change_screen(DEVMODEA *mode) {
+    mode->dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL;
+    return ChangeDisplaySettingsA(mode, 0) == DISP_CHANGE_SUCCESSFUL;
+}
+
+// Has VMware's driver know a size that is not in its list, in place of the last one, and changes to
+// it. The driver must have an event meanwhile: Windows crashed once when it had none.
+static BOOL set_new_size(DWORD width, DWORD height, DWORD bits) {
+    HMODULE gdi = GetModuleHandleA("gdi32.dll");
+    DriverCall open, escape, tell, close;
+    OpenAdapter adapter = {0};
+    DWORD start[6] = {START_CHANGE, 16}, end[2] = {END_CHANGE};
+    // One screen, the first: its size, 60 Hz in thousandths, and the bits per pixel
+    DWORD sizes[6] = {1, 0, 0, 0, 60000, 32};
+    ScreenMessage message;
+    HANDLE event;
+    BOOL done = FALSE;
+    if (!gdi || !is_vmware_on_vista()) return FALSE;
+    open = (DriverCall)GetProcAddress(gdi, "D3DKMTOpenAdapterFromHdc");
+    escape = (DriverCall)GetProcAddress(gdi, "D3DKMTEscape");
+    tell = (DriverCall)GetProcAddress(gdi, "D3DKMTInvalidateActiveVidPn");
+    close = (DriverCall)GetProcAddress(gdi, "D3DKMTCloseAdapter");
+    if (!open || !escape || !tell || !close) return FALSE;
+    event = CreateEventA(NULL, FALSE, FALSE, NULL);
+    if (!event) return FALSE;
+    start[2] = (DWORD)event;
+    adapter.screen = GetDC(NULL);
+    if (open(&adapter) >= 0) {
+        if (ask_driver(escape, adapter.adapter, start, sizeof(start))) {
+            sizes[2] = width;
+            sizes[3] = height;
+            message.adapter = adapter.adapter;
+            message.data = sizes;
+            message.size = sizeof(sizes);
+            if (tell(&message) >= 0) {
+                int i;
+                // Windows puts it into its list a moment later.
+                for (i = 0; i < 20 && !done; i++) {
+                    DEVMODEA mode = find_mode(width, height, bits);
+                    done = mode.dmPelsWidth == width && mode.dmPelsHeight == height
+                        && change_screen(&mode);
+                    if (!done) Sleep(50);
+                }
+            }
+            ask_driver(escape, adapter.adapter, end, sizeof(end));
+        }
+        close(&adapter.adapter);
+    }
+    ReleaseDC(NULL, adapter.screen);
+    CloseHandle(event);
+    return done;
+}
+
+// Finds this size among those that the graphics driver knows, or the largest one below it.
+static DEVMODEA find_mode(DWORD width, DWORD height, DWORD bits) {
+    DEVMODEA mode = {0}, best = {0};
+    DWORD i;
+    mode.dmSize = sizeof(mode);
+    for (i = 0; EnumDisplaySettingsA(NULL, i, &mode); i++) {
+        if (mode.dmPelsWidth <= width && mode.dmPelsHeight <= height && mode.dmBitsPerPel == bits
+            && mode.dmPelsWidth * mode.dmPelsHeight > best.dmPelsWidth * best.dmPelsHeight) best = mode;
+    }
+    return best;
+}
+
 // Changes the screen to the size of AetherVM's window, or the largest one below that which the
 // graphics driver knows. Once the user signs out, Windows goes back to the size in its settings.
 static void resize_screen(void) {
     static DWORD asked; // The last size that was wanted
-    DEVMODEA now = {0}, mode = {0}, best = {0};
-    DWORD wanted = ask(SCREEN_SIZE, NULL, 0), i;
+    DEVMODEA now = {0}, best;
+    DWORD wanted = ask(SCREEN_SIZE, NULL, 0), width = HIWORD(wanted), height = LOWORD(wanted);
     if (wanted >= FIRST_ERROR || wanted == asked) return;
     asked = wanted;
-    now.dmSize = mode.dmSize = sizeof(now);
+    now.dmSize = sizeof(now);
     if (!wanted || !EnumDisplaySettingsA(NULL, ENUM_CURRENT_SETTINGS, &now)) return;
-    for (i = 0; EnumDisplaySettingsA(NULL, i, &mode); i++) {
-        if (mode.dmPelsWidth <= HIWORD(wanted) && mode.dmPelsHeight <= LOWORD(wanted)
-            && mode.dmBitsPerPel == now.dmBitsPerPel
-            && mode.dmPelsWidth * mode.dmPelsHeight > best.dmPelsWidth * best.dmPelsHeight) best = mode;
-    }
+    if (width == now.dmPelsWidth && height == now.dmPelsHeight) return;
+    best = find_mode(width, height, now.dmBitsPerPel);
+    if ((best.dmPelsWidth != width || best.dmPelsHeight != height)
+        && set_new_size(width, height, now.dmBitsPerPel)) return;
     if (!best.dmPelsWidth) return;
     if (best.dmPelsWidth == now.dmPelsWidth && best.dmPelsHeight == now.dmPelsHeight) return;
-    best.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL;
-    ChangeDisplaySettingsA(&best, 0);
+    change_screen(&best);
 }
 
 static LRESULT CALLBACK on_message(HWND window, UINT message, WPARAM w, LPARAM l) {
