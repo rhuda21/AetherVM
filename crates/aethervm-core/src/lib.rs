@@ -621,7 +621,11 @@ impl VirtualMachine {
     /// Lets AetherVM's own program in a Windows machine talk with this computer.
     pub fn attach_tools(&mut self) -> Result<Tools> {
         self.catch_questions()?;
-        Ok(self.clocks.tools.get_or_insert_default().clone())
+        let tools = self.clocks.tools.get_or_insert_default();
+        if let Some(messages) = &self.clocks.messages {
+            tools.connect_vmware(messages.clone());
+        }
+        Ok(tools.clone())
     }
 
     /// Has the CPUs stop when a program does what it may not, as it could be a question to VMware's

@@ -8,6 +8,7 @@ pub use super::tools_files::FilesProgress;
 use super::tools_files::{Next, Sending};
 pub use super::tools_share::SharedFolder;
 use super::tools_share::{News, Sharing};
+use super::vmware_messages::Messages;
 use crate::clock;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -89,6 +90,8 @@ struct State {
     files_done: Option<FilesDone>,
     sharing: Sharing,
     screen: Option<(u16, u16)>,
+    /// Leads to VMware's Tools, which can set more sizes than this program if they are there too
+    vmware: Option<Messages>,
 }
 
 impl State {
@@ -186,15 +189,24 @@ impl Tools {
         self.0.lock().unwrap().version >= WITH_SHARING
     }
 
-    /// Whether the program is there and can change the size of the screen.
+    pub(crate) fn connect_vmware(&self, messages: Messages) {
+        self.0.lock().unwrap().vmware = Some(messages);
+    }
+
+    /// Whether the program is there and can change the size of the screen, or VMware's.
     pub fn can_resize(&self) -> bool {
-        self.is_running() && self.can_share()
+        let vmware = self.0.lock().unwrap().vmware.clone();
+        vmware.is_some_and(|vmware| vmware.can_resize()) || self.is_running() && self.can_share()
     }
 
     /// Asks for a screen of this size, or for none in particular. The program takes the nearest
-    /// size that the machine's graphics driver knows.
+    /// size that the machine's graphics driver knows, and VMware's Tools take exactly this one.
     pub fn want_screen(&self, size: Option<(u16, u16)>) {
-        self.0.lock().unwrap().screen = size;
+        let mut state = self.0.lock().unwrap();
+        state.screen = size;
+        if let Some(vmware) = &state.vmware {
+            vmware.want_screen(size);
+        }
     }
 
     /// Lets the machine use this folder from now on, or none.
@@ -267,6 +279,7 @@ impl Tools {
                 VERSION
             }
             TEXT_NUMBER => state.number,
+            SCREEN_SIZE if state.vmware.as_ref().is_some_and(Messages::can_resize) => 0,
             SCREEN_SIZE => state.screen.map_or(0, |(width, height)| (width as u32) << 16 | height as u32),
             TAKE_TEXT => {
                 if state.text.len() <= size && !memory.write(address, &state.text) {
@@ -411,6 +424,22 @@ mod tests {
         ask(&tools, &memory, [HELLO, VERSION, 0]);
         assert_eq!(ask(&tools, &memory, [RECEIVE | two << 16, 16, 1]), 0);
         std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn vmwares_tools_come_first_while_they_are_there() {
+        use crate::devices::vmware_messages::Registers;
+        let (tools, memory) = (Tools::default(), Memory(RefCell::new(vec![0; 64])));
+        let vmware = Messages::default();
+        tools.connect_vmware(vmware.clone());
+        ask(&tools, &memory, [HELLO, VERSION, 0]);
+        tools.want_screen(Some((1680, 960)));
+        assert_eq!(ask(&tools, &memory, [SCREEN_SIZE, 0, 0]), 1680 << 16 | 960);
+        let open = Registers { ebx: 0x4F4C_4354, ecx: 30, edx: 0x5658, ..Default::default() };
+        let channel = vmware.step(open);
+        assert_eq!(ask(&tools, &memory, [SCREEN_SIZE, 0, 0]), 0);
+        vmware.step(Registers { ecx: 6 << 16 | 30, ..channel }); // Closes it
+        assert_eq!(ask(&tools, &memory, [SCREEN_SIZE, 0, 0]), 1680 << 16 | 960);
     }
 
     /// Does what the program does, and returns all folders and files that arrive.
